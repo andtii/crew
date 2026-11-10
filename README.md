@@ -48,16 +48,26 @@ broadcast doesn't reach, set `CREW_HUB=<hub-host>:4747`.
 Optional shared secret: set the same `CREW_TOKEN` for the hub and every client. Open the
 dashboard once as `http://<host>:4747/?token=<token>` (the browser keeps it).
 
-### In Claude Code
+### Every Claude session joins automatically
 
-Install the command on each machine (user level, so it works in every repository):
+The install scripts build crew, put it on your `PATH`, install the `/crew` command and add two
+Claude Code hooks to `~/.claude/settings.json` (other hooks are kept; a backup is written):
 
 ```sh
-mkdir -p ~/.claude/commands && cp claude/commands/crew.md ~/.claude/commands/
+./install.sh --tags linux,bench [--hub <hub-host>:4747] [--token <secret>]           # macOS, Linux
+pwsh -File install.ps1 -Tags windows,maintainer,github [-Hub <hub-host>:4747] [-Token <secret>]  # Windows
 ```
 
-Then start sessions with `/crew lead mac-lead --tags maintainer,github` (next to `/maintain`) or
-`/crew worker win-1 --tags windows`.
+- **SessionStart** runs `crew session-start`. It joins the session as `<host>-<dir>-<4 chars of the session id>`,
+  so several sessions in one checkout are separate agents. It sets `CREW_AS` for the session's
+  shell commands and gives Claude the crew guide as context: start `crew watch` as a Monitor,
+  keep the status current, how to delegate and take tasks. It runs again after `/compact` and on resume, so
+  the guide survives compaction. With no hub up, it prints one line and gets out of the way.
+- **SessionEnd** runs `crew session-end`: the session leaves, and the tasks it held go back to open.
+
+Tags come from `CREW_TAGS`, the machine's set (`github` makes a session receive GitHub events:
+give it to the maintainer's machine only). `CREW_NAME` overrides the name, `CREW_DISABLE=1` keeps
+a session out. Run the script again after `git pull` to update.
 
 ### GitHub events without polling
 

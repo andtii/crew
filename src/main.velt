@@ -5,6 +5,7 @@ import { platform, hostname } from "velt/os";
 import { readFileSync, existsSync } from "velt/fs";
 import { delay } from "velt/time";
 import { startHub } from "./hub";
+import { sessionStart, sessionEnd } from "./session";
 import { Agent, Task, Event } from "./store";
 import {
   UsageError, call, hubUrl, whoAmI, defaultName, rememberName, forgetName, readSeq, writeSeq, home,
@@ -37,6 +38,10 @@ Tasks:
   crew cancel <id> [why]          (poster only)
   crew assign <id> <name|anyone>  point a task at one agent (poster only; releases a claim)
   crew wait <id> [--minutes 60]   block until the task is done or failed, print the result
+
+Claude Code hooks (install.sh / install.ps1 set them up; CREW_TAGS=a,b sets the tags):
+  crew session-start              SessionStart: join as <host>-<dir>-<id>, set CREW_AS, print the guide
+  crew session-end                SessionEnd: leave
 
 Messages and events:
   crew send <name|all> <text>
@@ -172,6 +177,12 @@ async function run(argv: string[]): Promise<void> {
       console.log(web !== "" ? `dashboard: http://${hostname()}:${server.port}/` : "dashboard off (no --web <dir>; build it in web/)");
       return;
     }
+    case "session-start":
+      await sessionStart();
+      return;
+    case "session-end":
+      await sessionEnd();
+      return;
     case "hub-url":
       console.log(await hubUrl(a.flag("fresh")));
       return;
