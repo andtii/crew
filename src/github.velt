@@ -1,0 +1,126 @@
+// GitHub webhooks → one-line crew events (kind "gh"), delivered to agents tagged "github".
+// The lines match .claude/scripts/pr-watch.sh's, so a maintainer session reacts the same way.
+
+import { hmacSha256, timingSafeEqual } from "velt/crypto";
+import { utf8Encode, hexDecode } from "velt/encoding";
+
+type User = { login?: string };
+type Pr = { number?: i64; title?: string; merged?: bool; draft?: bool; user?: User };
+type Issue = { number?: i64; title?: string; pull_request?: JsonValue };
+type Comment = { user?: User; body?: string };
+type Review = { state?: string; user?: User };
+type Run = {
+  id?: i64;
+  name?: string;
+  conclusion?: string | null;
+  head_branch?: string;
+  event?: string;
+  html_url?: string;
+};
+type Payload = {
+  action?: string;
+  number?: i64;
+  pull_request?: Pr;
+  issue?: Issue;
+  comment?: Comment;
+  review?: Review;
+  workflow_run?: Run;
+};
+
+export function verify(secret: string, body: string, signature: string | null): bool {
+  if (secret === "") {
+    return true;
+  }
+  if (signature == null || !signature.startsWith("sha256=")) {
+    return false;
+  }
+  try {
+    const want = hmacSha256(utf8Encode(secret), utf8Encode(body));
+    const got = hexDecode(signature.slice(7));
+    return got.length === want.length && timingSafeEqual(got, want);
+  } catch (e) {
+    return false;
+  }
+}
+
+function login(u: User | undefined): string {
+  return u?.login ?? "?";
+}
+
+function short(s: string | undefined): string {
+  const l = (s ?? "").split("\n")[0].trim();
+  return l.length > 100 ? `${l.slice(0, 97)}...` : l;
+}
+
+// Returns the event line, or null for deliveries nobody needs to hear about.
+export function describe(event: string, body: string): string | null {
+  let p: Payload = {};
+  try {
+    p = JSON.parse<Payload>(body);
+  } catch (e) {
+    return null;
+  }
+  const action = p.action ?? "";
+  switch (event) {
+    case "pull_request": {
+      const pr = p.pull_request ?? {};
+      const n = pr.number ?? p.number ?? 0;
+      const t = short(pr.title);
+      switch (action) {
+        case "opened":
+        case "reopened":
+          return `NEW PR #${n} by ${login(pr.user)}: ${t}`;
+        case "synchronize":
+          return `PUSH #${n}: ${t}`;
+        case "ready_for_review":
+          return `READY #${n}: ${t}`;
+        case "closed":
+          return (pr.merged ?? false) ? `MERGED #${n}: ${t}` : `CLOSED #${n}: ${t}`;
+        default:
+          return null;
+      }
+    }
+    case "issue_comment": {
+      if (action !== "created") {
+        return null;
+      }
+      const i = p.issue ?? {};
+      const kind = i.pull_request != null ? "COMMENT" : "ISSUE COMMENT";
+      return `${kind} #${i.number ?? 0} by ${login(p.comment?.user)}: ${short(p.comment?.body)}`;
+    }
+    case "issues": {
+      if (action !== "opened") {
+        return null;
+      }
+      const i = p.issue ?? {};
+      return `NEW ISSUE #${i.number ?? 0}: ${short(i.title)}`;
+    }
+    case "pull_request_review": {
+      if (action !== "submitted") {
+        return null;
+      }
+      const pr = p.pull_request ?? {};
+      return `REVIEW #${pr.number ?? 0} ${(p.review?.state ?? "").toUpperCase()} by ${login(p.review?.user)}`;
+    }
+    case "workflow_run": {
+      const r = p.workflow_run ?? {};
+      const c = r.conclusion ?? "";
+      if (action !== "completed" || (c !== "failure" && c !== "cancelled" && c !== "timed_out")) {
+        return null;
+      }
+      const branch = r.head_branch ?? "";
+      const m = branch.match(/pr-(\d+)/);
+      if (r.event === "merge_group" && m != null) {
+        return `QUEUE FAIL #${m[1]} run ${r.id ?? 0}`;
+      }
+      if (branch === "main" || r.event === "schedule") {
+        return `RED ${r.name ?? "workflow"} on ${branch} (${c}) run ${r.id ?? 0}`;
+      }
+      return null;
+    }
+    case "ping":
+      return "GITHUB webhook connected";
+    default:
+      return null;
+  }
+}

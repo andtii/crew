@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "velt": "0.6.0",
+  "packages": [
+    {
+      "name": "http-server",
+      "version": "0.1.0",
+      "source": "git+https://github.com/velt-lang/velt?tag=v0.6.0&path=packages/http-server#3282544e5960126c70b245e82515d860807f2992",
+      "checksum": "sha256:a0d2db05515b35e7e11b72f1f7796e2f23778e47a9b94d36fcf236274697447a"
+    }
+  ]
+}

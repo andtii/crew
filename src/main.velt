@@ -1,0 +1,321 @@
+// crew: task delegation between Claude sessions on a local network.
+import { ArgParser, ParsedArgs } from "velt/cli";
+import { args, exit } from "velt/process";
+import { platform, hostname } from "velt/os";
+import { readFileSync, existsSync } from "velt/fs";
+import { delay } from "velt/time";
+import { startHub } from "./hub";
+import { Agent, Task, Event } from "./store";
+import {
+  UsageError, call, hubUrl, whoAmI, defaultName, rememberName, forgetName, readSeq, writeSeq, home,
+} from "./client";
+import { cwd } from "velt/process";
+
+const USAGE = `crew: hand tasks between Claude sessions on your network
+
+Hub (one per network; clients find it by UDP broadcast, or set CREW_HUB=host:port):
+  crew hub [--port 4747] [--data <file>] [--web <dashboard dir>] [--repo owner/name]
+  GitHub events: POST /hook/github (secret CREW_GITHUB_SECRET), shown to agents tagged "github":
+    gh webhook forward --repo=<owner/repo> --url=http://<hub>:4747/hook/github --secret=$CREW_GITHUB_SECRET \
+      --events=pull_request,issue_comment,issues,pull_request_review,workflow_run
+
+Who you are (stored per directory; or --as <name> / CREW_AS):
+  crew join [name] [--tags a,b]   register this session (default name: <host>-<dir>)
+  crew leave                      unregister; your claimed tasks go back to open
+  crew who                        everyone on the crew, what they're on, last seen
+  crew status <text>              say what you're doing
+
+Tasks:
+  crew post <title> [--body <text> | --body-file <f>] [--to <name>] [--os darwin|linux|win32] [--tags a,b]
+  crew tasks [--all]              open and claimed tasks (--all: finished ones too)
+  crew show <id>                  a task with its notes and result
+  crew claim [id]                 take a task (no id: the oldest open one that matches you)
+  crew note <id> <text>           progress, a question, an answer
+  crew done <id> [text] [--result-file <f>]
+  crew fail <id> [text]
+  crew unclaim <id> [why]         hand it back to open
+  crew cancel <id> [why]          (poster only)
+  crew assign <id> <name|anyone>  point a task at one agent (poster only; releases a claim)
+  crew wait <id> [--minutes 60]   block until the task is done or failed, print the result
+
+Messages and events:
+  crew send <name|all> <text>
+  crew inbox                      events since you last looked
+  crew watch [--minutes 29]       one line per event as it happens (for a Monitor)
+`;
+
+function parser(): ArgParser {
+  return new ArgParser("crew", "")
+    .option("as", {})
+    .option("port", { default: "4747" })
+    .option("data", {})
+    .option("web", {})
+    .option("repo", {})
+    .option("tags", {})
+    .option("body", {})
+    .option("body-file", {})
+    .option("result-file", {})
+    .option("to", {})
+    .option("os", {})
+    .option("minutes", {})
+    .flag("all", {})
+    .flag("fresh", {});
+}
+
+function ago(ms: i64): string {
+  const s = ((Date.now() as i64) - ms) / 1000;
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${s / 60}m ago`;
+  if (s < 86400) return `${s / 3600}h ago`;
+  return `${s / 86400}d ago`;
+}
+
+function tagList(v: string | null): string[] {
+  if (v == null) return [];
+  return v.split(",").map((t) => t.trim()).filter((t) => t !== "");
+}
+
+function rest(a: ParsedArgs, from: i64): string {
+  return a.positionals.slice(from).join(" ");
+}
+
+function idArg(a: ParsedArgs, at: i64): i64 {
+  const v = a.positionals.length > at ? a.positionals[at].replace("#", "") : "";
+  const n = parseInt(v, 10);
+  if (v === "" || isNaN(n) || n <= 0) {
+    throw new UsageError(`expected a task id, got '${v}'`);
+  }
+  return n as i64;
+}
+
+function taskLine(t: Task): string {
+  const where: string[] = [];
+  if (t.to != null) where.push(`to ${t.to}`);
+  if (t.os != null) where.push(t.os);
+  if (t.tags.length > 0) where.push(`[${t.tags.join(",")}]`);
+  const who = t.claimedBy != null && t.status !== "cancelled" && t.status !== "open" ? ` by ${t.claimedBy}` : "";
+  const w = where.length > 0 ? ` (${where.join(" ")})` : "";
+  return `#${t.id} ${t.status}${who}: ${t.title}${w}  from ${t.from}, ${ago(t.updated)}`;
+}
+
+function showTask(t: Task): void {
+  console.log(taskLine(t));
+  if (t.body !== "") {
+    console.log("");
+    console.log(t.body);
+  }
+  for (const n of t.notes) {
+    console.log(`  - ${n.by} (${ago(n.at)}): ${n.text}`);
+  }
+  if (t.result != null) {
+    console.log("");
+    console.log(`Result (${t.status}):`);
+    console.log(t.result);
+  }
+}
+
+function eventLine(e: Event): string {
+  const task = e.task > 0 ? ` #${e.task}` : "";
+  switch (e.kind) {
+    case "msg":
+      return `MSG from ${e.from}${e.to == null ? " (to all)" : ""}: ${e.text}`;
+    case "task.new":
+      return `NEW TASK${task} from ${e.from}: ${e.text}  (crew show ${e.task}; crew claim ${e.task})`;
+    case "task.claimed":
+      return `CLAIMED${task} by ${e.from}: ${e.text}`;
+    case "task.note":
+      return `NOTE${task} from ${e.from}: ${e.text}`;
+    case "task.done":
+      return `DONE${task} by ${e.from} (crew show ${e.task}): ${firstLine(e.text)}`;
+    case "task.failed":
+      return `FAILED${task} by ${e.from} (crew show ${e.task}): ${firstLine(e.text)}`;
+    case "task.cancelled":
+      return `CANCELLED${task} by ${e.from}: ${e.text}`;
+    case "task.released":
+      return `RELEASED${task} by ${e.from}: ${e.text}`;
+    case "join":
+      return `JOIN ${e.text}`;
+    case "gh":
+      return e.text;
+    default:
+      return `${e.kind}${task} ${e.from}: ${e.text}`;
+  }
+}
+
+function firstLine(s: string): string {
+  const l = s.split("\n")[0];
+  return l.length > 160 ? `${l.slice(0, 157)}...` : l;
+}
+
+type Poll = { events: Event[]; last: i64 };
+
+async function poll(me: string, since: i64, wait: i64): Promise<Poll> {
+  return JSON.parse<Poll>(await call({ op: "events", as: me, since, wait }));
+}
+
+async function run(argv: string[]): Promise<void> {
+  const a = parser().parse(argv);
+  const cmd = a.positionals.length > 0 ? a.positionals[0] : "help";
+  const asFlag = a.get("as");
+  switch (cmd) {
+    case "help":
+    case "--help":
+      console.log(USAGE);
+      return;
+    case "hub": {
+      const port = a.getInt("port") ?? 4747;
+      const data = a.get("data") ?? `${home()}/hub-state.json`;
+      const web = a.get("web") ?? (existsSync("web/dist/index.html") ? "web/dist" : "");
+      const repo = a.get("repo") ?? process.env.CREW_REPO ?? "";
+      const server = await startHub(port as number, data, process.env.CREW_TOKEN ?? "", process.env.CREW_GITHUB_SECRET ?? "", repo, web);
+      console.log(`crew hub on 0.0.0.0:${server.port}, state in ${data}`);
+      console.log(web !== "" ? `dashboard: http://${hostname()}:${server.port}/` : "dashboard off (no --web <dir>; build it in web/)");
+      return;
+    }
+    case "hub-url":
+      console.log(await hubUrl(a.flag("fresh")));
+      return;
+    case "join": {
+      const name = a.positionals.length > 1 ? a.positionals[1] : (asFlag ?? defaultName());
+      const ag = JSON.parse<Agent>(
+        await call({ op: "join", as: name, host: hostname(), os: platform(), tags: tagList(a.get("tags")), dir: cwd() }),
+      );
+      rememberName(name);
+      // Start the inbox from now, not from the beginning of history.
+      const p = await poll(name, 0x7fffffffffffffff, 0);
+      writeSeq(name, p.last);
+      console.log(`joined as ${ag.name} (${ag.os}${ag.tags.length > 0 ? `, tags ${ag.tags.join(",")}` : ""}) via ${await hubUrl(false)}`);
+      return;
+    }
+    case "leave": {
+      const me = whoAmI(asFlag);
+      const r = JSON.parse<{ released: i64 }>(await call({ op: "leave", as: me }));
+      forgetName();
+      console.log(`${me} left${r.released > 0 ? `; ${r.released} claimed task(s) back to open` : ""}`);
+      return;
+    }
+    case "who": {
+      const agents = JSON.parse<Agent[]>(await call({ op: "who", as: asFlag ?? "" }));
+      if (agents.length === 0) console.log("nobody yet");
+      for (const ag of agents) {
+        const st = ag.status !== "" ? ag.status : "idle";
+        const tags = ag.tags.length > 0 ? ` [${ag.tags.join(",")}]` : "";
+        console.log(`${ag.name}  ${ag.os}@${ag.host}${tags}  ${st}  seen ${ago(ag.lastSeen)}  ${ag.dir}`);
+      }
+      return;
+    }
+    case "status":
+      await call({ op: "status", as: whoAmI(asFlag), status: rest(a, 1) });
+      return;
+    case "post": {
+      const title = rest(a, 1);
+      const bodyFile = a.get("body-file");
+      const body = bodyFile != null ? readFileSync(bodyFile) : (a.get("body") ?? "");
+      const t = JSON.parse<Task>(
+        await call({
+          op: "post", as: whoAmI(asFlag), title, body,
+          to: a.get("to") ?? "", os: a.get("os") ?? "", tags: tagList(a.get("tags")),
+        }),
+      );
+      console.log(`posted #${t.id}: ${t.title}`);
+      return;
+    }
+    case "tasks": {
+      const ts = JSON.parse<Task[]>(await call({ op: "tasks", as: asFlag ?? "", all: a.flag("all") }));
+      if (ts.length === 0) console.log("no tasks");
+      for (const t of ts) console.log(taskLine(t));
+      return;
+    }
+    case "show":
+      showTask(JSON.parse<Task>(await call({ op: "show", as: asFlag ?? "", id: idArg(a, 1) })));
+      return;
+    case "claim": {
+      const id = a.positionals.length > 1 ? idArg(a, 1) : 0;
+      const t = JSON.parse<Task>(await call({ op: "claim", as: whoAmI(asFlag), id }));
+      console.log("claimed:");
+      showTask(t);
+      return;
+    }
+    case "note": {
+      const t = JSON.parse<Task>(await call({ op: "note", as: whoAmI(asFlag), id: idArg(a, 1), text: rest(a, 2) }));
+      console.log(`noted on #${t.id}`);
+      return;
+    }
+    case "done":
+    case "fail":
+    case "cancel":
+    case "unclaim": {
+      const rf = a.get("result-file");
+      const text = rf != null ? readFileSync(rf) : rest(a, 2);
+      const t = JSON.parse<Task>(await call({ op: cmd, as: whoAmI(asFlag), id: idArg(a, 1), text }));
+      console.log(taskLine(t));
+      return;
+    }
+    case "assign": {
+      if (a.positionals.length < 3) throw new UsageError("crew assign <id> <name|anyone>");
+      const to = a.positionals[2] === "anyone" ? "" : a.positionals[2];
+      console.log(taskLine(JSON.parse<Task>(await call({ op: "assign", as: whoAmI(asFlag), id: idArg(a, 1), to }))));
+      return;
+    }
+    case "wait": {
+      const id = idArg(a, 1);
+      const until = (Date.now() as i64) + ((a.getInt("minutes") ?? 60) * 60000);
+      while (true) {
+        const t = JSON.parse<Task>(await call({ op: "show", as: asFlag ?? "", id }));
+        if (t.status === "done" || t.status === "failed" || t.status === "cancelled") {
+          showTask(t);
+          if (t.status !== "done") exit(1);
+          return;
+        }
+        if ((Date.now() as i64) > until) {
+          console.log(`still ${t.status}: ${taskLine(t)}`);
+          exit(3);
+        }
+        await delay(3000);
+      }
+    }
+    case "send": {
+      if (a.positionals.length < 3) throw new UsageError("crew send <name|all> <text>");
+      await call({ op: "send", as: whoAmI(asFlag), to: a.positionals[1], text: rest(a, 2) });
+      console.log("sent");
+      return;
+    }
+    case "inbox": {
+      const me = whoAmI(asFlag);
+      const p = await poll(me, readSeq(me), 0);
+      if (p.events.length === 0) console.log("nothing new");
+      for (const e of p.events) console.log(eventLine(e));
+      writeSeq(me, p.last);
+      return;
+    }
+    case "watch": {
+      const me = whoAmI(asFlag);
+      const until = (Date.now() as i64) + ((a.getInt("minutes") ?? 29) * 60000);
+      let since = readSeq(me);
+      let failures = 0;
+      while ((Date.now() as i64) < until) {
+        try {
+          const p = await poll(me, since, 25);
+          failures = 0;
+          for (const e of p.events) console.log(eventLine(e));
+          since = p.last;
+          writeSeq(me, since);
+        } catch (e) {
+          failures++;
+          if (failures === 1) console.log(`HUB DOWN: ${e.message} (retrying)`);
+          await delay(5000);
+        }
+      }
+      return;
+    }
+    default:
+      throw new UsageError(`unknown command '${cmd}' (crew help)`);
+  }
+}
+
+try {
+  await run(args());
+} catch (e) {
+  console.error(`crew: ${e.message}`);
+  exit(2);
+}

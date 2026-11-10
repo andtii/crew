@@ -1,0 +1,14 @@
+import type { Package } from "velt/package";
+
+export const pkg: Package = {
+  name: "crew",
+  version: "0.1.0",
+  velt: "0.6",
+  dependencies: {
+    "http-server": {
+      git: "https://github.com/velt-lang/velt",
+      tag: "v0.6.0",
+      path: "packages/http-server",
+    },
+  },
+};

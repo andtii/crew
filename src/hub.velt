@@ -1,0 +1,248 @@
+// The hub: one per network. Holds the state behind a Mutex, saves it after every change, answers
+// RPCs over HTTP and discovery pings over UDP.
+
+import { serve, serveFile, resolveUnder, HttpServer } from "http-server";
+import { bindUdp } from "velt/net/udp";
+import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from "velt/fs";
+import { dirname } from "velt/path";
+import { delay } from "velt/time";
+import { verify, describe } from "./github";
+import { Store, State, CrewError, emptyState, Event, OPERATOR } from "./store";
+
+export const DISCOVERY_PORT = 47470;
+
+export type Rpc = {
+  op: string;
+  as?: string;
+  host?: string;
+  os?: string;
+  tags?: string[];
+  dir?: string;
+  status?: string;
+  id?: i64;
+  title?: string;
+  body?: string;
+  to?: string;
+  text?: string;
+  since?: i64;
+  wait?: i64;
+  all?: bool;
+};
+
+type Reply = { status: number; body: string };
+
+function ok<T>(value: T): Reply {
+  return { status: 200, body: JSON.stringify(value) };
+}
+
+function nowMs(): i64 {
+  return Date.now() as i64;
+}
+
+function need(v: string | undefined, what: string): string {
+  if (v == null || v === "") {
+    throw new CrewError(400, `missing ${what}`);
+  }
+  return v;
+}
+
+function needId(r: Rpc): i64 {
+  const id = r.id ?? 0;
+  if (id <= 0) {
+    throw new CrewError(400, "missing task id");
+  }
+  return id;
+}
+
+function orNull(v: string | undefined): string | null {
+  return v == null || v === "" ? null : v;
+}
+
+// Applies one RPC. Returns the reply and whether the state changed.
+function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
+  const me = r.as ?? "";
+  if (me !== "" && me !== OPERATOR && r.op !== "leave") {
+    st.touch(me, now);
+  }
+  switch (r.op) {
+    case "join":
+      return ok(st.join(need(r.as, "name"), r.host ?? "", r.os ?? "", r.tags ?? [], r.dir ?? "", now));
+    case "leave":
+      return ok({ released: st.leave(need(r.as, "name"), now) });
+    case "status": {
+      st.touch(need(r.as, "name"), now).status = r.status ?? "";
+      return ok({ ok: true });
+    }
+    case "who":
+      return ok(st.s.agents);
+    case "post":
+      return ok(st.post(need(r.as, "name"), need(r.title, "title"), r.body ?? "", orNull(r.to), orNull(r.os), r.tags ?? [], now));
+    case "tasks": {
+      const all = r.all ?? false;
+      return ok(st.s.tasks.filter((t) => all || t.status === "open" || t.status === "claimed"));
+    }
+    case "show":
+      return ok(st.task(needId(r)));
+    case "claim":
+      return ok(st.claim(need(r.as, "name"), r.id ?? 0, now));
+    case "note":
+      return ok(st.note(need(r.as, "name"), needId(r), need(r.text, "text"), now));
+    case "done":
+      return ok(st.finish(need(r.as, "name"), needId(r), "done", r.text ?? "", now));
+    case "fail":
+      return ok(st.finish(need(r.as, "name"), needId(r), "failed", r.text ?? "", now));
+    case "cancel":
+      return ok(st.finish(need(r.as, "name"), needId(r), "cancelled", r.text ?? "", now));
+    case "unclaim":
+      return ok(st.unclaim(need(r.as, "name"), needId(r), r.text ?? "handed back", now));
+    case "assign":
+      return ok(st.assign(need(r.as, "name"), needId(r), r.to ?? "", now));
+    case "snapshot": {
+      const evs = st.s.events;
+      return ok({
+        agents: st.s.agents,
+        tasks: st.s.tasks,
+        events: evs.slice(evs.length > 300 ? evs.length - 300 : 0),
+        last: st.lastSeq(),
+        repo,
+        now,
+      });
+    }
+    case "send": {
+      st.send(need(r.as, "name"), need(r.to, "recipient"), need(r.text, "text"), now);
+      return ok({ ok: true });
+    }
+    default:
+      throw new CrewError(400, `unknown op ${r.op}`);
+  }
+}
+
+function handle(st: Store, r: Rpc, now: i64, repo: string): Reply {
+  try {
+    return apply(st, r, now, repo);
+  } catch (e) {
+    return { status: e.status, body: JSON.stringify({ error: e.message }) };
+  }
+}
+
+function load(path: string): State {
+  if (!existsSync(path)) {
+    return emptyState();
+  }
+  try {
+    return JSON.parse<State>(readFileSync(path));
+  } catch (e) {
+    console.error(`crew hub: ignoring unreadable state ${path}: ${e.message}`);
+    return emptyState();
+  }
+}
+
+function save(path: string, s: State): void {
+  try {
+    const tmp = `${path}.tmp`;
+    writeFileSync(tmp, JSON.stringify(s));
+    renameSync(tmp, path);
+  } catch (e) {
+    console.error(`crew hub: could not save ${path}: ${e.message}`);
+  }
+}
+
+function jsonResponse(body: string, status: number): Response {
+  const res = new Response(body, { status });
+  res.headers.set("content-type", "application/json");
+  return res;
+}
+
+type Poll = { events: Event[]; last: i64 };
+
+export async function startHub(port: number, dataPath: string, token: string, ghSecret: string, repo: string, webRoot: string): Promise<HttpServer> {
+  mkdirSync(dirname(dataPath), { recursive: true });
+  const store = shared(new Mutex<Store>(new Store(load(dataPath))));
+  const server = await serve({ port, host: "0.0.0.0" }, async (req: Request): Promise<Response> => {
+    const path = new URL(req.url).pathname;
+    if (path === "/health") {
+      return new Response("crew ok\n");
+    }
+    if (path === "/hook/github" && req.method === "POST") {
+      const body = await req.text();
+      if (!verify(ghSecret, body, req.headers.get("x-hub-signature-256"))) {
+        return new Response("bad signature\n", { status: 401 });
+      }
+      const line = describe(req.headers.get("x-github-event") ?? "", body);
+      if (line != null) {
+        store.with((s) => {
+          s.emit(nowMs(), "gh", "github", null, 0, line);
+          save(dataPath, s.s);
+        });
+      }
+      return new Response("ok\n");
+    }
+    if (path !== "/rpc") {
+      if (req.method === "GET" && webRoot !== "") {
+        const file = await resolveUnder(webRoot, path === "/" ? "/index.html" : path);
+        if (file != null) {
+          return await serveFile(req, file);
+        }
+        const index = await resolveUnder(webRoot, "/index.html");
+        if (index != null) {
+          return await serveFile(req, index);
+        }
+      }
+      return new Response(`{"error":"POST /rpc"}`, { status: 404 });
+    }
+    if (req.method !== "POST") {
+      return new Response(`{"error":"POST /rpc"}`, { status: 405 });
+    }
+    if (token !== "" && req.headers.get("x-crew-token") !== token) {
+      return new Response(`{"error":"bad or missing CREW_TOKEN"}`, { status: 401 });
+    }
+    let r: Rpc = { op: "" };
+    try {
+      r = JSON.parse<Rpc>(await req.text());
+    } catch (e) {
+      return new Response(JSON.stringify({ error: `bad request: ${e.message}` }), { status: 400 });
+    }
+    if (r.op === "events" || r.op === "feed") {
+      const all = r.op === "feed";
+      // Long poll: answer as soon as something arrives for this agent, or after `wait` seconds.
+      const me = r.as ?? "";
+      const since = r.since ?? 0;
+      const until = nowMs() + (r.wait ?? 0) * 1000;
+      while (true) {
+        const p: Poll = store.with((s) => {
+          if (me !== "" && me !== OPERATOR) {
+            s.touch(me, nowMs());
+          }
+          return { events: all ? s.feed(since) : s.eventsFor(me, since), last: s.lastSeq() };
+        });
+        if (p.events.length > 0 || nowMs() >= until) {
+          return jsonResponse(JSON.stringify(p), 200);
+        }
+        await delay(300);
+      }
+    }
+    const reply = store.with((s) => {
+      const out = handle(s, r, nowMs(), repo);
+      save(dataPath, s.s);
+      return out;
+    });
+    return jsonResponse(reply.body, reply.status);
+  });
+  spawn(answerDiscovery(server.port));
+  return server;
+}
+
+// Replies "crew <port>" to every "crew?" datagram, so clients find the hub without configuration.
+async function answerDiscovery(port: number): Promise<void> {
+  try {
+    const sock = await bindUdp(`0.0.0.0:${DISCOVERY_PORT}`);
+    while (true) {
+      const d = await sock.recvFrom(64);
+      if (d.text() === "crew?") {
+        await sock.sendTextTo(`crew ${port}`, d.addr);
+      }
+    }
+  } catch (e) {
+    console.error(`crew hub: discovery off (udp ${DISCOVERY_PORT}): ${e.message}`);
+  }
+}

@@ -1,0 +1,173 @@
+// Client side: finding the hub, who "I" am, and calling the hub's RPCs.
+
+import { bindUdp } from "velt/net/udp";
+import { timeout } from "velt/task";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, removeSync } from "velt/fs";
+import { cwd } from "velt/process";
+import { hostname } from "velt/os";
+import { DISCOVERY_PORT, Rpc } from "./hub";
+
+export class UsageError extends Error {}
+
+export function home(): string {
+  const h = process.env.HOME ?? process.env.USERPROFILE ?? ".";
+  return `${h}/.crew`;
+}
+
+function ensureHome(): string {
+  const d = home();
+  mkdirSync(d, { recursive: true });
+  return d;
+}
+
+// ---- identity: `--as`, else CREW_AS, else the name `crew join` stored for this directory ----
+
+type Ids = Record<string, string>;
+
+function readIds(): Ids {
+  const p = `${home()}/ids.json`;
+  if (!existsSync(p)) {
+    return {};
+  }
+  try {
+    return JSON.parse<Ids>(readFileSync(p));
+  } catch (e) {
+    return {};
+  }
+}
+
+export function rememberName(name: string): void {
+  const ids = readIds();
+  ids[cwd()] = name;
+  writeFileSync(`${ensureHome()}/ids.json`, JSON.stringify(ids));
+}
+
+export function forgetName(): void {
+  const ids = readIds();
+  const out: Ids = {};
+  const here = cwd();
+  for (const [k, v] of Object.entries(ids)) {
+    if (k !== here) {
+      out[k] = v;
+    }
+  }
+  writeFileSync(`${ensureHome()}/ids.json`, JSON.stringify(out));
+}
+
+export function whoAmI(flag: string | null): string {
+  if (flag != null && flag !== "") {
+    return flag;
+  }
+  const env = process.env.CREW_AS;
+  if (env != null && env !== "") {
+    return env;
+  }
+  const stored = readIds()[cwd()];
+  if (stored != null) {
+    return stored;
+  }
+  throw new UsageError(`who are you? run \`crew join <name>\` in this directory, or pass --as <name>`);
+}
+
+export function defaultName(): string {
+  const h = hostname();
+  const base = h === "" ? "agent" : h.split(".")[0].toLowerCase();
+  const parts = cwd().split(/[\\/]/).filter((p) => p !== "");
+  return parts.length > 0 ? `${base}-${parts[parts.length - 1]}` : base;
+}
+
+// ---- last event seen, per agent ----
+
+export function readSeq(name: string): i64 {
+  const p = `${home()}/seq-${name}`;
+  if (!existsSync(p)) {
+    return 0;
+  }
+  return (parseInt(readFileSync(p).trim(), 10) || 0) as i64;
+}
+
+export function writeSeq(name: string, seq: i64): void {
+  writeFileSync(`${ensureHome()}/seq-${name}`, `${seq}`);
+}
+
+// ---- finding the hub: CREW_HUB, else the cached address, else a UDP broadcast ----
+
+async function discover(): Promise<string | null> {
+  try {
+    const sock = await bindUdp("0.0.0.0:0");
+    sock.setBroadcast(true);
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await sock.sendTextTo("crew?", `255.255.255.255:${DISCOVERY_PORT}`);
+        try {
+          const d = await timeout(sock.recvFrom(64), 700);
+          const text = d.text();
+          if (text.startsWith("crew ")) {
+            const ip = d.addr.slice(0, d.addr.lastIndexOf(":"));
+            return `http://${ip}:${text.slice(5).trim()}`;
+          }
+        } catch (e) {
+          // no answer yet; ask again
+        }
+      }
+    } finally {
+      sock.close();
+    }
+  } catch (e) {
+    return null;
+  }
+  return null;
+}
+
+async function reachable(url: string): Promise<bool> {
+  try {
+    const r = await timeout(fetch(`${url}/health`), 1500);
+    return r.status === 200;
+  } catch (e) {
+    return false;
+  }
+}
+
+export async function hubUrl(fresh: bool): Promise<string> {
+  const env = process.env.CREW_HUB;
+  if (env != null && env !== "") {
+    return env.includes("://") ? env : `http://${env}`;
+  }
+  const cache = `${home()}/hub`;
+  if (!fresh && existsSync(cache)) {
+    const url = readFileSync(cache).trim();
+    if (await reachable(url)) {
+      return url;
+    }
+    removeSync(cache);
+  }
+  const found = await discover();
+  if (found == null) {
+    throw new UsageError(
+      "no crew hub found on the network. Start one with `crew hub`, or set CREW_HUB=host:port",
+    );
+  }
+  writeFileSync(`${ensureHome()}/hub`, found);
+  return found;
+}
+
+export async function call(rpc: Rpc): Promise<string> {
+  const url = await hubUrl(false);
+  const token = process.env.CREW_TOKEN ?? "";
+  const res = await fetch(`${url}/rpc`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-crew-token": token },
+    body: JSON.stringify(rpc),
+  });
+  const text = await res.text();
+  if (res.status !== 200) {
+    let msg = text;
+    try {
+      msg = JSON.parse<{ error: string }>(text).error;
+    } catch (e) {
+      // not our JSON; show it as it is
+    }
+    throw new UsageError(msg);
+  }
+  return text;
+}

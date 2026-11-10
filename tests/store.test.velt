@@ -1,0 +1,99 @@
+import { Store, emptyState, OPERATOR } from "../src/store";
+import { describe as ghLine, verify } from "../src/github";
+import { hmacSha256 } from "velt/crypto";
+import { utf8Encode, hexEncode } from "velt/encoding";
+
+function crew(): Store {
+  const s = new Store(emptyState());
+  s.join("mac", "m", "darwin", ["maintainer"], "/a", 1);
+  s.join("win", "w", "win32", ["windows"], "/b", 1);
+  s.join("lin", "l", "linux", ["linux", "bench"], "/c", 1);
+  return s;
+}
+
+function kinds(s: Store, name: string): string {
+  return s.eventsFor(name, 0).map((e) => e.kind).join(",");
+}
+
+export function test_claim_picks_a_matching_task() {
+  const s = crew();
+  s.post("mac", "win thing", "", null, "win32", [], 2);
+  s.post("mac", "bench thing", "", null, null, ["bench"], 2);
+  assertEq(s.claim("lin", 0, 3).id, 2);
+  assertEq(s.claim("win", 0, 3).id, 1);
+}
+
+export function test_explicit_claim_respects_os_and_double_claims_fail() {
+  const s = crew();
+  s.post("mac", "win thing", "", null, "win32", [], 2);
+  let msg = "";
+  try {
+    s.claim("lin", 1, 3);
+  } catch (e) {
+    msg = e.message;
+  }
+  assertEq(msg.startsWith("task #1 is for win32"), true);
+  s.claim("win", 1, 3);
+  try {
+    s.claim("win", 1, 4);
+  } catch (e) {
+    msg = e.message;
+  }
+  assertEq(msg, "task #1 is claimed (by win)");
+}
+
+export function test_events_reach_the_right_agents() {
+  const s = crew();
+  s.post("mac", "win thing", "", null, "win32", [], 2);
+  assertEq(kinds(s, "win").includes("task.new"), true);
+  assertEq(kinds(s, "lin").includes("task.new"), false);
+  s.claim("win", 1, 3);
+  s.note("win", 1, "halfway", 4);
+  s.finish("win", 1, "done", "ok", 5);
+  assertEq(s.eventsFor("mac", 0).filter((e) => e.kind !== "join").map((e) => e.kind).join(","), "task.claimed,task.note,task.done");
+  s.emit(6, "gh", "github", null, 0, "NEW PR #1");
+  assertEq(kinds(s, "mac").includes("gh"), false); // not tagged github
+}
+
+export function test_leave_releases_claims_and_operator_can_reassign() {
+  const s = crew();
+  s.post("mac", "t", "", null, null, [], 2);
+  s.claim("lin", 1, 3);
+  assertEq(s.leave("lin", 4), 1);
+  assertEq(s.task(1).status, "open");
+  s.claim("win", 1, 5);
+  const t = s.assign(OPERATOR, 1, "mac", 6);
+  assertEq(t.status, "open");
+  assertEq(t.to, "mac");
+  assertEq(s.agent(OPERATOR) == null, true);
+}
+
+export function test_only_the_poster_or_operator_cancels() {
+  const s = crew();
+  s.post("mac", "t", "", null, null, [], 2);
+  let msg = "";
+  try {
+    s.finish("win", 1, "cancelled", "", 3);
+  } catch (e) {
+    msg = e.message;
+  }
+  assertEq(msg, "only mac can cancel #1");
+  assertEq(s.finish(OPERATOR, 1, "cancelled", "", 3).status, "cancelled");
+}
+
+export function test_github_lines_and_signature() {
+  assertEq(
+    ghLine("pull_request", `{"action":"synchronize","pull_request":{"number":7,"title":"x"}}`) ?? "",
+    "PUSH #7: x",
+  );
+  assertEq(
+    ghLine("workflow_run", `{"action":"completed","workflow_run":{"id":3,"conclusion":"failure","head_branch":"gh-readonly-queue/main/pr-12-ab","event":"merge_group"}}`) ?? "",
+    "QUEUE FAIL #12 run 3",
+  );
+  assertEq(ghLine("workflow_run", `{"action":"completed","workflow_run":{"conclusion":"success"}}`) == null, true);
+  const body = `{"zen":"hi"}`;
+  const sig = `sha256=${hexEncode(hmacSha256(utf8Encode("k"), utf8Encode(body)))}`;
+  assertEq(verify("k", body, sig), true);
+  assertEq(verify("k", body, "sha256=00"), false);
+  assertEq(verify("k", body, null), false);
+}

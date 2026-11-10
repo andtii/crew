@@ -1,0 +1,17 @@
+{
+  "name": "crew-dashboard",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "sigx": "1.0.1"
+  },
+  "devDependencies": {
+    "@sigx/vite": "1.0.1",
+    "typescript": "5.9.3",
+    "vite": "8.3.7"
+  }
+}

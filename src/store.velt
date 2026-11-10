@@ -1,0 +1,333 @@
+// The hub's state: agents, tasks and the event log. Pure and synchronous, so the server keeps it
+// behind one Mutex and tests drive it directly.
+
+export type Agent = {
+  name: string;
+  host: string;
+  os: string;
+  tags: string[];
+  dir: string;
+  status: string;
+  lastSeen: i64;
+};
+
+export type Note = { at: i64; by: string; text: string };
+
+export type Task = {
+  id: i64;
+  title: string;
+  body: string;
+  from: string;
+  to: string | null; // a named agent, or null for anyone who matches
+  os: string | null; // "darwin" | "linux" | "win32", or null for any
+  tags: string[]; // every tag must be on the claiming agent
+  status: string; // open | claimed | done | failed | cancelled
+  claimedBy: string | null;
+  result: string | null;
+  notes: Note[];
+  created: i64;
+  updated: i64;
+};
+
+// `to` null: every agent sees it (filtered by task match for task.new).
+export type Event = {
+  seq: i64;
+  at: i64;
+  kind: string; // task.new | task.claimed | task.note | task.done | task.failed | task.cancelled | task.released | msg | join
+  from: string;
+  to: string | null;
+  task: i64;
+  text: string;
+};
+
+export type State = {
+  agents: Agent[];
+  tasks: Task[];
+  events: Event[];
+  nextTask: i64;
+  nextSeq: i64;
+};
+
+export class CrewError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const MAX_EVENTS = 2000;
+
+// The dashboard's identity: may cancel, hand back and reassign any task.
+export const OPERATOR = "operator";
+
+export function emptyState(): State {
+  return { agents: [], tasks: [], events: [], nextTask: 1, nextSeq: 1 };
+}
+
+export class Store {
+  s: State;
+
+  constructor(s: State) {
+    this.s = s;
+  }
+
+  agent(name: string): Agent | null {
+    return this.s.agents.find((a) => a.name === name) ?? null;
+  }
+
+  task(id: i64): Task {
+    const t = this.s.tasks.find((t) => t.id === id);
+    if (t == null) {
+      throw new CrewError(404, `no task #${id}`);
+    }
+    return t;
+  }
+
+  emit(now: i64, kind: string, from: string, to: string | null, task: i64, text: string): void {
+    this.s.events.push({ seq: this.s.nextSeq, at: now, kind, from, to, task, text });
+    this.s.nextSeq++;
+    if (this.s.events.length > MAX_EVENTS) {
+      this.s.events = this.s.events.slice(this.s.events.length - MAX_EVENTS);
+    }
+  }
+
+  // Every request from an agent refreshes it; join also sets its facts.
+  touch(name: string, now: i64): Agent {
+    if (name === OPERATOR || name === "") {
+      return { name, host: "", os: "", tags: [], dir: "", status: "", lastSeen: now };
+    }
+    let a = this.agent(name);
+    if (a == null) {
+      const fresh: Agent = { name, host: "", os: "", tags: [], dir: "", status: "", lastSeen: now };
+      this.s.agents.push(fresh);
+      a = fresh;
+    }
+    a.lastSeen = now;
+    return a;
+  }
+
+  join(name: string, host: string, os: string, tags: string[], dir: string, now: i64): Agent {
+    const isNew = this.agent(name) == null;
+    const a = this.touch(name, now);
+    a.host = host;
+    a.os = os;
+    a.tags = tags;
+    a.dir = dir;
+    if (isNew) {
+      this.emit(now, "join", name, null, 0, `${name} joined (${os} on ${host})`);
+    }
+    return a;
+  }
+
+  leave(name: string, now: i64): i64 {
+    let released: i64 = 0;
+    const mine = this.s.tasks.filter((t) => t.status === "claimed" && t.claimedBy === name).map((t) => t.id);
+    for (const id of mine) {
+      this.release(id, name, now, `${name} left`);
+      released++;
+    }
+    this.s.agents = this.s.agents.filter((a) => a.name !== name);
+    return released;
+  }
+
+  matches(t: Task, a: Agent): bool {
+    if (t.to != null) {
+      return t.to === a.name;
+    }
+    if (t.os != null && t.os !== a.os) {
+      return false;
+    }
+    return t.tags.every((tag) => a.tags.includes(tag));
+  }
+
+  audience(t: Task): string {
+    if (t.to != null) {
+      return t.to;
+    }
+    const parts: string[] = [];
+    if (t.os != null) {
+      parts.push(t.os);
+    }
+    if (t.tags.length > 0) {
+      parts.push(`[${t.tags.join(",")}]`);
+    }
+    return parts.length > 0 ? parts.join(" ") : "anyone";
+  }
+
+  post(from: string, title: string, body: string, to: string | null, os: string | null, tags: string[], now: i64): Task {
+    if (title.trim() === "") {
+      throw new CrewError(400, "a task needs a title");
+    }
+    const t: Task = {
+      id: this.s.nextTask,
+      title: title.trim(),
+      body,
+      from,
+      to,
+      os,
+      tags,
+      status: "open",
+      claimedBy: null,
+      result: null,
+      notes: [],
+      created: now,
+      updated: now,
+    };
+    this.s.nextTask++;
+    this.s.tasks.push(t);
+    this.emit(now, "task.new", from, to, t.id, t.title);
+    return t;
+  }
+
+  // Claims task `id`, or with id 0 the oldest open task that matches the agent.
+  claim(name: string, id: i64, now: i64): Task {
+    const a = this.touch(name, now);
+    let t: Task | null = null;
+    if (id === 0) {
+      t = this.s.tasks.find((x) => x.status === "open" && x.from !== name && this.matches(x, a)) ?? null;
+      if (t == null) {
+        throw new CrewError(404, "no open task matches you");
+      }
+    } else {
+      t = this.task(id);
+      if (t.status !== "open") {
+        const who = t.claimedBy ?? "nobody";
+        throw new CrewError(409, `task #${id} is ${t.status} (by ${who})`);
+      }
+      if (!this.matches(t, a)) {
+        throw new CrewError(403, `task #${id} is for ${this.audience(t)}; you are ${a.os} [${a.tags.join(",")}]`);
+      }
+    }
+    t.status = "claimed";
+    t.claimedBy = name;
+    t.updated = now;
+    a.status = `on #${t.id}`;
+    this.emit(now, "task.claimed", name, t.from, t.id, t.title);
+    return t;
+  }
+
+  note(name: string, id: i64, text: string, now: i64): Task {
+    const t = this.task(id);
+    t.notes.push({ at: now, by: name, text });
+    t.updated = now;
+    // Notes go to the other side: the poster hears from the worker, the worker from the poster.
+    const to = name === t.from ? t.claimedBy : t.from;
+    this.emit(now, "task.note", name, to, t.id, text);
+    return t;
+  }
+
+  finish(name: string, id: i64, status: string, result: string, now: i64): Task {
+    const t = this.task(id);
+    if (t.status !== "claimed" && t.status !== "open") {
+      throw new CrewError(409, `task #${id} is already ${t.status}`);
+    }
+    if (status === "cancelled") {
+      if (name !== t.from && name !== OPERATOR) {
+        throw new CrewError(403, `only ${t.from} can cancel #${id}`);
+      }
+    } else if (t.claimedBy !== name) {
+      throw new CrewError(403, `task #${id} is not claimed by ${name}`);
+    }
+    const worker = t.claimedBy;
+    t.status = status;
+    t.result = result;
+    t.updated = now;
+    if (worker != null) {
+      const w = this.agent(worker);
+      if (w != null) {
+        w.status = "";
+      }
+    }
+    const to = status === "cancelled" ? worker : t.from;
+    this.emit(now, `task.${status}`, name, to, t.id, result);
+    return t;
+  }
+
+  release(id: i64, name: string, now: i64, why: string): void {
+    const t = this.task(id);
+    const w = t.claimedBy == null ? null : this.agent(t.claimedBy);
+    if (w != null) {
+      w.status = "";
+    }
+    t.status = "open";
+    t.claimedBy = null;
+    t.updated = now;
+    t.notes.push({ at: now, by: name, text: `released: ${why}` });
+    this.emit(now, "task.released", name, t.from, t.id, why);
+  }
+
+  unclaim(name: string, id: i64, why: string, now: i64): Task {
+    const t = this.task(id);
+    if (t.status !== "claimed") {
+      throw new CrewError(409, `task #${id} is ${t.status}`);
+    }
+    if (t.claimedBy !== name && t.from !== name && name !== OPERATOR) {
+      throw new CrewError(403, `task #${id} is claimed by ${t.claimedBy ?? "nobody"}`);
+    }
+    this.release(id, name, now, why);
+    return t;
+  }
+
+  // Points a task at one agent (or back at anyone with ""), releasing it if someone holds it.
+  assign(name: string, id: i64, to: string, now: i64): Task {
+    const t = this.task(id);
+    if (t.status !== "open" && t.status !== "claimed") {
+      throw new CrewError(409, `task #${id} is ${t.status}`);
+    }
+    if (name !== t.from && name !== OPERATOR) {
+      throw new CrewError(403, `only ${t.from} can reassign #${id}`);
+    }
+    if (to !== "" && this.agent(to) == null) {
+      throw new CrewError(404, `no agent ${to}`);
+    }
+    if (t.status === "claimed") {
+      this.release(id, name, now, to === "" ? "reassigned to anyone" : `reassigned to ${to}`);
+    }
+    t.to = to === "" ? null : to;
+    t.updated = now;
+    this.emit(now, "task.new", name, t.to, t.id, t.title);
+    return t;
+  }
+
+  // Every event after `since`, unfiltered: what the dashboard shows.
+  feed(since: i64): Event[] {
+    return this.s.events.filter((e) => e.seq > since);
+  }
+
+  send(from: string, to: string, text: string, now: i64): void {
+    if (to !== "all" && this.agent(to) == null) {
+      throw new CrewError(404, `no agent ${to} (crew who lists them)`);
+    }
+    this.emit(now, "msg", from, to === "all" ? null : to, 0, text);
+  }
+
+  // The events after `since` that `name` should see: addressed to it, or broadcast (new tasks only
+  // when they match it), never its own.
+  eventsFor(name: string, since: i64): Event[] {
+    const a = this.agent(name);
+    return this.s.events.filter((e) => {
+      if (e.seq <= since || e.from === name) {
+        return false;
+      }
+      if (e.to != null) {
+        return e.to === name;
+      }
+      if (e.kind === "gh") {
+        return a != null && a.tags.includes("github");
+      }
+      if (e.kind === "task.new") {
+        if (a == null) {
+          return true;
+        }
+        const t = this.s.tasks.find((x) => x.id === e.task);
+        return t != null && t.status === "open" && this.matches(t, a);
+      }
+      return true;
+    });
+  }
+
+  lastSeq(): i64 {
+    return this.s.nextSeq - 1;
+  }
+}
