@@ -219,10 +219,15 @@ async function run(argv: string[]): Promise<void> {
         await call({ op: "join", as: name, host: hostname(), os: platform(), tags, dir: cwd() }),
       );
       rememberName(name);
-      // Start the inbox from now, not from the beginning of history.
+      // A new name starts its inbox from now, not from the beginning of history. A name that
+      // joins again keeps its place, so what arrived meanwhile is still unread; unless the place
+      // is past the hub's last event (a hub that started over with a fresh state).
       const p = await poll(name, 0x7fffffffffffffff, 0);
-      writeSeq(name, p.last);
-      console.log(`joined as ${ag.name} (${ag.os}${ag.tags.length > 0 ? `, tags ${ag.tags.join(",")}` : ""}) via ${await hubUrl(false)}`);
+      const saved = readSeq(name);
+      const kept = saved > 0 && saved <= p.last;
+      writeSeq(name, kept ? saved : p.last);
+      const unread = kept ? p.last - saved : 0;
+      console.log(`joined as ${ag.name} (${ag.os}${ag.tags.length > 0 ? `, tags ${ag.tags.join(",")}` : ""}) via ${await hubUrl(false)}${unread > 0 ? `; ${unread} event(s) since you last looked: crew inbox` : ""}`);
       return;
     }
     case "leave": {
