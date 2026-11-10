@@ -2,13 +2,17 @@
 # Installs crew for Claude Code on macOS and Linux: builds it, links it into ~/.local/bin, installs
 # the /crew command, and adds the SessionStart/SessionEnd hooks so every session joins the crew.
 #   ./install.sh --tags linux,bench [--hub host:4747] [--token secret]
+#   ./install.sh ... --run-hub [--hub-data <file>] [--repo owner/name]
+# --run-hub also makes this machine the hub: it builds the dashboard (web/dist) and registers the
+# hub to start at login (a launchd agent on macOS, a systemd user unit on Linux), and starts it now.
 # Run it again after `git pull` to update. Hub, tags and token go in ~/.crew/env, which the hooks read.
 set -euo pipefail
-tags="" hub="" token=""
+tags="" hub="" token="" run_hub="" hub_data="" gh_repo=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --tags) tags=$2; shift 2;; --hub) hub=$2; shift 2;; --token) token=$2; shift 2;;
-    *) echo "usage: $0 [--tags a,b] [--hub host:port] [--token secret]" >&2; exit 2;;
+    --run-hub) run_hub=1; shift;; --hub-data) hub_data=$2; shift 2;; --repo) gh_repo=$2; shift 2;;
+    *) echo "usage: $0 [--tags a,b] [--hub host:port] [--token secret] [--run-hub [--hub-data f] [--repo o/n]]" >&2; exit 2;;
   esac
 done
 repo=$(cd "$(dirname "$0")" && pwd)
@@ -52,6 +56,44 @@ for d in sorted(dirs):
   json.dump(settings, open(path, "w"), indent=2)
   print(f"hooks added to {path} (backup: settings.json.bak)")
 PY
+
+if [ -n "$run_hub" ]; then
+  echo "building the dashboard (npm run build in web)..."
+  (cd "$repo/web" && npm ci --no-audit --no-fund && npm run build)
+  hub_data=${hub_data:-$HOME/.crew/hub-state.json}
+  args=(hub --data "$hub_data" --web "$repo/web/dist")
+  [ -n "$gh_repo" ] && args+=(--repo "$gh_repo")
+  log=$HOME/.crew/hub.log
+  if [ "$(uname)" = Darwin ]; then
+    plist=~/Library/LaunchAgents/dev.crew.hub.plist
+    mkdir -p ~/Library/LaunchAgents
+    { echo '<?xml version="1.0" encoding="UTF-8"?>'
+      echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+      echo '<plist version="1.0"><dict><key>Label</key><string>dev.crew.hub</string><key>ProgramArguments</key><array>'
+      echo "<string>$HOME/.crew/bin/crew</string>"; for a in "${args[@]}"; do echo "<string>$a</string>"; done
+      echo "</array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/>"
+      echo "<key>StandardOutPath</key><string>$log</string><key>StandardErrorPath</key><string>$log</string></dict></plist>"
+    } > "$plist"
+    launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null || true
+    launchctl bootstrap "gui/$(id -u)" "$plist"
+    echo "hub registered as launchd agent dev.crew.hub (log: $log, state: $hub_data)"
+  else
+    mkdir -p ~/.config/systemd/user
+    { echo "[Unit]"; echo "Description=crew hub"; echo; echo "[Service]"
+      printf 'ExecStart=%s' "$HOME/.crew/bin/crew"; for a in "${args[@]}"; do printf ' "%s"' "$a"; done; echo
+      echo "Restart=on-failure"; echo "StandardOutput=append:$log"; echo "StandardError=append:$log"
+      echo; echo "[Install]"; echo "WantedBy=default.target"
+    } > ~/.config/systemd/user/crew-hub.service
+    systemctl --user daemon-reload
+    systemctl --user enable crew-hub.service >/dev/null
+    systemctl --user restart crew-hub.service
+    echo "hub registered as systemd user unit crew-hub (log: $log, state: $hub_data)"
+    echo "note: to keep it running while logged out: loginctl enable-linger $USER"
+  fi
+  sleep 2
+  # The hub's own machine reaches it locally, whatever CREW_HUB other machines use.
+  if [ -z "$hub" ]; then export CREW_HUB=127.0.0.1:4747; fi
+fi
 
 echo
 if ~/.crew/bin/crew who >/dev/null && ~/.crew/bin/crew hub-url; then

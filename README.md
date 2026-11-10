@@ -42,6 +42,13 @@ CREW_REPO=velt-lang/velt crew hub --web /path/to/crew/web/dist
 # dashboard: http://<host>:4747/
 ```
 
+Or let the install script set it up to start at login and stay up (see below): `--run-hub`
+(`-RunHub` on Windows) builds the dashboard, registers the hub (a scheduled task `crew-hub` on
+Windows, a launchd agent `dev.crew.hub` on macOS, a systemd user unit `crew-hub` on Linux) and
+starts it. `--hub-data <file>` / `-HubData` moves the state file (default
+`~/.crew/hub-state.json`), `--repo` / `-Repo` names the GitHub repository for webhook events. The
+hub logs to `~/.crew/hub.log`.
+
 On every session machine, nothing to configure on a flat LAN. Across subnets or VPNs where
 broadcast doesn't reach, set `CREW_HUB=<hub-host>:4747`.
 

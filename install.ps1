@@ -1,14 +1,21 @@
 # Installs crew for Claude Code on Windows: builds it, puts crew.exe on the user PATH, installs the
 # /crew command, and adds the SessionStart/SessionEnd hooks so every session joins the crew.
 #   pwsh -File install.ps1 -Tags windows,maintainer,github [-Hub host:4747] [-Token secret]
+#   pwsh -File install.ps1 ... -RunHub [-HubData <file>] [-Repo owner/name]
+# -RunHub also makes this machine the hub: it builds the dashboard (web/dist) and registers a
+# scheduled task, `crew-hub`, that starts the hub at logon, and starts it now.
 # Run it again after `git pull` to update; it changes nothing it already set.
 param(
     [string]$Tags = "windows",
     [string]$Hub = "",
-    [string]$Token = ""
+    [string]$Token = "",
+    [switch]$RunHub,
+    [string]$HubData = "",
+    [string]$Repo = ""
 )
 $ErrorActionPreference = "Stop"
 $repo = $PSScriptRoot
+$taskName = "crew-hub"
 
 Write-Host "building crew (velt build --release)..."
 Push-Location $repo
@@ -16,7 +23,12 @@ try { velt build --release; if ($LASTEXITCODE -ne 0) { throw "velt build failed"
 
 $bin = Join-Path $HOME ".crew\bin"
 New-Item -ItemType Directory -Force $bin | Out-Null
-Copy-Item (Join-Path $repo "target\velt\crew.exe") (Join-Path $bin "crew.exe") -Force
+# A running crew (the hub, a `crew watch`) holds crew.exe open, and Windows can't overwrite a
+# running executable, but it can rename one: the old file moves aside and goes once nothing runs it.
+$exePath = Join-Path $bin "crew.exe"
+if (Test-Path $exePath) { Rename-Item $exePath (".crew.exe.old-" + [guid]::NewGuid().ToString("N")) }
+Copy-Item (Join-Path $repo "target\velt\crew.exe") $exePath
+Get-ChildItem $bin -Filter ".crew.exe.old-*" -Force | Remove-Item -Force -ErrorAction SilentlyContinue
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if (($userPath -split ";") -notcontains $bin) {
     [Environment]::SetEnvironmentVariable("Path", "$userPath;$bin", "User")
@@ -34,6 +46,42 @@ Set-CrewSetting "CREW_TAGS" $Tags
 if ($Hub -ne "") { Set-CrewSetting "CREW_HUB" $Hub }
 if ($Token -ne "") { Set-CrewSetting "CREW_TOKEN" $Token }
 [IO.File]::WriteAllText($envFile, (($lines -join "`n") + "`n"))
+
+if ($RunHub) {
+    Write-Host "building the dashboard (npm run build in web)..."
+    Push-Location (Join-Path $repo "web")
+    try {
+        npm ci --no-audit --no-fund; if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
+        npm run build; if ($LASTEXITCODE -ne 0) { throw "dashboard build failed" }
+    } finally { Pop-Location }
+    if ($HubData -eq "") { $HubData = Join-Path $HOME ".crew\hub-state.json" }
+    $log = Join-Path $HOME ".crew\hub.log"
+    $hubArgs = "hub --data `"$HubData`" --web `"$(Join-Path $repo 'web\dist')`""
+    if ($Repo -ne "") { $hubArgs += " --repo $Repo" }
+    # Through a hidden PowerShell, so no console window stays open; output goes to ~/.crew/hub.log
+    # (as UTF-8: Windows PowerShell's `>>` would write UTF-16).
+    $command = "& '$(Join-Path $bin 'crew.exe')' $hubArgs 2>&1 | Out-File -Append -Encoding utf8 '$log'"
+    $action = New-ScheduledTaskAction -Execute "powershell.exe" `
+        -Argument "-NoProfile -WindowStyle Hidden -Command `"$($command -replace '"', '\"')`""
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 `
+        -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    $old = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    if ($old -and $old.State -eq "Running") { Stop-ScheduledTask -TaskName $taskName }
+    # Stopping the task ends its PowerShell, not the crew.exe it started; a hub left running (or
+    # one started by hand) keeps the port, and the new one would fail to bind.
+    Get-CimInstance Win32_Process -Filter "Name = 'crew.exe'" |
+        Where-Object { $_.CommandLine -match '"?crew(\.exe)?"?\s+hub(\s|$)' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Start-Sleep 1
+    if (Test-Path $log) { Move-Item $log "$log.1" -Force }   # each install starts a fresh log
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
+    Start-ScheduledTask -TaskName $taskName
+    Start-Sleep 3
+    # The hub's own machine reaches it locally, whatever CREW_HUB other machines use.
+    if ($Hub -eq "") { $env:CREW_HUB = "127.0.0.1:4747" }
+    Write-Host "hub registered as scheduled task '$taskName' (starts at logon; log: $log, state: $HubData)"
+}
 
 # Every Claude Code config directory: ~/.claude, ~/.claude-* and $env:CLAUDE_CONFIG_DIR.
 $exe = (Join-Path $bin "crew.exe") -replace "\\", "/"
