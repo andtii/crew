@@ -96,8 +96,9 @@ export function setting(name: string): string {
   return fileSettings[name] ?? "";
 }
 
-// ---- identity: `--as`, else CREW_AS, else this Claude Code session's name (from
-// CLAUDE_CODE_SESSION_ID), else the name `crew join` stored for this directory ----
+// ---- identity: `--as`, else CREW_AS, else CREW_NAME, else the name `crew join` gave this Claude
+// Code session, else the session's own name (from CLAUDE_CODE_SESSION_ID), else the name
+// `crew join` stored for this directory ----
 
 function slug(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
@@ -132,9 +133,18 @@ function readIds(): Ids {
   }
 }
 
+// The name `crew join <name>` chose for Claude Code session `sid`, or "": it wins over the name
+// derived from the id, so a session that joins under a name stays one agent.
+export function chosenName(sid: string): string {
+  return sid !== "" ? (readIds()[`session:${sid}`] ?? "") : "";
+}
+
 export function rememberName(name: string): void {
   const ids = readIds();
   ids[cwd()] = name;
+  if (sessionId() !== "") {
+    ids[`session:${sessionId()}`] = name;
+  }
   writeFileSync(`${ensureHome()}/ids.json`, JSON.stringify(ids));
 }
 
@@ -142,8 +152,9 @@ export function forgetName(): void {
   const ids = readIds();
   const out: Ids = {};
   const here = cwd();
+  const session = `session:${sessionId()}`;
   for (const [k, v] of Object.entries(ids)) {
-    if (k !== here) {
+    if (k !== here && k !== session) {
       out[k] = v;
     }
   }
@@ -161,6 +172,10 @@ export function whoAmI(flag: string | null): string {
   const named = setting("CREW_NAME");
   if (named !== "") {
     return named;
+  }
+  const chosen = chosenName(sessionId());
+  if (chosen !== "") {
+    return chosen;
   }
   if (sessionId() !== "") {
     derivedName = true;

@@ -6,7 +6,7 @@ import { readAll, stdin } from "velt/process";
 import { appendFileSync } from "velt/fs";
 import { platform, hostname } from "velt/os";
 import { timeout } from "velt/task";
-import { call, hubUrl, sessionName, setting, tagsSetting } from "./client";
+import { call, chosenName, hubUrl, sessionName, setting, tagsSetting } from "./client";
 import { Agent } from "./store";
 
 type HookInput = { session_id?: string; cwd?: string; source?: string };
@@ -37,7 +37,10 @@ export async function sessionStart(): Promise<void> {
   }
   const inp = await input();
   const cwd = inp.cwd ?? "";
-  const name = setting("CREW_NAME") !== "" ? setting("CREW_NAME") : sessionName(inp.session_id ?? "");
+  // A resumed session that chose a name with `crew join` keeps it.
+  const sid = inp.session_id ?? "";
+  const chosen = chosenName(sid);
+  const name = setting("CREW_NAME") !== "" ? setting("CREW_NAME") : chosen !== "" ? chosen : sessionName(sid);
   try {
     const joined = await timeout(
       call({ op: "join", as: name, host: hostname(), os: platform(), tags: tagsSetting(), dir: cwd }),
@@ -65,7 +68,10 @@ export async function sessionStart(): Promise<void> {
 
 export async function sessionEnd(): Promise<void> {
   const inp = await input();
-  const name = setting("CREW_NAME") !== "" ? setting("CREW_NAME") : sessionName(inp.session_id ?? "");
+  // A resumed session that chose a name with `crew join` keeps it.
+  const sid = inp.session_id ?? "";
+  const chosen = chosenName(sid);
+  const name = setting("CREW_NAME") !== "" ? setting("CREW_NAME") : chosen !== "" ? chosen : sessionName(sid);
   try {
     await timeout(call({ op: "leave", as: name }), 3000);
   } catch (e) {
