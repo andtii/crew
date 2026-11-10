@@ -228,7 +228,7 @@ async function run(argv: string[]): Promise<void> {
     case "leave": {
       const me = whoAmI(asFlag);
       const r = JSON.parse<{ released: i64 }>(await call({ op: "leave", as: me }));
-      forgetName();
+      forgetName(me);
       console.log(`${me} left${r.released > 0 ? `; ${r.released} claimed task(s) back to open` : ""}`);
       return;
     }

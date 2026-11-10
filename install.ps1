@@ -11,7 +11,7 @@ param(
     [string]$Token = "",
     [switch]$RunHub,
     [string]$HubData = "",
-    [string]$Repo = ""
+    [Alias("Repo")][string]$GitHubRepo = ""   # not $Repo: PowerShell names ignore case, and $repo is this folder
 )
 $ErrorActionPreference = "Stop"
 $repo = $PSScriptRoot
@@ -57,7 +57,7 @@ if ($RunHub) {
     if ($HubData -eq "") { $HubData = Join-Path $HOME ".crew\hub-state.json" }
     $log = Join-Path $HOME ".crew\hub.log"
     $hubArgs = "hub --data `"$HubData`" --web `"$(Join-Path $repo 'web\dist')`""
-    if ($Repo -ne "") { $hubArgs += " --repo $Repo" }
+    if ($GitHubRepo -ne "") { $hubArgs += " --repo $GitHubRepo" }
     # Through a hidden PowerShell, so no console window stays open; output goes to ~/.crew/hub.log
     # (as UTF-8: Windows PowerShell's `>>` would write UTF-16).
     $command = "& '$(Join-Path $bin 'crew.exe')' $hubArgs 2>&1 | Out-File -Append -Encoding utf8 '$log'"
