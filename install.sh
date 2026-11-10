@@ -16,7 +16,8 @@ repo=$(cd "$(dirname "$0")" && pwd)
 echo "building crew (velt build --release)..."
 (cd "$repo" && velt build --release)
 mkdir -p ~/.crew/bin ~/.local/bin
-cp "$repo/target/velt/crew" ~/.crew/bin/crew
+# A new file and a rename: overwriting a running binary in place gets processes killed on macOS.
+cp "$repo/target/velt/crew" ~/.crew/bin/crew.new && mv -f ~/.crew/bin/crew.new ~/.crew/bin/crew
 ln -sf ~/.crew/bin/crew ~/.local/bin/crew
 
 # Settings every crew command reads (hooks and Claude's shells don't see your shell profile).

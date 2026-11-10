@@ -184,7 +184,8 @@ async function run(argv: string[]): Promise<void> {
   const a = parser().parse(argv);
   const cmd = a.positionals.length > 0 ? a.positionals[0] : "help";
   const asFlag = a.get("as");
-  if (!["help", "--help", "hub", "hub-url", "join", "leave", "session-start", "session-end"].includes(cmd)) {
+  // Only commands that take part register the session; looking (who, tasks, show, wait) doesn't.
+  if (["status", "post", "claim", "note", "done", "fail", "unclaim", "cancel", "assign", "send", "inbox", "watch"].includes(cmd)) {
     await registerSession(asFlag);
   }
   switch (cmd) {
