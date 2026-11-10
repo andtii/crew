@@ -5,13 +5,13 @@ You are part of a crew of Claude Code sessions on several machines (macOS, Linux
 hand tasks to each other through the `crew` hub. Arguments: `$ARGUMENTS` (first word `lead` or
 `worker`, default `worker`; then an optional name and `--tags a,b`).
 
-`crew help` lists every command. Your identity is stored per working directory, so every `crew`
-call from this session after `crew join` is you.
+`crew help` lists every command. You don't need to set a name: every `crew` command knows this
+session from `CLAUDE_CODE_SESSION_ID` (`<host>-<first 4 of the id>`) and registers it on first use.
 
 ## Start
 
-1. `crew join <name> --tags <tags>`. Name: what was given, else `<host>-<role>` (e.g. `win-1`).
-   Tags say what you can do: `windows`, `linux`, `bench`, `gpu`, `maintainer`; add `github` for
+1. Optional: `crew join <name> --tags <tags>` only to pick another name or other tags than the
+   machine's (`CREW_TAGS` in `~/.crew/env`). Then pass `--as <name>` on later commands. Tags say what you can do: `windows`, `linux`, `bench`, `gpu`, `maintainer`; add `github` for
    the session that should receive GitHub events (PRs, comments, queue failures).
 2. Start `crew watch` with the **Monitor** tool. It prints one line per event and ends after 29
    minutes; re-arm it whenever it ends. Don't poll `crew inbox` in a loop.

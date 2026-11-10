@@ -6,7 +6,7 @@ import { readAll, stdin } from "velt/process";
 import { appendFileSync } from "velt/fs";
 import { platform, hostname } from "velt/os";
 import { timeout } from "velt/task";
-import { call, hubUrl } from "./client";
+import { call, hubUrl, sessionName, setting, tagsSetting } from "./client";
 import { Agent } from "./store";
 
 type HookInput = { session_id?: string; cwd?: string; source?: string };
@@ -22,24 +22,6 @@ async function input(): Promise<HookInput> {
   }
 }
 
-function slug(s: string): string {
-  return s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-}
-
-// <host>-<directory>-<4 chars of the session id>: readable on the dashboard, unique per session,
-// and the same again when a session is resumed.
-export function sessionName(host: string, cwd: string, sid: string): string {
-  const parts = cwd.split(/[\\/]/).filter((p) => p !== "");
-  const dir = parts.length > 0 ? slug(parts[parts.length - 1]) : "";
-  const h = slug(host.split(".")[0]);
-  const base = dir !== "" ? `${h === "" ? "agent" : h}-${dir}` : (h === "" ? "agent" : h);
-  return sid !== "" ? `${base}-${slug(sid).slice(0, 4)}` : base;
-}
-
-function tags(): string[] {
-  return (process.env.CREW_TAGS ?? "").split(",").map((t) => t.trim()).filter((t) => t !== "");
-}
-
 const GUIDE = `You are connected to the crew: Claude Code sessions on other machines (macOS, Linux, Windows) that hand tasks to each other through a hub. The human operator watches and steers from a dashboard.
 
 - Start \`crew watch\` with the Monitor tool now; re-arm it whenever it ends (it ends after 29 minutes). It prints one line per event: NEW TASK, NOTE, DONE, FAILED, MSG, and GitHub events if you are tagged github.
@@ -50,17 +32,15 @@ const GUIDE = `You are connected to the crew: Claude Code sessions on other mach
 - \`crew help\` lists everything; /crew has the full routine.`;
 
 export async function sessionStart(): Promise<void> {
-  if ((process.env.CREW_DISABLE ?? "") === "1") {
+  if (setting("CREW_DISABLE") === "1") {
     return;
   }
   const inp = await input();
   const cwd = inp.cwd ?? "";
-  const name = (process.env.CREW_NAME ?? "") !== ""
-    ? (process.env.CREW_NAME ?? "")
-    : sessionName(hostname(), cwd, inp.session_id ?? "");
+  const name = setting("CREW_NAME") !== "" ? setting("CREW_NAME") : sessionName(inp.session_id ?? "");
   try {
     const joined = await timeout(
-      call({ op: "join", as: name, host: hostname(), os: platform(), tags: tags(), dir: cwd }),
+      call({ op: "join", as: name, host: hostname(), os: platform(), tags: tagsSetting(), dir: cwd }),
       6000,
     );
     const ag = JSON.parse<Agent>(joined);
@@ -73,7 +53,7 @@ export async function sessionStart(): Promise<void> {
       .map((a) => `${a.name} (${a.os}${a.status !== "" ? `, ${a.status}` : ""})`);
     const open = JSON.parse<{ id: i64 }[]>(await call({ op: "tasks", as: ag.name })).length;
     const url = await hubUrl(false);
-    console.log(`Crew: you are \`${ag.name}\` (${ag.os}${ag.tags.length > 0 ? `, tags ${ag.tags.join(",")}` : ""}) on the hub at ${url}; CREW_AS is set for your shell commands.`);
+    console.log(`Crew: you are \`${ag.name}\` (${ag.os}${ag.tags.length > 0 ? `, tags ${ag.tags.join(",")}` : ""}) on the hub at ${url}; every crew command in this session acts as you (no --as needed).`);
     console.log(`Also on the crew: ${others.length > 0 ? others.join("; ") : "nobody yet"}. Open or in-progress tasks: ${open}.`);
     console.log("");
     console.log(GUIDE);
@@ -85,9 +65,7 @@ export async function sessionStart(): Promise<void> {
 
 export async function sessionEnd(): Promise<void> {
   const inp = await input();
-  const name = (process.env.CREW_NAME ?? "") !== ""
-    ? (process.env.CREW_NAME ?? "")
-    : sessionName(hostname(), inp.cwd ?? "", inp.session_id ?? "");
+  const name = setting("CREW_NAME") !== "" ? setting("CREW_NAME") : sessionName(inp.session_id ?? "");
   try {
     await timeout(call({ op: "leave", as: name }), 3000);
   } catch (e) {

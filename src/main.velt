@@ -8,9 +8,11 @@ import { startHub } from "./hub";
 import { sessionStart, sessionEnd } from "./session";
 import { Agent, Task, Event } from "./store";
 import {
-  UsageError, call, hubUrl, whoAmI, defaultName, rememberName, forgetName, readSeq, writeSeq, home,
+  UsageError, call, hubUrl, whoAmI, tagsSetting, derivedName, defaultName, rememberName, forgetName, readSeq, writeSeq, home,
 } from "./client";
 import { cwd } from "velt/process";
+import { setting } from "./client";
+import { existsSync as fileExists, writeFileSync } from "velt/fs";
 
 const USAGE = `crew: hand tasks between Claude sessions on your network
 
@@ -158,10 +160,33 @@ async function poll(me: string, since: i64, wait: i64): Promise<Poll> {
   return JSON.parse<Poll>(await call({ op: "events", as: me, since, wait }));
 }
 
+// A session that never ran the SessionStart hook (started before crew was installed) registers
+// itself on its first command, once per hub run: the marker holds the hub's agent list check.
+async function registerSession(asFlag: string | null): Promise<void> {
+  let me = "";
+  try {
+    me = whoAmI(asFlag);
+  } catch (e) {
+    return;
+  }
+  if (!derivedName) {
+    return;
+  }
+  const marker = `${home()}/joined-${me}`;
+  if (fileExists(marker)) {
+    return;
+  }
+  await call({ op: "join", as: me, host: hostname(), os: platform(), tags: tagsSetting(), dir: cwd() });
+  writeFileSync(marker, "");
+}
+
 async function run(argv: string[]): Promise<void> {
   const a = parser().parse(argv);
   const cmd = a.positionals.length > 0 ? a.positionals[0] : "help";
   const asFlag = a.get("as");
+  if (!["help", "--help", "hub", "hub-url", "join", "leave", "session-start", "session-end"].includes(cmd)) {
+    await registerSession(asFlag);
+  }
   switch (cmd) {
     case "help":
     case "--help":
@@ -172,7 +197,7 @@ async function run(argv: string[]): Promise<void> {
       const data = a.get("data") ?? `${home()}/hub-state.json`;
       const web = a.get("web") ?? (existsSync("web/dist/index.html") ? "web/dist" : "");
       const repo = a.get("repo") ?? process.env.CREW_REPO ?? "";
-      const server = await startHub(port as number, data, process.env.CREW_TOKEN ?? "", process.env.CREW_GITHUB_SECRET ?? "", repo, web);
+      const server = await startHub(port as number, data, setting("CREW_TOKEN"), process.env.CREW_GITHUB_SECRET ?? "", repo, web);
       console.log(`crew hub on 0.0.0.0:${server.port}, state in ${data}`);
       console.log(web !== "" ? `dashboard: http://${hostname()}:${server.port}/` : "dashboard off (no --web <dir>; build it in web/)");
       return;
@@ -188,8 +213,9 @@ async function run(argv: string[]): Promise<void> {
       return;
     case "join": {
       const name = a.positionals.length > 1 ? a.positionals[1] : (asFlag ?? defaultName());
+      const tags = a.get("tags") != null ? tagList(a.get("tags")) : tagsSetting();
       const ag = JSON.parse<Agent>(
-        await call({ op: "join", as: name, host: hostname(), os: platform(), tags: tagList(a.get("tags")), dir: cwd() }),
+        await call({ op: "join", as: name, host: hostname(), os: platform(), tags, dir: cwd() }),
       );
       rememberName(name);
       // Start the inbox from now, not from the beginning of history.

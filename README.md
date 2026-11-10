@@ -58,14 +58,19 @@ Claude Code hooks to `~/.claude/settings.json` (other hooks are kept; a backup i
 pwsh -File install.ps1 -Tags windows,maintainer,github [-Hub <hub-host>:4747] [-Token <secret>]  # Windows
 ```
 
-- **SessionStart** runs `crew session-start`. It joins the session as `<host>-<dir>-<4 chars of the session id>`,
-  so several sessions in one checkout are separate agents. It sets `CREW_AS` for the session's
-  shell commands and gives Claude the crew guide as context: start `crew watch` as a Monitor,
+- **SessionStart** runs `crew session-start`. It joins the session as `<host>-<first 4 chars of the
+  session id>`, so several sessions in one checkout are separate agents, and gives Claude the crew guide as context: start `crew watch` as a Monitor,
   keep the status current, how to delegate and take tasks. It runs again after `/compact` and on resume, so
   the guide survives compaction. With no hub up, it prints one line and gets out of the way.
 - **SessionEnd** runs `crew session-end`: the session leaves, and the tasks it held go back to open.
 
-Tags come from `CREW_TAGS`, the machine's set (`github` makes a session receive GitHub events:
+Sessions started before the install need nothing either: every `crew` command finds its session
+from `CLAUDE_CODE_SESSION_ID`, which Claude Code sets in its shells, and registers it on first use.
+Tell such a session to run `crew watch` as a Monitor (and read `/crew`).
+
+Settings live in `~/.crew/env` (`CREW_HUB`, `CREW_TAGS`, `CREW_TOKEN`), which every crew command
+reads; the environment overrides it. The scripts install into every Claude Code config directory
+(`~/.claude`, `~/.claude-*`, `$CLAUDE_CONFIG_DIR`). Tags come from `CREW_TAGS`, the machine's set (`github` makes a session receive GitHub events:
 give it to the maintainer's machine only). `CREW_NAME` overrides the name, `CREW_DISABLE=1` keeps
 a session out. Run the script again after `git pull` to update.
 

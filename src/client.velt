@@ -69,7 +69,54 @@ function ensureHome(): string {
   return d;
 }
 
-// ---- identity: `--as`, else CREW_AS, else the name `crew join` stored for this directory ----
+// ---- settings: the environment, else ~/.crew/env (`export NAME=value` lines the installers
+// write), so commands and hooks work without sourcing anything ----
+
+let fileSettings: Record<string, string> | null = null;
+
+export function setting(name: string): string {
+  const v = process.env[name];
+  if (v != null && v !== "") {
+    return v;
+  }
+  if (fileSettings == null) {
+    const parsed: Record<string, string> = {};
+    const p = `${home()}/env`;
+    if (existsSync(p)) {
+      for (const raw of readFileSync(p).split("\n")) {
+        const line = raw.trim().replace(/^export\s+/, "");
+        const eq = line.indexOf("=");
+        if (eq > 0 && !line.startsWith("#")) {
+          parsed[line.slice(0, eq).trim()] = line.slice(eq + 1).trim().replace(/^["']|["']$/g, "");
+        }
+      }
+    }
+    fileSettings = parsed;
+  }
+  return fileSettings[name] ?? "";
+}
+
+// ---- identity: `--as`, else CREW_AS, else this Claude Code session's name (from
+// CLAUDE_CODE_SESSION_ID), else the name `crew join` stored for this directory ----
+
+function slug(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+// <host>-<first 4 of the session id>: the same in the hooks and in every command of the session,
+// from any directory, and again when the session is resumed.
+export function sessionName(sid: string): string {
+  const h = slug(hostname().split(".")[0]);
+  const base = h === "" ? "agent" : h;
+  return sid !== "" ? `${base}-${slug(sid).slice(0, 4)}` : base;
+}
+
+export function sessionId(): string {
+  return process.env.CLAUDE_CODE_SESSION_ID ?? "";
+}
+
+// True when the name came from the session id, so the caller registers it on first use.
+export let derivedName = false;
 
 type Ids = Record<string, string>;
 
@@ -111,6 +158,14 @@ export function whoAmI(flag: string | null): string {
   if (env != null && env !== "") {
     return env;
   }
+  const named = setting("CREW_NAME");
+  if (named !== "") {
+    return named;
+  }
+  if (sessionId() !== "") {
+    derivedName = true;
+    return sessionName(sessionId());
+  }
   const stored = readIds()[cwd()];
   if (stored != null) {
     return stored;
@@ -118,7 +173,14 @@ export function whoAmI(flag: string | null): string {
   throw new UsageError(`who are you? run \`crew join <name>\` in this directory, or pass --as <name>`);
 }
 
+export function tagsSetting(): string[] {
+  return setting("CREW_TAGS").split(",").map((t) => t.trim()).filter((t) => t !== "");
+}
+
 export function defaultName(): string {
+  if (sessionId() !== "") {
+    return sessionName(sessionId());
+  }
   const h = hostname();
   const base = h === "" ? "agent" : h.split(".")[0].toLowerCase();
   const parts = cwd().split(/[\\/]/).filter((p) => p !== "");
@@ -178,8 +240,8 @@ async function reachable(url: string): Promise<bool> {
 }
 
 export async function hubUrl(fresh: bool): Promise<string> {
-  const env = process.env.CREW_HUB;
-  if (env != null && env !== "") {
+  const env = setting("CREW_HUB");
+  if (env !== "") {
     return env.includes("://") ? env : `http://${env}`;
   }
   const cache = `${home()}/hub`;
@@ -202,7 +264,7 @@ export async function hubUrl(fresh: bool): Promise<string> {
 
 export async function call(rpc: Rpc): Promise<string> {
   const url = await hubUrl(false);
-  const token = process.env.CREW_TOKEN ?? "";
+  const token = setting("CREW_TOKEN");
   // Long polls wait up to `wait` seconds at the hub.
   const res = await http(`${url}/rpc`, JSON.stringify(rpc), token, ((rpc.wait ?? 0) + 15) as number);
   const text = res.text;

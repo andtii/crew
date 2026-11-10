@@ -24,33 +24,42 @@ if (($userPath -split ";") -notcontains $bin) {
 }
 $env:Path = "$env:Path;$bin"
 
-[Environment]::SetEnvironmentVariable("CREW_TAGS", $Tags, "User")
-if ($Hub -ne "") { [Environment]::SetEnvironmentVariable("CREW_HUB", $Hub, "User") }
-if ($Token -ne "") { [Environment]::SetEnvironmentVariable("CREW_TOKEN", $Token, "User") }
-
-$claude = Join-Path $HOME ".claude"
-New-Item -ItemType Directory -Force (Join-Path $claude "commands") | Out-Null
-Copy-Item (Join-Path $repo "claude\commands\crew.md") (Join-Path $claude "commands\crew.md") -Force
-
-# Hooks in ~/.claude/settings.json, by absolute path so they work before PATH is refreshed.
-$exe = (Join-Path $bin "crew.exe") -replace "\\", "/"
-$settingsPath = Join-Path $claude "settings.json"
-$settings = if (Test-Path $settingsPath) { Get-Content $settingsPath -Raw | ConvertFrom-Json } else { [pscustomobject]@{} }
-if (-not $settings.PSObject.Properties["hooks"]) { $settings | Add-Member hooks ([pscustomobject]@{}) }
-foreach ($pair in @(@("SessionStart", "session-start", 10), @("SessionEnd", "session-end", 5))) {
-    $evName, $sub, $secs = $pair
-    $cmd = "`"$exe`" $sub"
-    $entries = @()
-    if ($settings.hooks.PSObject.Properties[$evName]) {
-        # Drop an older crew hook (another path or version), keep everyone else's.
-        $entries = @($settings.hooks.$evName | Where-Object { -not ($_.hooks | Where-Object { $_.command -match "crew(\.exe)?`"? $sub" }) })
-    }
-    $entries += [pscustomobject]@{ hooks = @([pscustomobject]@{ type = "command"; command = $cmd; timeout = $secs }) }
-    $settings.hooks | Add-Member $evName $entries -Force
+# ~/.crew/env: the settings every crew command reads (hooks don't see a fresh user environment).
+$envFile = Join-Path $HOME ".crew\env"
+$lines = @(if (Test-Path $envFile) { Get-Content $envFile })
+function Set-CrewSetting($name, $value) {
+    $script:lines = @($script:lines | Where-Object { $_ -notmatch "^export $name=" }) + "export $name=$value"
 }
-if (Test-Path $settingsPath) { Copy-Item $settingsPath "$settingsPath.bak" -Force }
-[IO.File]::WriteAllText($settingsPath, ($settings | ConvertTo-Json -Depth 20))  # UTF-8, no BOM
-Write-Host "hooks added to $settingsPath (backup: settings.json.bak)"
+Set-CrewSetting "CREW_TAGS" $Tags
+if ($Hub -ne "") { Set-CrewSetting "CREW_HUB" $Hub }
+if ($Token -ne "") { Set-CrewSetting "CREW_TOKEN" $Token }
+[IO.File]::WriteAllText($envFile, (($lines -join "`n") + "`n"))
+
+# Every Claude Code config directory: ~/.claude, ~/.claude-* and $env:CLAUDE_CONFIG_DIR.
+$exe = (Join-Path $bin "crew.exe") -replace "\\", "/"
+$dirs = @(Get-ChildItem -Directory -Force $HOME | Where-Object { $_.Name -eq ".claude" -or $_.Name -like ".claude-*" } | ForEach-Object { $_.FullName })
+if ($env:CLAUDE_CONFIG_DIR) { $dirs += $env:CLAUDE_CONFIG_DIR }
+if ($dirs.Count -eq 0) { $dirs = @(Join-Path $HOME ".claude") }
+foreach ($claude in ($dirs | Sort-Object -Unique)) {
+    New-Item -ItemType Directory -Force (Join-Path $claude "commands") | Out-Null
+    Copy-Item (Join-Path $repo "claude\commands\crew.md") (Join-Path $claude "commands\crew.md") -Force
+    $settingsPath = Join-Path $claude "settings.json"
+    $settings = if (Test-Path $settingsPath) { Get-Content $settingsPath -Raw | ConvertFrom-Json } else { [pscustomobject]@{} }
+    if (-not $settings.PSObject.Properties["hooks"]) { $settings | Add-Member hooks ([pscustomobject]@{}) }
+    foreach ($pair in @(@("SessionStart", "session-start", 10), @("SessionEnd", "session-end", 5))) {
+        $evName, $sub, $secs = $pair
+        $entries = @()
+        if ($settings.hooks.PSObject.Properties[$evName]) {
+            # Drop an older crew hook (another path or version), keep everyone else's.
+            $entries = @($settings.hooks.$evName | Where-Object { -not ($_.hooks | Where-Object { $_.command -match "crew(\.exe)?`"? $sub" }) })
+        }
+        $entries += [pscustomobject]@{ hooks = @([pscustomobject]@{ type = "command"; command = "`"$exe`" $sub"; timeout = $secs }) }
+        $settings.hooks | Add-Member $evName $entries -Force
+    }
+    if ((Test-Path $settingsPath) -and -not (Test-Path "$settingsPath.bak")) { Copy-Item $settingsPath "$settingsPath.bak" }
+    [IO.File]::WriteAllText($settingsPath, ($settings | ConvertTo-Json -Depth 20))  # UTF-8, no BOM
+    Write-Host "hooks added to $settingsPath"
+}
 
 Write-Host ""
 & (Join-Path $bin "crew.exe") who | Out-Null
