@@ -4,8 +4,57 @@ import { bindUdp } from "velt/net/udp";
 import { timeout } from "velt/task";
 import { existsSync, readFileSync, writeFileSync, mkdirSync, removeSync } from "velt/fs";
 import { cwd } from "velt/process";
-import { hostname } from "velt/os";
+import { hostname, platform } from "velt/os";
+import { exec } from "velt/process/child";
 import { DISCOVERY_PORT, Rpc } from "./hub";
+
+// ---- HTTP, with a curl fallback for macOS's Local Network privacy, which blocks unsigned
+// binaries from reaching LAN addresses ("No route to host") until the terminal app is allowed,
+// while the system curl is exempt ----
+
+type HttpReply = { status: number; text: string };
+
+let viaCurl = false;
+
+function blockedByMacOs(msg: string): bool {
+  return platform() === "darwin" && (msg.includes("os error 65") || msg.includes("No route to host"));
+}
+
+async function curl(url: string, body: string | null, token: string, secs: number): Promise<HttpReply> {
+  const args = ["-s", "-m", `${secs}`, "-w", "\n%{http_code}"];
+  if (body != null) {
+    args.push("-X", "POST", "-H", "content-type: application/json", "-H", `x-crew-token: ${token}`, "--data-binary", "@-");
+  }
+  args.push(url);
+  const r = await exec("curl", args, { input: body ?? "" });
+  const cut = r.stdout.lastIndexOf("\n");
+  const status = parseInt(r.stdout.slice(cut + 1).trim(), 10);
+  if (!r.ok || isNaN(status) || status === 0) {
+    throw new UsageError(`cannot reach ${url} (curl exit ${r.code})`);
+  }
+  return { status, text: r.stdout.slice(0, cut) };
+}
+
+export async function http(url: string, body: string | null, token: string, secs: number): Promise<HttpReply> {
+  if (!viaCurl) {
+    try {
+      const res = body == null
+        ? await fetch(url)
+        : await fetch(url, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-crew-token": token },
+          body,
+        });
+      return { status: res.status, text: await res.text() };
+    } catch (e) {
+      if (!blockedByMacOs(e.message)) {
+        throw new UsageError(e.message);
+      }
+      viaCurl = true;
+    }
+  }
+  return await curl(url, body, token, secs);
+}
 
 export class UsageError extends Error {}
 
@@ -121,7 +170,7 @@ async function discover(): Promise<string | null> {
 
 async function reachable(url: string): Promise<bool> {
   try {
-    const r = await timeout(fetch(`${url}/health`), 1500);
+    const r = await timeout(http(`${url}/health`, null, "", 2), 2500);
     return r.status === 200;
   } catch (e) {
     return false;
@@ -154,12 +203,9 @@ export async function hubUrl(fresh: bool): Promise<string> {
 export async function call(rpc: Rpc): Promise<string> {
   const url = await hubUrl(false);
   const token = process.env.CREW_TOKEN ?? "";
-  const res = await fetch(`${url}/rpc`, {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-crew-token": token },
-    body: JSON.stringify(rpc),
-  });
-  const text = await res.text();
+  // Long polls wait up to `wait` seconds at the hub.
+  const res = await http(`${url}/rpc`, JSON.stringify(rpc), token, ((rpc.wait ?? 0) + 15) as number);
+  const text = res.text;
   if (res.status !== 200) {
     let msg = text;
     try {
