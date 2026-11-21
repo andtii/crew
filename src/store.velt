@@ -65,11 +65,53 @@ export function emptyState(): State {
   return { agents: [], tasks: [], events: [], nextTask: 1, nextSeq: 1 };
 }
 
+// The counters of a state edited by hand (pruned events, a restored copy) can fall behind its
+// events and tasks: then `lastSeq` would be lower than events a watcher was just given, it would
+// ask from there again and get them again, and new events would reuse their numbers. Each
+// counter moves past what the state holds.
+export function repair(s: State): void {
+  for (const e of s.events) {
+    if (e.seq >= s.nextSeq) {
+      s.nextSeq = e.seq + 1;
+    }
+  }
+  for (const t of s.tasks) {
+    if (t.id >= s.nextTask) {
+      s.nextTask = t.id + 1;
+    }
+  }
+}
+
+// What a watcher prints of a poll's answer: each event once, in order, only past `since`; and
+// where it asks from next, which is never before an event it printed (so a hub that answers
+// with a `last` behind its events can't make it print them again).
+export type Seen = { events: Event[]; since: i64 };
+
+export function seen(since: i64, events: Event[], last: i64): Seen {
+  const out: Event[] = [];
+  let top = since;
+  for (const e of events) {
+    if (e.seq > top) {
+      out.push(e);
+      top = e.seq;
+    }
+  }
+  // A hub that started over has a `last` below `since` and nothing newer: ask from its `last`.
+  return { events: out, since: out.length > 0 && top > last ? top : last };
+}
+
 export class Store {
   s: State;
+  /// Why the last save failed, or "": the hub logs the first failure and the recovery, not each.
+  saveError: string = "";
+  /// Long polls being answered now (the snapshot shows it).
+  polls: i64 = 0;
+  /// Changed since the last save.
+  dirty: bool = false;
 
   constructor(s: State) {
     this.s = s;
+    repair(s);
   }
 
   agent(name: string): Agent | null {
