@@ -4,9 +4,10 @@ import { args, exit } from "velt/process";
 import { platform, hostname } from "velt/os";
 import { readFileSync, existsSync } from "velt/fs";
 import { delay } from "velt/time";
-import { startHub } from "./hub";
+import { startHub, say } from "./hub";
+import { HttpServer } from "http-server";
 import { sessionStart, sessionEnd } from "./session";
-import { Agent, Task, Event } from "./store";
+import { Agent, Task, Event, seen } from "./store";
 import {
   UsageError, call, hubUrl, whoAmI, tagsSetting, derivedName, defaultName, rememberName, forgetName, readSeq, writeSeq, home,
 } from "./client";
@@ -17,7 +18,7 @@ import { existsSync as fileExists, writeFileSync } from "velt/fs";
 const USAGE = `crew: hand tasks between Claude sessions on your network
 
 Hub (one per network; clients find it by UDP broadcast, or set CREW_HUB=host:port):
-  crew hub [--port 4747] [--data <file>] [--web <dashboard dir>] [--repo owner/name]
+  crew hub [--port 4747] [--data <file>] [--web <dashboard dir>] [--repo owner/name] [--log <file>]
   GitHub events: POST /hook/github (secret CREW_GITHUB_SECRET), shown to agents tagged "github":
     gh webhook forward --repo=<owner/repo> --url=http://<hub>:4747/hook/github --secret=$CREW_GITHUB_SECRET \
       --events=pull_request,issue_comment,issues,pull_request_review,workflow_run
@@ -58,6 +59,7 @@ function parser(): ArgParser {
     .option("data", {})
     .option("web", {})
     .option("repo", {})
+    .option("log", {})
     .option("tags", {})
     .option("body", {})
     .option("body-file", {})
@@ -198,9 +200,27 @@ async function run(argv: string[]): Promise<void> {
       const data = a.get("data") ?? `${home()}/hub-state.json`;
       const web = a.get("web") ?? (existsSync("web/dist/index.html") ? "web/dist" : "");
       const repo = a.get("repo") ?? process.env.CREW_REPO ?? "";
-      const server = await startHub(port as number, data, setting("CREW_TOKEN"), process.env.CREW_GITHUB_SECRET ?? "", repo, web);
-      console.log(`crew hub on 0.0.0.0:${server.port}, state in ${data}`);
-      console.log(web !== "" ? `dashboard: http://${hostname()}:${server.port}/` : "dashboard off (no --web <dir>; build it in web/)");
+      // --log: the hub writes its own log (a scheduled task runs it with no console or pipe).
+      const log = a.get("log") ?? "";
+      const tell = (msg: string): void => {
+        if (log === "") {
+          console.log(msg);
+        } else {
+          say(log, msg);
+        }
+      };
+      let server: HttpServer | null = null;
+      try {
+        server = await startHub(port as number, data, setting("CREW_TOKEN"), process.env.CREW_GITHUB_SECRET ?? "", repo, web, log);
+      } catch (e) {
+        // Most often another hub has the port already (os error 10048 / EADDRINUSE).
+        tell(`crew hub: cannot listen on 0.0.0.0:${port}: ${e.message}`);
+        exit(2);
+      }
+      if (server != null) {
+        tell(`crew hub on 0.0.0.0:${server.port}, state in ${data}`);
+        tell(web !== "" ? `dashboard: http://${hostname()}:${server.port}/` : "dashboard off (no --web <dir>; build it in web/)");
+      }
       return;
     }
     case "session-start":
@@ -325,10 +345,12 @@ async function run(argv: string[]): Promise<void> {
     }
     case "inbox": {
       const me = whoAmI(asFlag);
-      const p = await poll(me, readSeq(me), 0);
-      if (p.events.length === 0) console.log("nothing new");
-      for (const e of p.events) console.log(eventLine(e));
-      writeSeq(me, p.last);
+      const since = readSeq(me);
+      const p = await poll(me, since, 0);
+      const s = seen(since, p.events, p.last);
+      if (s.events.length === 0) console.log("nothing new");
+      for (const e of s.events) console.log(eventLine(e));
+      writeSeq(me, s.since);
       return;
     }
     case "watch": {
@@ -340,9 +362,12 @@ async function run(argv: string[]): Promise<void> {
         try {
           const p = await poll(me, since, 25);
           failures = 0;
-          for (const e of p.events) console.log(eventLine(e));
-          since = p.last;
-          writeSeq(me, since);
+          const s = seen(since, p.events, p.last);
+          for (const e of s.events) console.log(eventLine(e));
+          if (s.since !== since) {
+            since = s.since;
+            writeSeq(me, since);
+          }
         } catch (e) {
           failures++;
           if (failures === 1) console.log(`HUB DOWN: ${e.message} (retrying)`);

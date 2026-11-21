@@ -3,7 +3,7 @@
 
 import { serve, serveFile, resolveUnder, HttpServer } from "http-server";
 import { bindUdp } from "velt/net/udp";
-import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from "velt/fs";
+import { existsSync, readFileSync, writeFile, rename, mkdirSync, removeSync, appendFileSync } from "velt/fs";
 import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe } from "./github";
@@ -104,6 +104,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
         tasks: st.s.tasks,
         events: evs.slice(evs.length > 300 ? evs.length - 300 : 0),
         last: st.lastSeq(),
+        polls: st.polls,
         repo,
         now,
       });
@@ -125,27 +126,94 @@ function handle(st: Store, r: Rpc, now: i64, repo: string): Reply {
   }
 }
 
-function load(path: string): State {
+// One line of the hub's log: to `logPath` (`crew hub --log <file>`), else to stderr. Logging
+// never fails the hub: a log it can't write is dropped.
+export function say(logPath: string, msg: string): void {
+  try {
+    if (logPath === "") {
+      console.error(`crew hub: ${msg}`);
+    } else {
+      appendFileSync(logPath, `${new Date().toISOString()} ${msg}\n`);
+    }
+  } catch (e) {
+    // nowhere to say it
+  }
+}
+
+function load(path: string, logPath: string): State {
   if (!existsSync(path)) {
     return emptyState();
   }
   try {
     return JSON.parse<State>(readFileSync(path));
   } catch (e) {
-    console.error(`crew hub: ignoring unreadable state ${path}: ${e.message}`);
+    say(logPath, `ignoring unreadable state ${path}: ${e.message}`);
     return emptyState();
   }
 }
 
-function save(path: string, s: State): void {
+// Writes `text` through a temporary file and a rename, so a write that fails (a full disk)
+// leaves the last good state in place. Returns "" or why it failed; never throws.
+export async function save(path: string, text: string): Promise<string> {
+  const tmp = `${path}.tmp`;
   try {
-    const tmp = `${path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(s));
-    renameSync(tmp, path);
+    await writeFile(tmp, text);
+    await rename(tmp, path);
+    return "";
   } catch (e) {
-    console.error(`crew hub: could not save ${path}: ${e.message}`);
+    const why = e.message;
+    try {
+      if (existsSync(tmp)) {
+        removeSync(tmp);
+      }
+    } catch (e2) {
+      // the failed write's leftover stays; the next save replaces it
+    }
+    return why;
   }
 }
+
+// How often the saver looks for changes: a burst of changes costs one write.
+const SAVE_EVERY_MS = 500;
+
+// Saves the state after changes, at most once per SAVE_EVERY_MS, with the file written outside
+// the lock (a slow disk never holds up requests). A failed save is logged once, the hub keeps
+// serving from memory and tries again; the recovery is logged too.
+async function saver(store: shared<Mutex<Store>>, path: string, logPath: string): Promise<void> {
+  while (true) {
+    await delay(SAVE_EVERY_MS);
+    const text: string = store.with((s) => {
+      if (!s.dirty) {
+        return "";
+      }
+      s.dirty = false;
+      return JSON.stringify(s.s);
+    });
+    if (text === "") {
+      continue;
+    }
+    const why = await save(path, text);
+    const before: string = store.with((s) => {
+      const was = s.saveError;
+      s.saveError = why;
+      if (why !== "") {
+        s.dirty = true;
+      }
+      return was;
+    });
+    if (why !== "" && before === "") {
+      say(logPath, `could not save ${path}: ${why} (still serving; retrying)`);
+    } else if (why === "" && before !== "") {
+      say(logPath, `saved ${path} again`);
+    }
+  }
+}
+
+// The RPCs that only read: they don't make the saver write the state.
+const READS = ["who", "tasks", "show", "snapshot"];
+
+// The longest a long poll waits: a client asking for more gets an empty answer after this.
+const MAX_WAIT_S: i64 = 60;
 
 function jsonResponse(body: string, status: number): Response {
   const res = new Response(body, { status });
@@ -155,9 +223,9 @@ function jsonResponse(body: string, status: number): Response {
 
 type Poll = { events: Event[]; last: i64 };
 
-export async function startHub(port: number, dataPath: string, token: string, ghSecret: string, repo: string, webRoot: string): Promise<HttpServer> {
+export async function startHub(port: number, dataPath: string, token: string, ghSecret: string, repo: string, webRoot: string, logPath: string): Promise<HttpServer> {
   mkdirSync(dirname(dataPath), { recursive: true });
-  const store = shared(new Mutex<Store>(new Store(load(dataPath))));
+  const store = shared(new Mutex<Store>(new Store(load(dataPath, logPath))));
   const server = await serve({ port, host: "0.0.0.0" }, async (req: Request): Promise<Response> => {
     const path = new URL(req.url).pathname;
     if (path === "/health") {
@@ -172,7 +240,7 @@ export async function startHub(port: number, dataPath: string, token: string, gh
       if (line != null) {
         store.with((s) => {
           s.emit(nowMs(), "gh", "github", null, 0, line);
-          save(dataPath, s.s);
+          s.dirty = true;
         });
       }
       return new Response("ok\n");
@@ -204,36 +272,52 @@ export async function startHub(port: number, dataPath: string, token: string, gh
     }
     if (r.op === "events" || r.op === "feed") {
       const all = r.op === "feed";
-      // Long poll: answer as soon as something arrives for this agent, or after `wait` seconds.
+      // Long poll: answer as soon as something arrives for this agent, or after `wait` seconds;
+      // stop at once when the client goes away (its signal), so nothing keeps the connection.
       const me = r.as ?? "";
       const since = r.since ?? 0;
-      const until = nowMs() + (r.wait ?? 0) * 1000;
-      while (true) {
-        const p: Poll = store.with((s) => {
-          if (me !== "" && me !== OPERATOR) {
-            s.touch(me, nowMs());
+      const wait = r.wait ?? 0;
+      const until = nowMs() + (wait > MAX_WAIT_S ? MAX_WAIT_S : wait) * 1000;
+      const gone = req.signal;
+      store.with((s) => {
+        s.polls++;
+      });
+      try {
+        while (true) {
+          const p: Poll = store.with((s) => {
+            if (me !== "" && me !== OPERATOR) {
+              s.touch(me, nowMs());
+            }
+            return { events: all ? s.feed(since) : s.eventsFor(me, since), last: s.lastSeq() };
+          });
+          if (p.events.length > 0 || nowMs() >= until || gone.aborted) {
+            return jsonResponse(JSON.stringify(p), 200);
           }
-          return { events: all ? s.feed(since) : s.eventsFor(me, since), last: s.lastSeq() };
-        });
-        if (p.events.length > 0 || nowMs() >= until) {
-          return jsonResponse(JSON.stringify(p), 200);
+          await delay(300);
         }
-        await delay(300);
+      } finally {
+        store.with((s) => {
+          s.polls--;
+        });
       }
     }
+    const reads = READS.includes(r.op);
     const reply = store.with((s) => {
       const out = handle(s, r, nowMs(), repo);
-      save(dataPath, s.s);
+      if (!reads) {
+        s.dirty = true;
+      }
       return out;
     });
     return jsonResponse(reply.body, reply.status);
   });
-  spawn(answerDiscovery(server.port));
+  spawn(saver(store.clone(), dataPath, logPath));
+  spawn(answerDiscovery(server.port, logPath));
   return server;
 }
 
 // Replies "crew <port>" to every "crew?" datagram, so clients find the hub without configuration.
-async function answerDiscovery(port: number): Promise<void> {
+async function answerDiscovery(port: number, logPath: string): Promise<void> {
   try {
     const sock = await bindUdp(`0.0.0.0:${DISCOVERY_PORT}`);
     while (true) {
@@ -243,6 +327,6 @@ async function answerDiscovery(port: number): Promise<void> {
       }
     }
   } catch (e) {
-    console.error(`crew hub: discovery off (udp ${DISCOVERY_PORT}): ${e.message}`);
+    say(logPath, `discovery off (udp ${DISCOVERY_PORT}): ${e.message}`);
   }
 }

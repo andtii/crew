@@ -58,14 +58,22 @@ if ($RunHub) {
     $log = Join-Path $HOME ".crew\hub.log"
     $hubArgs = "hub --data `"$HubData`" --web `"$(Join-Path $repo 'web\dist')`""
     if ($GitHubRepo -ne "") { $hubArgs += " --repo $GitHubRepo" }
-    # Through a hidden PowerShell, so no console window stays open; output goes to ~/.crew/hub.log
-    # (as UTF-8: Windows PowerShell's `>>` would write UTF-16).
-    $command = "& '$(Join-Path $bin 'crew.exe')' $hubArgs 2>&1 | Out-File -Append -Encoding utf8 '$log'"
-    $action = New-ScheduledTaskAction -Execute "powershell.exe" `
-        -Argument "-NoProfile -WindowStyle Hidden -Command `"$($command -replace '"', '\"')`""
+    # crew.exe under a headless console host: no window, and no PowerShell or pipe in between
+    # (a PowerShell wrapper could take minutes to start crew on a busy machine). The hub writes
+    # ~/.crew/hub.log itself (--log).
+    $hubArgs += " --log `"$log`""
+    $action = New-ScheduledTaskAction -Execute "conhost.exe" `
+        -Argument "--headless `"$(Join-Path $bin 'crew.exe')`" $hubArgs"
+    # At logon, and every 5 minutes: while the hub runs the task is running and a repeat does
+    # nothing (IgnoreNew); a hub that died is back within 5 minutes.
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $trigger.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)).Repetition
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 `
-        -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -MultipleInstances IgnoreNew
+    # Normal priority: a task's default (7, below normal) starves the hub while builds keep the
+    # machine busy, so it took minutes to start and to answer.
+    $settings.Priority = 4
     $old = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($old -and $old.State -eq "Running") { Stop-ScheduledTask -TaskName $taskName }
     # Stopping the task ends its PowerShell, not the crew.exe it started; a hub left running (or

@@ -1,7 +1,7 @@
 // Client side: finding the hub, who "I" am, and calling the hub's RPCs.
 
 import { bindUdp } from "velt/net/udp";
-import { timeout } from "velt/task";
+import { timeout, AbortSignal } from "velt/task";
 import { existsSync, readFileSync, writeFileSync, mkdirSync, removeSync } from "velt/fs";
 import { cwd } from "velt/process";
 import { hostname, platform } from "velt/os";
@@ -38,12 +38,16 @@ async function curl(url: string, body: string | null, token: string, secs: numbe
 export async function http(url: string, body: string | null, token: string, secs: number): Promise<HttpReply> {
   if (!viaCurl) {
     try {
+      // A hub that stops answering fails the call after `secs`, as curl's -m does, instead of
+      // holding the caller (a `crew watch`) forever.
+      const signal = AbortSignal.timeout((secs * 1000) as i64);
       const res = body == null
-        ? await fetch(url)
+        ? await fetch(url, { signal })
         : await fetch(url, {
           method: "POST",
           headers: { "content-type": "application/json", "x-crew-token": token },
           body,
+          signal,
         });
       return { status: res.status, text: await res.text() };
     } catch (e) {

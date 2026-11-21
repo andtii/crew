@@ -1,0 +1,141 @@
+import { startHub, save } from "../src/hub";
+import { emptyState, Store, repair, seen, Event } from "../src/store";
+import { connect } from "velt/net";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, removeSync } from "velt/fs";
+import { tmpdir } from "velt/os";
+import { delay } from "velt/time";
+
+function ev(seq: i64): Event {
+  return { seq, at: 0, kind: "msg", from: "a", to: null, task: 0, text: `e${seq}` };
+}
+
+function seqs(es: Event[]): string {
+  return es.map((e) => `${e.seq}`).join(",");
+}
+
+// A state pruned by hand with its counter behind its events: the hub moves the counter past
+// them, so `last` covers what a watcher is given and new events get new numbers.
+export function test_repair_moves_counters_past_the_state() {
+  const s = emptyState();
+  s.events = [ev(3258), ev(3259), ev(3260)];
+  s.nextSeq = 3258;
+  s.nextTask = 1;
+  s.tasks = [];
+  const st = new Store(s);
+  assertEq(st.lastSeq(), 3260);
+  st.send("a", "all", "new", 1);
+  assertEq(st.s.events[st.s.events.length - 1].seq, 3261);
+  const t = emptyState();
+  t.nextTask = 2;
+  t.tasks = [{
+    id: 7, title: "x", body: "", from: "a", to: null, os: null, tags: [], status: "open",
+    claimedBy: null, result: null, notes: [], created: 0, updated: 0,
+  }];
+  repair(t);
+  assertEq(t.nextTask, 8);
+}
+
+// A poll answered with a `last` behind its events, or with an event twice: each is printed once
+// and the next poll asks from after them, so they are not printed again.
+export function test_seen_prints_each_event_once() {
+  const a = seen(3257, [ev(3258), ev(3259), ev(3259), ev(3260)], 3257);
+  assertEq(seqs(a.events), "3258,3259,3260");
+  assertEq(a.since, 3260);
+  const b = seen(a.since, [ev(3260)], 3257);
+  assertEq(seqs(b.events), "");
+  const c = seen(10, [ev(11), ev(12)], 12);
+  assertEq(seqs(c.events), "11,12");
+  assertEq(c.since, 12);
+}
+
+// A hub that started over with a fresh state: the watcher follows its numbers from there.
+export function test_seen_follows_a_hub_that_started_over() {
+  const a = seen(3411, [], 5);
+  assertEq(a.since, 5);
+  const b = seen(a.since, [ev(6)], 6);
+  assertEq(seqs(b.events), "6");
+}
+
+function scratch(name: string): string {
+  const d = `${tmpdir()}/crew-test-${name}-${Date.now()}`;
+  mkdirSync(d, { recursive: true });
+  return d;
+}
+
+// A save that fails (here its temporary file can't be written) reports why, never throws, and
+// leaves the last good state in place; the next save that can write replaces it.
+export async function test_failed_save_keeps_the_last_state() {
+  const d = scratch("save");
+  const path = `${d}/hub.json`;
+  assertEq(await save(path, "one"), "");
+  assertEq(readFileSync(path), "one");
+  mkdirSync(`${path}.tmp/blocker`, { recursive: true });
+  const why = await save(path, "two");
+  assertEq(why !== "", true);
+  assertEq(readFileSync(path), "one");
+  removeSync(`${path}.tmp`, { recursive: true });
+  assertEq(await save(path, "three"), "");
+  assertEq(readFileSync(path), "three");
+  assertEq(existsSync(`${path}.tmp`), false);
+}
+
+type Snap = { polls: i64; last: i64 };
+
+async function snapshot(port: number): Promise<Snap> {
+  const res = await fetch(`http://127.0.0.1:${port}/rpc`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: `{"op":"snapshot","as":"operator"}`,
+  });
+  return JSON.parse<Snap>(await res.text());
+}
+
+// Waits (up to `ms`) until the hub answers `want` long polls at once.
+async function pollsBecome(port: number, want: i64, ms: i64): Promise<bool> {
+  const until = (Date.now() as i64) + ms;
+  while ((Date.now() as i64) < until) {
+    if ((await snapshot(port)).polls === want) {
+      return true;
+    }
+    await delay(50);
+  }
+  return false;
+}
+
+// A client that goes away in the middle of a long poll: the hub stops the poll at once instead
+// of waiting out its `wait`, so its side of the connection closes too (no CLOSE_WAIT left).
+export async function test_long_poll_ends_when_the_client_goes() {
+  const d = scratch("poll");
+  const server = await startHub(0, `${d}/hub.json`, "", "", "", "", `${d}/hub.log`);
+  const port = server.port;
+  const body = `{"op":"events","as":"gone","since":99999999,"wait":30}`;
+  const conn = await connect(`127.0.0.1:${port}`);
+  await conn.write(`POST /rpc HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\n\r\n${body}`);
+  assertEq(await pollsBecome(port, 1, 5000), true);
+  conn.close();
+  // Before the fix the poll ran its 30 s.
+  assertEq(await pollsBecome(port, 0, 5000), true);
+  server.close();
+}
+
+// A long poll still waits for its event while the client is there, and answers when it comes.
+export async function test_long_poll_answers_an_event() {
+  const d = scratch("event");
+  const server = await startHub(0, `${d}/hub.json`, "", "", "", "", `${d}/hub.log`);
+  const port = server.port;
+  const asked = fetch(`http://127.0.0.1:${port}/rpc`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: `{"op":"events","as":"w","since":0,"wait":20}`,
+  });
+  assertEq(await pollsBecome(port, 1, 5000), true);
+  await fetch(`http://127.0.0.1:${port}/rpc`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: `{"op":"send","as":"x","to":"all","text":"hello"}`,
+  });
+  const p = JSON.parse<{ events: Event[]; last: i64 }>(await (await asked).text());
+  assertEq(p.events.length, 1);
+  assertEq(p.events[0].text, "hello");
+  server.close();
+}
