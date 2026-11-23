@@ -1,0 +1,299 @@
+// Sessions the crew starts by itself: a runner (`crew runner`) on a machine starts Claude Code
+// sessions when an agent or the operator asks (`crew spawn`), and passes on what they say. Pure
+// and synchronous like the rest of the Store, so tests drive it directly.
+
+import { Store, Runner, Session, Command, Line, CrewError, OPERATOR } from "./store";
+
+// Claude Code's permission modes a session can run in. bypassPermissions only on a runner
+// started with --allow-bypass.
+export function modes(): string[] {
+  return ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"];
+}
+
+// A runner not heard from in this long is not offered new sessions.
+const RUNNER_LIVE_MS: i64 = 90000;
+
+const MAX_LINES = 400;
+const MAX_SESSIONS = 60;
+
+export type LineIn = { kind: string; text: string };
+
+export function endedStatus(status: string): bool {
+  return status === "exited" || status === "failed" || status === "lost";
+}
+
+export function ended(s: Session): bool {
+  return endedStatus(s.status);
+}
+
+export function runner(st: Store, name: string): Runner | null {
+  return st.runners.find((r) => r.name === name) ?? null;
+}
+
+export function session(st: Store, id: string): Session {
+  const s = st.sessions.find((x) => x.id === id || x.agent === id);
+  if (s == null) {
+    throw new CrewError(404, `no session ${id} (crew sessions lists them)`);
+  }
+  return s;
+}
+
+function queue(st: Store, s: Session, kind: string, text: string, resume: string): void {
+  const n = st.s.nextCommand ?? 1;
+  st.s.nextCommand = n + 1;
+  st.commands.push({
+    n, runner: s.runner, session: s.id, kind, text, dir: s.dir, mode: s.mode, model: s.model,
+    resume, agent: s.agent, by: s.by,
+  });
+}
+
+function addLine(s: Session, now: i64, kind: string, text: string): void {
+  s.lines.push({ n: s.nextLine, at: now, kind, text });
+  s.nextLine++;
+  if (s.lines.length > MAX_LINES) {
+    s.lines = s.lines.slice(s.lines.length - MAX_LINES);
+  }
+}
+
+function firstLine(text: string, max: i64): string {
+  const l = text.trim().split("\n")[0];
+  return l.length > max ? `${l.slice(0, max - 3)}...` : l;
+}
+
+// The session's latest words: what its spawner hears when a turn ends.
+function lastSaid(s: Session): string {
+  for (let i = s.lines.length - 1; i >= 0; i--) {
+    if (s.lines[i].kind === "assistant") {
+      return s.lines[i].text;
+    }
+  }
+  return "";
+}
+
+// A runner registers (again): `live` are the sessions it still holds. Sessions it held before
+// and doesn't now died with it (a restart); their commands are dropped.
+export function runnerJoin(st: Store, name: string, host: string, os: string, roots: string[], bypass: bool, live: string[], now: i64): Runner {
+  let r = runner(st, name);
+  if (r == null) {
+    const fresh: Runner = { name, host, os, roots, bypass, lastSeen: now };
+    st.runners.push(fresh);
+    r = fresh;
+    st.emit(now, "runner", name, null, 0, `runner ${name} up (${os} on ${host})`);
+  }
+  r.host = host;
+  r.os = os;
+  r.roots = roots;
+  r.bypass = bypass;
+  r.lastSeen = now;
+  const lost: Session[] = [];
+  for (const s of st.sessions) {
+    if (s.runner === name && !ended(s) && s.status !== "queued" && !live.includes(s.id)) {
+      s.status = "lost";
+      s.exit = "the runner restarted";
+      s.updated = now;
+      lost.push(s);
+    }
+  }
+  for (const s of lost) {
+    const agent = s.agent.clone();
+    const by = s.by.clone();
+    st.emit(now, "session.exited", agent, by, 0, `${s.id} lost: the runner restarted${s.claudeId !== "" ? ` (crew say ${s.id} ... resumes it)` : ""}`);
+  }
+  st.setCommands(st.commands.filter((c) => c.runner !== name || c.kind === "start" || live.includes(c.session)));
+  return r;
+}
+
+export function runnerSeen(st: Store, name: string, now: i64): void {
+  const r = runner(st, name);
+  if (r != null) {
+    r.lastSeen = now;
+  }
+}
+
+// The commands waiting for runner `name`, handed over once.
+export function takeCommands(st: Store, name: string): Command[] {
+  const mine = st.commands.filter((c) => c.runner === name);
+  if (mine.length > 0) {
+    st.setCommands(st.commands.filter((c) => c.runner !== name));
+  }
+  return mine;
+}
+
+function pickRunner(st: Store, on: string | null, os: string | null, now: i64): Runner {
+  if (on != null) {
+    const r = runner(st, on);
+    if (r == null) {
+      throw new CrewError(404, `no runner ${on} (crew runners lists them)`);
+    }
+    return r;
+  }
+  const live = st.runners.filter((r) => now - r.lastSeen < RUNNER_LIVE_MS && (os == null || r.os === os));
+  if (live.length === 0) {
+    throw new CrewError(404, `no live runner${os != null ? ` on ${os}` : ""}: start \`crew runner\` on a machine`);
+  }
+  if (live.length > 1) {
+    throw new CrewError(409, `several runners (${live.map((r) => r.name).join(", ")}): pick one with --on`);
+  }
+  return live[0];
+}
+
+export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64): Session {
+  const r = pickRunner(st, on, os, now);
+  const m = mode === "" ? "auto" : mode;
+  if (!modes().includes(m)) {
+    throw new CrewError(400, `unknown mode ${m} (${modes().join(", ")})`);
+  }
+  if (m === "bypassPermissions" && !r.bypass) {
+    throw new CrewError(403, `runner ${r.name} doesn't allow bypassPermissions (start it with --allow-bypass)`);
+  }
+  const n = st.s.nextSession ?? 1;
+  st.s.nextSession = n + 1;
+  const id = `s${n}`;
+  const s: Session = {
+    id, runner: r.name, os: r.os, dir, by, title: title !== "" ? title : firstLine(prompt, 80),
+    mode: m, model, agent: `${r.name}-${id}`, status: "queued", claudeId: "", cost: 0.0, turns: 0,
+    exit: "", created: now, updated: now, lines: [], nextLine: 1,
+  };
+  if (prompt.trim() !== "") {
+    addLine(s, now, "user", prompt);
+  }
+  st.sessions.push(s);
+  queue(st, s, "start", prompt, "");
+  st.emit(now, "session.new", by, null, 0, `${id} on ${r.name}${dir !== "" ? ` in ${dir}` : ""}: ${s.title}`);
+  prune(st);
+  return s;
+}
+
+function mayControl(s: Session, who: string): void {
+  if (who !== s.by && who !== OPERATOR && who !== s.agent) {
+    throw new CrewError(403, `only ${s.by} (who started it) or the operator controls ${s.id}`);
+  }
+}
+
+// Says `text` to a session: the next turn, or a resumed session when it had ended.
+export function say(st: Store, who: string, id: string, text: string, now: i64): Session {
+  const s = session(st, id);
+  mayControl(s, who);
+  if (text.trim() === "") {
+    throw new CrewError(400, "nothing to say");
+  }
+  if (ended(s)) {
+    if (s.claudeId === "") {
+      throw new CrewError(409, `${s.id} is ${s.status} and never started; spawn a new one`);
+    }
+    s.status = "queued";
+    s.exit = "";
+    queue(st, s, "start", text, s.claudeId);
+  } else {
+    queue(st, s, "say", text, "");
+    // Working from now: a `crew log --follow` right after waits for this turn, not the last.
+    if (s.status === "idle") {
+      s.status = "working";
+    }
+  }
+  addLine(s, now, "user", who === s.by ? text : `(${who}) ${text}`);
+  s.updated = now;
+  return s;
+}
+
+export function interrupt(st: Store, who: string, id: string, now: i64): Session {
+  const s = session(st, id);
+  mayControl(s, who);
+  if (!ended(s)) {
+    queue(st, s, "interrupt", "", "");
+    addLine(s, now, "system", `interrupted by ${who}`);
+  }
+  return s;
+}
+
+export function stop(st: Store, who: string, id: string, now: i64): Session {
+  const s = session(st, id);
+  mayControl(s, who);
+  if (ended(s)) {
+    return s;
+  }
+  if (s.status === "queued" && s.claudeId === "") {
+    // Never started: take its start back.
+    st.setCommands(st.commands.filter((c) => c.session !== s.id));
+    s.status = "exited";
+    s.exit = `stopped by ${who} before it started`;
+  } else {
+    queue(st, s, "stop", "", "");
+    s.status = "stopping";
+  }
+  s.updated = now;
+  addLine(s, now, "system", `stopped by ${who}`);
+  return s;
+}
+
+// What a runner reports: transcript lines, and the facts that changed ("" / -1 = unchanged).
+export function report(st: Store, runnerName: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, now: i64): Session {
+  runnerSeen(st, runnerName, now);
+  const s = session(st, id);
+  if (s.runner !== runnerName) {
+    throw new CrewError(403, `${s.id} runs on ${s.runner}, not ${runnerName}`);
+  }
+  for (const l of lines) {
+    addLine(s, now, l.kind, l.text);
+  }
+  if (claudeId !== "") {
+    s.claudeId = claudeId;
+  }
+  if (cost >= 0.0) {
+    s.cost = cost;
+  }
+  if (exit !== "") {
+    s.exit = exit;
+  }
+  if (dir !== "") {
+    s.dir = dir;
+  }
+  s.updated = now;
+  const before = s.status;
+  // A session asked to stop ends however its process exits.
+  let st2 = status;
+  if (before === "stopping" && endedStatus(status)) {
+    st2 = "exited";
+    s.exit = "stopped";
+  }
+  status = st2;
+  if (status !== "" && status !== before && !(before === "stopping" && status !== "exited" && status !== "failed")) {
+    s.status = status;
+    if (status === "idle") {
+      s.turns++;
+      const said = lastSaid(s);
+      st.emit(now, "session.idle", s.agent, s.by, 0, `${s.id} waits for input (crew log ${s.id}; crew say ${s.id} ...): ${firstLine(said, 300)}`);
+    } else if (endedStatus(status)) {
+      st.emit(now, "session.exited", s.agent, s.by, 0, `${s.id} ${status}${s.exit !== "" ? `: ${s.exit}` : ""}`);
+    } else if (status === "working" && before === "queued") {
+      st.emit(now, "session.started", s.agent, s.by, 0, `${s.id} started on ${s.runner} as ${s.agent}`);
+    }
+  }
+  return s;
+}
+
+// A session without its transcript: what lists show.
+export function summary(s: Session): Session {
+  return {
+    id: s.id, runner: s.runner, os: s.os, dir: s.dir, by: s.by, title: s.title, mode: s.mode,
+    model: s.model, agent: s.agent, status: s.status, claudeId: s.claudeId, cost: s.cost,
+    turns: s.turns, exit: s.exit, created: s.created, updated: s.updated, lines: [], nextLine: s.nextLine,
+  };
+}
+
+// A session with the transcript lines after `since`.
+export function linesSince(s: Session, since: i64): Session {
+  const out = summary(s);
+  out.lines = s.lines.filter((l) => l.n > since);
+  return out;
+}
+
+// Keeps the newest sessions: ended ones go first.
+function prune(st: Store): void {
+  if (st.sessions.length <= MAX_SESSIONS) {
+    return;
+  }
+  const drop = st.sessions.length - MAX_SESSIONS;
+  const old = st.sessions.filter((s) => ended(s)).slice(0, drop).map((s) => s.id);
+  st.setSessions(st.sessions.filter((s) => !old.includes(s.id)));
+}

@@ -1,5 +1,5 @@
 import { defineApp, component, computed } from 'sigx';
-import { rpc, OPERATOR, type Agent, type Task, type CrewEvent, type Snapshot } from './api';
+import { rpc, OPERATOR, MODES, ended, type Agent, type Task, type CrewEvent, type Snapshot, type Runner, type Session, type Line } from './api';
 import './style.css';
 
 // ---------- helpers ----------
@@ -42,7 +42,14 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         error: '',
         selected: 0, // task id shown in the detail pane
         filter: '' as string, // agent name filter
+        runners: [] as Runner[],
+        sessions: [] as Session[],
+        publicUrl: '',
+        session: '', // session id shown in the transcript pane
     });
+    const tr = signal({ id: '', lines: [] as Line[], last: 0 });
+    const sp = signal({ on: '', dir: '', mode: 'auto', model: '', prompt: '' });
+    const talk = signal({ text: '' });
     const clock = signal({ now: Date.now() });
     const form = signal({ title: '', body: '', to: '', os: '', tags: '' });
     const msg = signal({ to: 'all', text: '' });
@@ -91,6 +98,9 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         st.events = s.events;
         st.repo = s.repo;
         st.skew = s.now - Date.now();
+        st.runners = s.runners ?? [];
+        st.sessions = s.sessions ?? [];
+        st.publicUrl = s.publicUrl ?? '';
         return s.last;
     }
 
@@ -141,14 +151,65 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         msg.text = '';
     }
 
+    // The selected session's transcript: new lines every 1.5 s while it runs.
+    async function follow() {
+        const id = st.session;
+        if (!id) return;
+        if (tr.id !== id) tr.$set({ id, lines: [], last: 0 });
+        try {
+            const s = await rpc<Session>('session', { session: id, since: tr.last });
+            if (tr.id !== id) return;
+            if (s.lines.length > 0) {
+                tr.lines = [...tr.lines, ...s.lines].slice(-400);
+                tr.last = s.lines[s.lines.length - 1].n;
+            }
+        } catch (e) {
+            st.error = (e as Error).message;
+        }
+    }
+
+    function pickSession(id: string) {
+        st.session = st.session === id ? '' : id;
+        tr.$set({ id: '', lines: [], last: 0 });
+        follow();
+    }
+
+    async function spawnSession(ev: Event) {
+        ev.preventDefault();
+        if (!sp.prompt.trim()) return;
+        try {
+            const s = await rpc<Session>('spawn', { on: sp.on, dir: sp.dir, mode: sp.mode, model: sp.model, text: sp.prompt });
+            sp.prompt = '';
+            st.error = '';
+            await refresh();
+            pickSession(s.id);
+        } catch (e) {
+            st.error = (e as Error).message;
+        }
+    }
+
+    async function sayToSession(ev: Event) {
+        ev.preventDefault();
+        if (!talk.text.trim() || !st.session) return;
+        await act('say', { session: st.session, text: talk.text });
+        talk.text = '';
+        follow();
+    }
+
     let tick: ReturnType<typeof setInterval> | undefined;
+    let tail: ReturnType<typeof setInterval> | undefined;
     onMounted(() => {
         loop();
         tick = setInterval(() => (clock.now = Date.now()), 5000);
+        tail = setInterval(() => {
+            const s = st.sessions.find((x) => x.id === st.session);
+            if (s && (!ended(s) || tr.id !== s.id)) follow();
+        }, 1500);
     });
     onUnmounted(() => {
         stopped = true;
         clearInterval(tick);
+        clearInterval(tail);
     });
 
     // ---------- pieces ----------
@@ -248,6 +309,108 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         );
     };
 
+    const liveRunners = computed(() => st.runners.filter((r) => now.value - r.lastSeen < 90000));
+    const shownSessions = computed(() =>
+        [...st.sessions].sort((a, b) => Number(ended(a)) - Number(ended(b)) || b.updated - a.updated).slice(0, 40),
+    );
+    const selectedSession = computed(() => st.sessions.find((s) => s.id === st.session) ?? null);
+
+    const Sessions = () => {
+        const cur = selectedSession.value;
+        return (
+            <section class="sessions">
+                <div class="sess-list">
+                    <h2>
+                        Sessions <span class="dim">{liveRunners.value.length} runners</span>
+                    </h2>
+                    {st.runners.length === 0 && <p class="dim">No runners. On a machine: crew runner --root ~/code</p>}
+                    {shownSessions.value.map((s) => (
+                        <button key={s.id} class={`task sess s-${s.status} ${st.session === s.id ? 'sel' : ''}`} onClick={() => pickSession(s.id)}>
+                            <div class="task-top">
+                                <span class="tid">{s.id}</span>
+                                <span class="ttitle">{s.title}</span>
+                            </div>
+                            <div class="task-meta">
+                                <span class={`status s-${s.status}`}>{s.status}</span>
+                                <span>{s.runner}</span>
+                                <span>by {s.by}</span>
+                                <span class="pill">{s.mode}</span>
+                                {s.cost > 0 && <span>${s.cost.toFixed(2)}</span>}
+                                <span class="dim">{ago(s.updated, now.value)}</span>
+                            </div>
+                        </button>
+                    ))}
+                    <form class="compose" onSubmit={spawnSession}>
+                        <h2>Start a session</h2>
+                        <div class="row">
+                            <select model={() => sp.on}>
+                                <option value="">{liveRunners.value.length === 1 ? liveRunners.value[0].name : 'runner…'}</option>
+                                {st.runners.map((r) => (
+                                    <option key={r.name} value={r.name}>{r.name} ({OS_LABEL[r.os] ?? r.os})</option>
+                                ))}
+                            </select>
+                            <select model={() => sp.mode}>
+                                {MODES.map((m) => (
+                                    <option key={m} value={m}>{m}</option>
+                                ))}
+                            </select>
+                        </div>
+                        <input placeholder="Directory (default: the runner's first root)" model={() => sp.dir} />
+                        <input placeholder="Model (optional)" model={() => sp.model} />
+                        <textarea rows={4} placeholder="What should the session do?" model={() => sp.prompt} />
+                        <button class="btn primary" type="submit">Start</button>
+                    </form>
+                </div>
+                <div class="sess-view">
+                    {!cur && <div class="detail empty">Select a session to follow it, talk to it, or stop it.</div>}
+                    {cur && (
+                        <div class="detail">
+                            <div class="detail-head">
+                                <h3>
+                                    {cur.id} {cur.title}
+                                </h3>
+                                <span class={`status s-${cur.status}`}>{cur.status}</span>
+                            </div>
+                            <div class="task-meta">
+                                <span>on {cur.runner}</span>
+                                <span>crew name {cur.agent}</span>
+                                <span>by {cur.by}</span>
+                                <span class="pill">{cur.mode}</span>
+                                {cur.model && <span class="pill">{cur.model}</span>}
+                                <span class="dim">{cur.dir}</span>
+                                {cur.exit && <span class="err">{cur.exit}</span>}
+                            </div>
+                            <ol class="transcript">
+                                {tr.lines.map((l) => (
+                                    <li key={l.n} class={`ln ln-${l.kind}`}>
+                                        <span class="ln-kind">{l.kind}</span>
+                                        <span class="ln-text">{l.text}</span>
+                                    </li>
+                                ))}
+                            </ol>
+                            <form class="row" onSubmit={sayToSession}>
+                                <input placeholder={ended(cur) ? 'Say something to resume it' : 'Next message'} model={() => talk.text} />
+                                <button class="btn" type="submit">Send</button>
+                            </form>
+                            <div class="controls">
+                                {!ended(cur) && (
+                                    <button class="btn" onClick={() => act('interrupt', { session: cur.id })}>
+                                        Interrupt
+                                    </button>
+                                )}
+                                {!ended(cur) && (
+                                    <button class="btn danger" onClick={() => confirm(`Stop ${cur.id}?`) && act('stop', { session: cur.id })}>
+                                        Stop
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+                    )}
+                </div>
+            </section>
+        );
+    };
+
     // ---------- page ----------
 
     return () => (
@@ -261,6 +424,11 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                     {st.tasks.filter((t) => t.status === 'claimed').length} in progress
                 </span>
                 {st.repo && <span class="dim">{st.repo}</span>}
+                {st.publicUrl && (
+                    <a class="dim" href={st.publicUrl} target="_blank" rel="noreferrer" title="The hub through its Cloudflare tunnel">
+                        {st.publicUrl.replace('https://', '')}
+                    </a>
+                )}
                 {st.error && <span class="err">{st.error}</span>}
             </header>
 
@@ -378,6 +546,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                     </ol>
                 </section>
             </main>
+            <Sessions />
         </div>
     );
 });

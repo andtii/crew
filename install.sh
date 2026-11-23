@@ -2,17 +2,22 @@
 # Installs crew for Claude Code on macOS and Linux: builds it, links it into ~/.local/bin, installs
 # the /crew command, and adds the SessionStart/SessionEnd hooks so every session joins the crew.
 #   ./install.sh --tags linux,bench [--hub host:4747] [--token secret]
-#   ./install.sh ... --run-hub [--hub-data <file>] [--repo owner/name]
+#   ./install.sh ... --run-hub [--hub-data <file>] [--repo owner/name] [--tunnel quick|token|<name>]
+#   ./install.sh ... --run-runner [--roots ~/code,~/work] [--allow-bypass]
 # --run-hub also makes this machine the hub: it builds the dashboard (web/dist) and registers the
 # hub to start at login (a launchd agent on macOS, a systemd user unit on Linux), and starts it now.
+# --run-runner makes this machine start Claude Code sessions for the crew (`crew runner`, a launchd
+# agent dev.crew.runner / systemd user unit crew-runner) in the given directories.
 # Run it again after `git pull` to update. Hub, tags and token go in ~/.crew/env, which the hooks read.
 set -euo pipefail
-tags="" hub="" token="" run_hub="" hub_data="" gh_repo=""
+tags="" hub="" token="" run_hub="" hub_data="" gh_repo="" tunnel="" run_runner="" roots="" bypass=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --tags) tags=$2; shift 2;; --hub) hub=$2; shift 2;; --token) token=$2; shift 2;;
     --run-hub) run_hub=1; shift;; --hub-data) hub_data=$2; shift 2;; --repo) gh_repo=$2; shift 2;;
-    *) echo "usage: $0 [--tags a,b] [--hub host:port] [--token secret] [--run-hub [--hub-data f] [--repo o/n]]" >&2; exit 2;;
+    --tunnel) tunnel=$2; shift 2;; --run-runner) run_runner=1; shift;; --roots) roots=$2; shift 2;;
+    --allow-bypass) bypass=1; shift;;
+    *) echo "usage: $0 [--tags a,b] [--hub host:port] [--token secret] [--run-hub [--hub-data f] [--repo o/n] [--tunnel quick|token|<name>]] [--run-runner [--roots a,b] [--allow-bypass]]" >&2; exit 2;;
   esac
 done
 repo=$(cd "$(dirname "$0")" && pwd)
@@ -30,6 +35,17 @@ set_env() { grep -v "^export $1=" ~/.crew/env > ~/.crew/env.tmp || true; echo "e
 [ -n "$tags" ] && set_env CREW_TAGS "$tags"
 [ -n "$hub" ] && set_env CREW_HUB "$hub"
 [ -n "$token" ] && set_env CREW_TOKEN "$token"
+[ -n "$roots" ] && set_env CREW_RUNNER_ROOTS "$roots"
+chmod 600 ~/.crew/env   # it can hold the token and CREW_TUNNEL_TOKEN
+if [ -n "$tunnel" ] && ! grep -q "^export CREW_TOKEN=." ~/.crew/env && [ -z "${CREW_TOKEN:-}" ]; then
+  echo "--tunnel puts the hub on the internet: pass --token <secret> too (openssl rand -hex 20)" >&2; exit 2
+fi
+# A runner started by launchd or systemd doesn't see your shell's PATH: remember where claude is.
+if [ -n "$run_runner" ]; then
+  claude_bin=$(command -v claude || true)
+  [ -z "$claude_bin" ] && { echo "--run-runner: claude is not on your PATH" >&2; exit 2; }
+  set_env CREW_CLAUDE "$claude_bin"
+fi
 
 # Every Claude Code config directory: ~/.claude, ~/.claude-* (CLAUDE_CONFIG_DIR profiles) and
 # $CLAUDE_CONFIG_DIR itself.
@@ -63,6 +79,7 @@ if [ -n "$run_hub" ]; then
   hub_data=${hub_data:-$HOME/.crew/hub-state.json}
   args=(hub --data "$hub_data" --web "$repo/web/dist")
   [ -n "$gh_repo" ] && args+=(--repo "$gh_repo")
+  [ -n "$tunnel" ] && args+=(--tunnel "$tunnel")
   log=$HOME/.crew/hub.log
   if [ "$(uname)" = Darwin ]; then
     plist=~/Library/LaunchAgents/dev.crew.hub.plist
@@ -93,6 +110,42 @@ if [ -n "$run_hub" ]; then
   sleep 2
   # The hub's own machine reaches it locally, whatever CREW_HUB other machines use.
   if [ -z "$hub" ]; then export CREW_HUB=127.0.0.1:4747; fi
+fi
+
+if [ -n "$run_runner" ]; then
+  args=(runner)
+  [ -n "$bypass" ] && args+=(--allow-bypass)
+  log=$HOME/.crew/runner.log
+  if [ "$(uname)" = Darwin ]; then
+    plist=~/Library/LaunchAgents/dev.crew.runner.plist
+    mkdir -p ~/Library/LaunchAgents
+    { echo '<?xml version="1.0" encoding="UTF-8"?>'
+      echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+      echo '<plist version="1.0"><dict><key>Label</key><string>dev.crew.runner</string><key>ProgramArguments</key><array>'
+      echo "<string>$HOME/.crew/bin/crew</string>"; for a in "${args[@]}"; do echo "<string>$a</string>"; done
+      echo "</array><key>WorkingDirectory</key><string>$HOME</string>"
+      # Sessions run your tools (node, git, gh): give them the PATH you have now.
+      echo "<key>EnvironmentVariables</key><dict><key>PATH</key><string>$PATH</string></dict>"
+      echo "<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>"
+      echo "<key>StandardOutPath</key><string>$log</string><key>StandardErrorPath</key><string>$log</string></dict></plist>"
+    } > "$plist"
+    launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null || true
+    launchctl bootstrap "gui/$(id -u)" "$plist"
+    echo "runner registered as launchd agent dev.crew.runner (log: $log)"
+  else
+    mkdir -p ~/.config/systemd/user
+    { echo "[Unit]"; echo "Description=crew runner"; echo; echo "[Service]"
+      printf 'ExecStart=%s' "$HOME/.crew/bin/crew"; for a in "${args[@]}"; do printf ' "%s"' "$a"; done; echo
+      echo "WorkingDirectory=$HOME"; echo "Environment=\"PATH=$PATH\""
+      echo "Restart=always"; echo "RestartSec=5"; echo "StandardOutput=append:$log"; echo "StandardError=append:$log"
+      echo; echo "[Install]"; echo "WantedBy=default.target"
+    } > ~/.config/systemd/user/crew-runner.service
+    systemctl --user daemon-reload
+    systemctl --user enable crew-runner.service >/dev/null
+    systemctl --user restart crew-runner.service
+    echo "runner registered as systemd user unit crew-runner (log: $log)"
+  fi
+  echo "sessions may start in: ${roots:-$HOME} (change with --roots, or CREW_RUNNER_ROOTS in ~/.crew/env)"
 fi
 
 echo

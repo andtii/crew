@@ -1,0 +1,335 @@
+// `crew runner`: starts and drives Claude Code sessions on this machine for the crew. It
+// long-polls the hub for commands (start, say, interrupt, stop), runs each session as
+// `claude -p` over stream-json, and reports what the session says, line by line.
+
+import { spawn as spawnChild, exec, ChildProcess } from "velt/process/child";
+import { platform, hostname } from "velt/os";
+import { realpathSync, statSync } from "velt/fs";
+import { delay } from "velt/time";
+import { call, hubUrl, slug } from "./client";
+import { Command } from "./store";
+import { say } from "./log";
+import { LineIn } from "./fleet";
+import { claudeArgs, userFrame, interruptFrame, parseFrame, splitLines, resolveClaude } from "./claude";
+
+export type RunnerOptions = { name: string; roots: string[]; bypass: bool; claude: string; log: string };
+
+type Procs = shared<Mutex<Map<string, ChildProcess>>>;
+
+export function defaultRunnerName(): string {
+  const h = slug(hostname().split(".")[0]);
+  return h === "" ? "runner" : h;
+}
+
+function expand(p: string): string {
+  const home = process.env.HOME ?? process.env.USERPROFILE ?? "";
+  return p === "~" ? home : p.startsWith("~/") ? `${home}${p.slice(1)}` : p;
+}
+
+// Where a session may start: `dir` (default: the first root) when it is a directory inside one
+// of the roots, after symlinks are resolved.
+export function placeDir(roots: string[], dir: string): string {
+  if (roots.length === 0) {
+    throw new Error("this runner has no --root");
+  }
+  const want = expand(dir === "" ? roots[0] : dir);
+  let real = "";
+  try {
+    real = realpathSync(want);
+  } catch (e) {
+    throw new Error(`no directory ${want} on this machine`);
+  }
+  if (!statSync(real).isDirectory()) {
+    throw new Error(`${want} is not a directory`);
+  }
+  const sep = platform() === "win32" ? "\\" : "/";
+  for (const root of roots) {
+    let r = "";
+    try {
+      r = realpathSync(expand(root));
+    } catch (e) {
+      continue;
+    }
+    const base = r.endsWith(sep) ? r : `${r}${sep}`;
+    if (real === r || real.startsWith(base)) {
+      return real;
+    }
+  }
+  throw new Error(`${want} is outside this runner's roots (${roots.join(", ")})`);
+}
+
+function clip(s: string, max: i64): string {
+  return s.length > max ? `${s.slice(0, max - 3)}...` : s;
+}
+
+// Reports to the hub, trying again a few times while it is away; a report it never takes is
+// dropped (the session goes on).
+async function report(me: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      await call({ op: "session-out", as: me, session: id, lines, status, claudeId, cost, exit, dir });
+      return;
+    } catch (e) {
+      if (e.message.includes("no session")) {
+        return;
+      }
+      await delay(2000);
+    }
+  }
+}
+
+// The runner's log: stdout, or the file `--log` names (a scheduled task has no console).
+function tell(log: string, msg: string): void {
+  if (log === "") {
+    console.log(msg);
+  } else {
+    say(log, msg);
+  }
+}
+
+// Sends `signal` to the session's process and the processes it started (its Bash commands), as
+// @sigx/ai-agent-node kills a process tree: taskkill /T on Windows, the children first elsewhere.
+async function killTree(child: ChildProcess, signal: string): Promise<void> {
+  try {
+    if (platform() === "win32") {
+      await exec("taskkill", ["/T", "/F", "/PID", `${child.pid}`]);
+      return;
+    }
+    await exec("pkill", [signal === "SIGKILL" ? "-KILL" : "-TERM", "-P", `${child.pid}`]);
+  } catch (e) {
+    // no pkill: the session's own process still goes
+  }
+  try {
+    child.kill(signal);
+  } catch (e) {
+    // already gone
+  }
+}
+
+// Reads the session's stdout to its end, turning each stream-json line into transcript lines.
+async function pump(me: string, log: string, id: string, child: ChildProcess, procs: Procs, stderrTail: shared<Mutex<string[]>>): Promise<void> {
+  let rest = "";
+  while (true) {
+    let chunk = "";
+    try {
+      chunk = await child.readStdout();
+    } catch (e) {
+      break;
+    }
+    if (chunk === "") {
+      break;
+    }
+    const sp = splitLines(rest + chunk);
+    rest = sp.rest;
+    const out: LineIn[] = [];
+    let status = "";
+    let claudeId = "";
+    let cost = -1.0;
+    for (const l of sp.lines) {
+      const f = parseFrame(l);
+      for (const o of f.lines) {
+        out.push({ kind: o.kind, text: o.text });
+      }
+      if (f.claudeId !== "") {
+        claudeId = f.claudeId;
+      }
+      if (f.cost >= 0.0) {
+        cost = f.cost;
+      }
+      if (f.turnEnded) {
+        status = "idle";
+      }
+    }
+    if (out.length > 0 || status !== "" || claudeId !== "") {
+      await report(me, id, out, status, claudeId, cost, "", "");
+    }
+  }
+  let code: i64 = -1;
+  try {
+    code = await child.wait();
+  } catch (e) {
+    // the handle is gone; the process is too
+  }
+  procs.with((m) => {
+    m.delete(id);
+  });
+  try {
+    child.close();
+  } catch (e) {
+    // closed already
+  }
+  await delay(200); // the last of stderr
+  const tail: string = stderrTail.with((t) => t.join("\n"));
+  const exit = code === 0 ? "exited" : `exit code ${code}${tail !== "" ? `: ${clip(tail, 400)}` : ""}`;
+  tell(log, `crew runner ${me}: ${id} ${exit}`);
+  await report(me, id, [], code === 0 ? "exited" : "failed", "", -1.0, exit, "");
+}
+
+// Keeps the last lines Claude wrote to stderr (why it failed to start, mostly).
+async function pumpErr(child: ChildProcess, tail: shared<Mutex<string[]>>): Promise<void> {
+  while (true) {
+    let chunk = "";
+    try {
+      chunk = await child.readStderr();
+    } catch (e) {
+      return;
+    }
+    if (chunk === "") {
+      return;
+    }
+    tail.with((t) => {
+      for (const l of chunk.split("\n")) {
+        if (l.trim() !== "") {
+          t.push(l.trim());
+        }
+      }
+      while (t.length > 8) {
+        t.shift();
+      }
+    });
+  }
+}
+
+// After a stop: the session gets 10 seconds to end its turn and exit, then it is killed.
+async function reaper(child: ChildProcess): Promise<void> {
+  await delay(10000);
+  if (child.exitCode == null) {
+    await killTree(child, "SIGTERM");
+    await delay(5000);
+    if (child.exitCode == null) {
+      await killTree(child, "SIGKILL");
+    }
+  }
+}
+
+function intro(c: Command, runnerName: string): string {
+  return `[crew] crew started you on ${runnerName} for ${c.by}. Your crew name is ${c.agent}: every crew command in your shell acts as you. ${c.by} reads your replies, so end each turn with a short report of what you did and found (with PR and issue numbers). \`crew help\` lists how to delegate to and message other sessions.\n\n`;
+}
+
+async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string): Promise<void> {
+  const held: bool = procs.with((m) => m.has(c.session));
+  if (held) {
+    return;
+  }
+  let dir = "";
+  try {
+    dir = placeDir(o.roots, c.dir);
+  } catch (e) {
+    await report(o.name, c.session, [{ kind: "error", text: e.message }], "failed", "", -1.0, e.message, "");
+    return;
+  }
+  const exe = resolveClaude(o.claude);
+  const args: string[] = [];
+  for (const a of exe.pre) {
+    args.push(a);
+  }
+  for (const a of claudeArgs(c.mode, c.model, c.resume)) {
+    args.push(a);
+  }
+  const env = new Map<string, string>();
+  env.set("CREW_NAME", c.agent);
+  env.set("CREW_AS", c.agent);
+  env.set("CREW_SESSION", c.session);
+  env.set("CREW_SPAWNED_BY", c.by);
+  env.set("CREW_HUB", hub);
+  let child: ChildProcess | null = null;
+  try {
+    child = spawnChild(exe.program, args, { cwd: dir, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  } catch (e) {
+    const why = `cannot start ${exe.program}: ${e.message} (crew runner --claude <path>)`;
+    await report(o.name, c.session, [{ kind: "error", text: why }], "failed", "", -1.0, why, dir);
+    return;
+  }
+  if (child == null) {
+    return;
+  }
+  const ch = child;
+  procs.with((m) => {
+    m.set(c.session, ch);
+  });
+  tell(o.log, `crew runner ${o.name}: ${c.session} started ${c.resume !== "" ? `(resuming ${c.resume}) ` : ""}in ${dir} as ${c.agent}, mode ${c.mode}`);
+  const tail = shared(new Mutex<string[]>([]));
+  spawn(pumpErr(ch, tail.clone()));
+  spawn(pump(o.name, o.log, c.session, ch, procs.clone(), tail.clone()));
+  const text = c.resume === "" ? `${intro(c, o.name)}${c.text}` : c.text;
+  if (c.text.trim() !== "") {
+    try {
+      await ch.write(userFrame(text));
+    } catch (e) {
+      // it died at once; pump reports how
+    }
+  }
+  await report(o.name, c.session, [], c.text.trim() !== "" ? "working" : "idle", "", -1.0, "", dir);
+}
+
+async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string): Promise<void> {
+  if (c.kind === "start") {
+    await start(o, c, procs, hub);
+    return;
+  }
+  const found: ChildProcess | null = procs.with((m) => m.get(c.session) ?? null);
+  if (found == null) {
+    await report(o.name, c.session, [], "lost", "", -1.0, "this runner no longer holds it", "");
+    return;
+  }
+  const child = found;
+  try {
+    if (c.kind === "say") {
+      await child.write(userFrame(c.text));
+      await report(o.name, c.session, [], "working", "", -1.0, "", "");
+    } else if (c.kind === "interrupt") {
+      await child.write(interruptFrame(`crew-${c.n}`));
+    } else if (c.kind === "stop") {
+      try {
+        await child.write(interruptFrame(`crew-${c.n}`));
+      } catch (e) {
+        // not listening any more
+      }
+      await child.closeStdin();
+      spawn(reaper(child));
+    }
+  } catch (e) {
+    await report(o.name, c.session, [{ kind: "error", text: `${c.kind}: ${e.message}` }], "", "", -1.0, "", "");
+  }
+}
+
+export async function runRunner(o: RunnerOptions): Promise<void> {
+  const procs: Procs = shared(new Mutex<Map<string, ChildProcess>>(new Map<string, ChildProcess>()));
+  let joined = false;
+  let failures = 0;
+  tell(o.log, `crew runner ${o.name}: sessions may start in ${o.roots.join(", ")}${o.bypass ? " (bypassPermissions allowed)" : ""}`);
+  while (true) {
+    try {
+      const hub = await hubUrl(failures > 0);
+      if (!joined) {
+        const live: string[] = procs.with((m) => {
+          const ids: string[] = [];
+          for (const k of m.keys()) {
+            ids.push(k);
+          }
+          return ids;
+        });
+        await call({ op: "runner-join", as: o.name, host: hostname(), os: platform(), roots: o.roots, bypass: o.bypass, ids: live });
+        joined = true;
+        tell(o.log, `crew runner ${o.name}: on the hub at ${hub}`);
+      }
+      const cmds = JSON.parse<Command[]>(await call({ op: "runner-poll", as: o.name, wait: 25 }));
+      if (failures > 0) {
+        tell(o.log, `crew runner ${o.name}: hub back`);
+      }
+      failures = 0;
+      for (const c of cmds) {
+        tell(o.log, `crew runner ${o.name}: ${c.session} ${c.kind}`);
+        await act(o, c, procs.clone(), hub);
+      }
+    } catch (e) {
+      failures++;
+      // Join again once the hub is back: it may have restarted without us.
+      joined = false;
+      if (failures === 1) {
+        tell(o.log, `crew runner ${o.name}: hub unreachable (${e.message}); retrying`);
+      }
+      await delay(5000);
+    }
+  }
+}

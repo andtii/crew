@@ -4,7 +4,10 @@ import { args, exit } from "velt/process";
 import { platform, hostname } from "velt/os";
 import { readFileSync, existsSync } from "velt/fs";
 import { delay } from "velt/time";
-import { startHub, say } from "./hub";
+import { startHub } from "./hub";
+import { say } from "./log";
+import { runRunner, defaultRunnerName } from "./runner";
+import { Session, Runner } from "./store";
 import { HttpServer } from "http-server";
 import { sessionStart, sessionEnd } from "./session";
 import { Agent, Task, Event, seen } from "./store";
@@ -19,6 +22,9 @@ const USAGE = `crew: hand tasks between Claude sessions on your network
 
 Hub (one per network; clients find it by UDP broadcast, or set CREW_HUB=host:port):
   crew hub [--port 4747] [--data <file>] [--web <dashboard dir>] [--repo owner/name] [--log <file>]
+           [--tunnel quick|token|<name> [--public-url https://crew.example.com]]
+  --tunnel runs cloudflared beside the hub (needs CREW_TOKEN): quick = a trycloudflare.com address,
+    token = CREW_TUNNEL_TOKEN from the Cloudflare dashboard, <name> = a locally managed named tunnel
   GitHub events: POST /hook/github (secret CREW_GITHUB_SECRET), shown to agents tagged "github":
     gh webhook forward --repo=<owner/repo> --url=http://<hub>:4747/hook/github --secret=$CREW_GITHUB_SECRET \
       --events=pull_request,issue_comment,issues,pull_request_review,workflow_run
@@ -46,6 +52,19 @@ Claude Code hooks (install.sh / install.ps1 set them up; CREW_TAGS=a,b sets the 
   crew session-start              SessionStart: join as <host>-<dir>-<id>, set CREW_AS, print the guide
   crew session-end                SessionEnd: leave
 
+Sessions crew starts by itself (a runner on the machine starts Claude Code; see crew runner):
+  crew runner [--name <n>] [--root <dir>,<dir>] [--allow-bypass] [--claude <path>] [--log <file>]
+                                  run here: start and drive sessions for the crew (default root: ~)
+  crew runners                    the machines that can start sessions
+  crew spawn <prompt> [--on <runner>] [--os darwin|linux|win32] [--dir <d>] [--mode auto|acceptEdits|plan|default|bypassPermissions]
+             [--model <m>] [--title <t>] [--body-file <f>]
+                                  start a session; you hear SESSION lines on your watch when it waits or ends
+  crew sessions [--all]           running sessions (--all: ended ones too)
+  crew log <session> [--since n] [--follow]   its transcript (--follow: until it waits for input or ends)
+  crew say <session> <text>       its next turn (resumes a session that ended)
+  crew interrupt <session>        stop its current turn
+  crew stop <session>             end it
+
 Messages and events:
   crew send <name|all> <text>
   crew inbox                      events since you last looked
@@ -67,6 +86,19 @@ function parser(): ArgParser {
     .option("to", {})
     .option("os", {})
     .option("minutes", {})
+    .option("on", {})
+    .option("dir", {})
+    .option("mode", {})
+    .option("model", {})
+    .option("title", {})
+    .option("since", {})
+    .option("name", {})
+    .option("root", {})
+    .option("claude", {})
+    .option("tunnel", {})
+    .option("public-url", {})
+    .flag("allow-bypass", {})
+    .flag("follow", {})
     .flag("all", {})
     .flag("fresh", {});
 }
@@ -146,9 +178,31 @@ function eventLine(e: Event): string {
       return `JOIN ${e.text}`;
     case "gh":
       return e.text;
+    case "session.new":
+      return `SESSION NEW by ${e.from}: ${e.text}`;
+    case "session.started":
+      return `SESSION STARTED ${e.text}`;
+    case "session.idle":
+      return `SESSION IDLE ${e.text}`;
+    case "session.exited":
+      return `SESSION ENDED ${e.text}`;
+    case "runner":
+      return `RUNNER ${e.text}`;
     default:
       return `${e.kind}${task} ${e.from}: ${e.text}`;
   }
+}
+
+function sessionArg(a: ParsedArgs): string {
+  if (a.positionals.length < 2 || a.positionals[1] === "") {
+    throw new UsageError("which session? (crew sessions lists them)");
+  }
+  return a.positionals[1];
+}
+
+function sessionLine(s: Session): string {
+  const cost = s.cost > 0.0 ? `, $${Math.round(s.cost * 100.0) / 100.0}` : "";
+  return `${s.id} ${s.status} on ${s.runner} as ${s.agent}: ${s.title}  (by ${s.by}, ${s.mode}${cost}, ${s.turns} turns, ${ago(s.updated)})${s.dir !== "" ? `  ${s.dir}` : ""}${s.exit !== "" ? `  [${s.exit}]` : ""}`;
 }
 
 function firstLine(s: string): string {
@@ -187,7 +241,7 @@ async function run(argv: string[]): Promise<void> {
   const cmd = a.positionals.length > 0 ? a.positionals[0] : "help";
   const asFlag = a.get("as");
   // Only commands that take part register the session; looking (who, tasks, show, wait) doesn't.
-  if (["status", "post", "claim", "note", "done", "fail", "unclaim", "cancel", "assign", "send", "inbox", "watch"].includes(cmd)) {
+  if (["status", "post", "claim", "note", "done", "fail", "unclaim", "cancel", "assign", "send", "inbox", "watch", "spawn", "say", "interrupt", "stop"].includes(cmd)) {
     await registerSession(asFlag);
   }
   switch (cmd) {
@@ -209,9 +263,14 @@ async function run(argv: string[]): Promise<void> {
           say(log, msg);
         }
       };
+      if ((a.get("tunnel") ?? "") !== "" && setting("CREW_TOKEN") === "") {
+        tell("crew hub: --tunnel puts the hub on the internet, where it can start sessions on your machines: set CREW_TOKEN first");
+        exit(2);
+      }
       let server: HttpServer | null = null;
       try {
-        server = await startHub(port as number, data, setting("CREW_TOKEN"), process.env.CREW_GITHUB_SECRET ?? "", repo, web, log);
+        const tunnel = { mode: a.get("tunnel") ?? "", publicUrl: a.get("public-url") ?? "" };
+        server = await startHub(port as number, data, setting("CREW_TOKEN"), process.env.CREW_GITHUB_SECRET ?? "", repo, web, log, tunnel);
       } catch (e) {
         // Most often another hub has the port already (os error 10048 / EADDRINUSE).
         tell(`crew hub: cannot listen on 0.0.0.0:${port}: ${e.message}`);
@@ -221,6 +280,75 @@ async function run(argv: string[]): Promise<void> {
         tell(`crew hub on 0.0.0.0:${server.port}, state in ${data}`);
         tell(web !== "" ? `dashboard: http://${hostname()}:${server.port}/` : "dashboard off (no --web <dir>; build it in web/)");
       }
+      return;
+    }
+    case "runner": {
+      const roots = a.get("root") != null ? tagList(a.get("root")) : tagList(setting("CREW_RUNNER_ROOTS"));
+      const home = process.env.HOME ?? process.env.USERPROFILE ?? "";
+      await runRunner({
+        name: a.get("name") ?? (setting("CREW_RUNNER_NAME") !== "" ? setting("CREW_RUNNER_NAME") : defaultRunnerName()),
+        roots: roots.length > 0 ? roots : [home],
+        bypass: a.flag("allow-bypass"),
+        claude: a.get("claude") ?? setting("CREW_CLAUDE"),
+        log: a.get("log") ?? "",
+      });
+      return;
+    }
+    case "runners": {
+      const rs = JSON.parse<Runner[]>(await call({ op: "runners", as: asFlag ?? "" }));
+      if (rs.length === 0) console.log("no runners: start `crew runner` on a machine");
+      for (const r of rs) {
+        console.log(`${r.name}  ${r.os}@${r.host}  roots ${r.roots.join(", ")}${r.bypass ? "  (bypass allowed)" : ""}  seen ${ago(r.lastSeen)}`);
+      }
+      return;
+    }
+    case "spawn": {
+      const bodyFile = a.get("body-file");
+      const prompt = bodyFile != null ? readFileSync(bodyFile) : rest(a, 1);
+      const s = JSON.parse<Session>(await call({
+        op: "spawn", as: whoAmI(asFlag), text: prompt, on: a.get("on") ?? "", os: a.get("os") ?? "",
+        dir: a.get("dir") ?? "", mode: a.get("mode") ?? "", model: a.get("model") ?? "", title: a.get("title") ?? "",
+      }));
+      console.log(`${s.id} queued on ${s.runner} (mode ${s.mode}); it joins the crew as ${s.agent}. Its replies arrive on your watch as SESSION lines; crew log ${s.id} shows it all`);
+      return;
+    }
+    case "sessions": {
+      const ss = JSON.parse<Session[]>(await call({ op: "sessions", as: asFlag ?? "", all: a.flag("all") }));
+      if (ss.length === 0) console.log("no sessions");
+      for (const s of ss) console.log(sessionLine(s));
+      return;
+    }
+    case "log": {
+      const id = sessionArg(a);
+      let since = (a.getInt("since") ?? 0) as i64;
+      const follow = a.flag("follow");
+      let first = true;
+      while (true) {
+        const s = JSON.parse<Session>(await call({ op: "session", as: asFlag ?? "", session: id, since }));
+        if (first) console.log(sessionLine(s));
+        first = false;
+        for (const l of s.lines) {
+          console.log(`${l.n} ${l.kind}: ${l.text}`);
+          since = l.n;
+        }
+        if (!follow) return;
+        if (["idle", "exited", "failed", "lost"].includes(s.status)) {
+          console.log(`(${s.id} ${s.status})`);
+          return;
+        }
+        await delay(1500);
+      }
+    }
+    case "say": {
+      const id = sessionArg(a);
+      const s = JSON.parse<Session>(await call({ op: "say", as: whoAmI(asFlag), session: id, text: rest(a, 2) }));
+      console.log(`${s.id}: ${s.status === "queued" ? "resuming with it" : "sent"}`);
+      return;
+    }
+    case "interrupt":
+    case "stop": {
+      const s = JSON.parse<Session>(await call({ op: cmd, as: whoAmI(asFlag), session: sessionArg(a) }));
+      console.log(sessionLine(s));
       return;
     }
     case "session-start":

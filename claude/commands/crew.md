@@ -45,6 +45,25 @@ dashboard links every `#n` to GitHub and shows its latest state next to your nam
   `COMMENT #n`, `MERGED #n`, `QUEUE FAIL #n run <id>`, `RED …`): handle them as maintaining.md
   "Watching for events" says, instead of running `.claude/scripts/pr-watch.sh`.
 
+## Coordinator: starting sessions yourself
+
+Machines that run `crew runner` (see `crew runners`) start Claude Code sessions on request. A
+lead that needs more hands doesn't have to wait for someone to open a session:
+
+- `crew spawn "<brief>" --on <runner> --dir <checkout on that machine> [--mode auto] [--model <m>]`
+  (long briefs: `--body-file brief.md`). The brief is all it knows, as with `crew post`. It joins
+  the crew as `<runner>-s<n>`, so you can also `crew post ... --to <runner>-s<n>` or `crew send` it.
+- Its turns come back on your watch: `SESSION IDLE s<n> ...: <its last reply>` when it waits for
+  input, `SESSION ENDED` when it stops. `crew log s<n>` has the whole transcript
+  (`--follow` waits for the turn to end).
+- Steer it with `crew say s<n> "<next instruction>"` (an ended session resumes),
+  `crew interrupt s<n>` to stop a turn going the wrong way, `crew stop s<n>` when it is done.
+- Modes: `auto` (default) lets it run tools with Claude Code's safety checks; `plan` only plans;
+  `acceptEdits` edits files but is refused shell commands; `bypassPermissions` only on a runner
+  started with `--allow-bypass`. A session can't answer permission prompts, so pick the mode
+  that lets it do the job.
+- Stop the sessions you started when their work is done; they cost money while they run.
+
 ## Rules
 
 - `MSG from operator` is the human at the dashboard: follow it like a message from the user.

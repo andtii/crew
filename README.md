@@ -21,6 +21,11 @@ dashboard the hub serves.
   the way `/maintain` runs `pr-watch.sh`.
 - **Routing.** A task can go to a named agent (`--to`), to an OS (`--os win32`), to agents with
   tags (`--tags bench`), or to anyone. `crew claim` with no id takes the oldest match.
+- **Sessions on demand.** A machine that runs `crew runner` starts Claude Code sessions when a
+  coordinator (or you, from the dashboard) asks: `crew spawn`, then `crew say` / `interrupt` /
+  `stop`, with every turn coming back as an event.
+- **Anywhere.** `crew hub --tunnel` puts the hub behind a Cloudflare Tunnel, so the dashboard and
+  machines outside the LAN reach it over HTTPS.
 
 ## Build
 
@@ -100,15 +105,91 @@ A permanent webhook (repository settings, a tunnel such as `cloudflared` to
 `/hook/github`, content type `application/json`, the same secret) does the same without a
 running forwarder.
 
+## Sessions crew starts by itself
+
+Run a runner on each machine that should take sessions (your Mac, say):
+
+```sh
+crew runner --root ~/code,~/work            # or: ./install.sh --run-runner --roots ~/code,~/work
+```
+
+It long-polls the hub for commands and runs each session as
+`claude -p --input-format stream-json --output-format stream-json`, the headless protocol the
+Claude Agent SDK speaks: the same frames [`@sigx/ai-agent-claude-code`](https://github.com/signalxjs/ai/tree/main/packages/ai-agent-claude-code)
+maps, condensed to a transcript (assistant text, tool calls and results, turn results with
+cost). The process handling follows `@sigx/ai-agent-node`: the process tree is killed on stop
+(`taskkill /T` on Windows), and on Windows an npm `claude.cmd` is run through `cmd.exe`. It stays
+in Velt so crew remains one native binary with no Node on the machines.
+
+```sh
+crew runners                                   # who can start sessions
+crew spawn "Fix the flaky test in crates/x; open a PR" --on mac --dir ~/code/velt --mode auto
+crew sessions                                  # s1 working on mac as mac-s1 ...
+crew log s1 --follow                           # transcript until it waits for input
+crew say s1 "Also add a regression test"       # its next turn (an ended session resumes)
+crew interrupt s1 / crew stop s1
+```
+
+- A session joins the crew as `<runner>-s<n>` (the runner sets `CREW_NAME`), so tasks and
+  messages reach it like any agent. Whoever spawned it gets `SESSION IDLE` (with its last reply)
+  and `SESSION ENDED` lines on `crew watch`: a coordinator session spawns workers, hears back,
+  and steers them without a human.
+- `--dir` must be inside one of the runner's `--root`s (default: your home directory; symlinks
+  are resolved first). `--mode` is Claude Code's permission mode, `auto` by default;
+  `bypassPermissions` only on a runner started with `--allow-bypass`. Headless sessions can't
+  answer permission prompts, so a tool the mode doesn't allow is refused.
+- Only the spawner and the operator can say, interrupt or stop a session. Sessions and their
+  last 400 transcript lines are kept in the hub state; a runner that restarts reports its
+  sessions lost, and `crew say` resumes them (`claude --resume`).
+- The dashboard has a Sessions panel: start a session on a runner, follow its transcript, talk to
+  it, interrupt or stop it.
+- The runner finds `claude` on `PATH` (`--claude <path>` or `CREW_CLAUDE` otherwise; the install
+  script records it, since launchd and systemd don't see your shell's `PATH`).
+
+## Reaching the hub from anywhere: Cloudflare Tunnel
+
+With a tunnel, anyone who has `CREW_TOKEN` can start sessions on your runners, so the hub refuses
+`--tunnel` without one (and a hub without a token refuses requests that arrive through any
+Cloudflare tunnel). Install [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)
+on the hub's machine, then one of:
+
+```sh
+export CREW_TOKEN=$(openssl rand -hex 20)
+
+# 1. Quick tunnel: no account, a new https://<random>.trycloudflare.com address each start
+crew hub --tunnel quick                  # the address is logged and shown in the dashboard header
+
+# 2. A tunnel you manage in the Cloudflare dashboard (Zero Trust > Networks > Tunnels): add a
+#    public hostname, e.g. crew.example.com -> http://127.0.0.1:4747, and copy its token
+CREW_TUNNEL_TOKEN=<token> crew hub --tunnel token --public-url https://crew.example.com
+
+# 3. A locally managed named tunnel
+cloudflared tunnel login && cloudflared tunnel create crew
+cloudflared tunnel route dns crew crew.example.com
+crew hub --tunnel crew --public-url https://crew.example.com
+```
+
+The hub runs `cloudflared` itself and starts it again if it stops. `CREW_TUNNEL_TOKEN`,
+`CREW_TOKEN` and `CREW_CLOUDFLARED` (the binary) can live in `~/.crew/env` (the install script
+makes it `chmod 600`); `./install.sh --run-hub --tunnel quick --token <secret>` sets it all up.
+
+- Dashboard: open `https://<address>/?token=<CREW_TOKEN>` once; the browser keeps the token.
+- Machines outside the LAN: `CREW_HUB=https://<address>` and the same `CREW_TOKEN`, for sessions
+  and runners alike (discovery is LAN-only).
+- GitHub webhooks can point at `https://<address>/hook/github` instead of `gh webhook forward`.
+- For a fixed hostname, consider a Cloudflare Access policy in front of it as well (allow
+  `/rpc` and `/hook/github` to the machines with a service token, or bypass those paths).
+
 ## Commands
 
 `crew help` has them all: `join`, `leave`, `who`, `status`, `post`, `tasks`, `show`, `claim`,
-`note`, `done`, `fail`, `unclaim`, `cancel`, `assign`, `wait`, `send`, `inbox`, `watch`, `hub`.
+`note`, `done`, `fail`, `unclaim`, `cancel`, `assign`, `wait`, `send`, `inbox`, `watch`, `hub`,
+`runner`, `runners`, `spawn`, `sessions`, `log`, `say`, `interrupt`, `stop`.
 
 ## Develop
 
 ```sh
-velt test                                   # store and GitHub mapping
+velt test                                   # store, sessions, stream-json mapping, GitHub mapping
 crew hub --port 4747 &
 cd web && CREW_HUB=127.0.0.1:4747 npm run dev   # dashboard with hot reload, proxied to the hub
 ```

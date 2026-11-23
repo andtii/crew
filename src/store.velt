@@ -40,12 +40,71 @@ export type Event = {
   text: string;
 };
 
+// A machine that runs Claude Code sessions for the crew (`crew runner`): the hub hands it
+// commands, it reports what the sessions say.
+export type Runner = {
+  name: string;
+  host: string;
+  os: string;
+  roots: string[]; // the directories sessions may start in
+  bypass: bool; // started with --allow-bypass: may run sessions in bypassPermissions mode
+  lastSeen: i64;
+};
+
+// One line of a session's transcript, as the runner condensed it from Claude's stream-json.
+// kind: user | assistant | tool | tool-result | tool-error | result | system | error
+export type Line = { n: i64; at: i64; kind: string; text: string };
+
+// What a runner should do next: start (or resume) a session, say something to it, interrupt
+// its turn, or stop it.
+export type Command = {
+  n: i64;
+  runner: string;
+  session: string;
+  kind: string; // start | say | interrupt | stop
+  text: string;
+  dir: string;
+  mode: string;
+  model: string;
+  resume: string; // Claude's session id, to resume
+  agent: string; // the crew name the session joins as
+  by: string; // who spawned it
+};
+
+// A Claude Code session a runner started for the crew.
+export type Session = {
+  id: string; // s<n>
+  runner: string;
+  os: string;
+  dir: string;
+  by: string; // the agent (or operator) that spawned it, and hears from it
+  title: string;
+  mode: string; // Claude Code permission mode
+  model: string;
+  agent: string; // its crew name: <runner>-s<n>
+  status: string; // queued | starting | working | idle | stopping | exited | failed | lost
+  claudeId: string; // Claude Code's session id, once it said
+  cost: f64;
+  turns: i64;
+  exit: string; // why it ended
+  created: i64;
+  updated: i64;
+  lines: Line[];
+  nextLine: i64;
+};
+
 export type State = {
   agents: Agent[];
   tasks: Task[];
   events: Event[];
   nextTask: i64;
   nextSeq: i64;
+  // Added with sessions; optional so a state file from before still loads.
+  runners?: Runner[];
+  sessions?: Session[];
+  commands?: Command[];
+  nextSession?: i64;
+  nextCommand?: i64;
 };
 
 export class CrewError extends Error {
@@ -102,6 +161,12 @@ export function seen(since: i64, events: Event[], last: i64): Seen {
 
 export class Store {
   s: State;
+  /// The same arrays as s.runners, s.sessions, s.commands (filled in when a state lacks them).
+  runners: Runner[];
+  sessions: Session[];
+  commands: Command[];
+  /// The public address of the dashboard through a tunnel, once cloudflared said it.
+  publicUrl: string = "";
   /// Why the last save failed, or "": the hub logs the first failure and the recovery, not each.
   saveError: string = "";
   /// Long polls being answered now (the snapshot shows it).
@@ -112,6 +177,34 @@ export class Store {
   constructor(s: State) {
     this.s = s;
     repair(s);
+    if (s.runners == null) {
+      s.runners = [];
+    }
+    if (s.sessions == null) {
+      s.sessions = [];
+    }
+    if (s.commands == null) {
+      s.commands = [];
+    }
+    if (s.nextSession == null) {
+      s.nextSession = 1;
+    }
+    if (s.nextCommand == null) {
+      s.nextCommand = 1;
+    }
+    this.runners = s.runners ?? [];
+    this.sessions = s.sessions ?? [];
+    this.commands = s.commands ?? [];
+  }
+
+  setSessions(xs: Session[]): void {
+    this.sessions = xs;
+    this.s.sessions = xs;
+  }
+
+  setCommands(xs: Command[]): void {
+    this.commands = xs;
+    this.s.commands = xs;
   }
 
   agent(name: string): Agent | null {
@@ -354,6 +447,9 @@ export class Store {
       }
       if (e.to != null) {
         return e.to === name;
+      }
+      if (e.kind.startsWith("session.")) {
+        return false;
       }
       if (e.kind === "gh") {
         return a != null && a.tags.includes("github");

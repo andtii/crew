@@ -1,0 +1,157 @@
+import { emptyState, Store, Session } from "../src/store";
+import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report } from "../src/fleet";
+import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs } from "../src/claude";
+import { quickUrl, tunnelArgs } from "../src/tunnel";
+
+function lastKind(st: Store): string {
+  return st.s.events[st.s.events.length - 1].kind;
+}
+
+// A runner joins, a lead spawns a session on it, the runner gets one start command with the
+// session's crew name, and the lead hears when the turn ends and when the session ends.
+export function test_spawn_report_and_events() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "mac.local", "darwin", ["/Users/a/code"], false, [], 1000);
+  const s = spawnSession(st, "lead", null, null, "/Users/a/code/x", "fix the build", "", "", "", 1000);
+  assertEq(s.id, "s1");
+  assertEq(s.agent, "mac-s1");
+  assertEq(s.mode, "auto");
+  assertEq(s.status, "queued");
+  const cmds = takeCommands(st, "mac");
+  assertEq(cmds.length, 1);
+  assertEq(cmds[0].kind, "start");
+  assertEq(cmds[0].agent, "mac-s1");
+  assertEq(takeCommands(st, "mac").length, 0);
+
+  report(st, "mac", "s1", [], "working", "", -1.0, "", "/Users/a/code/x", 1100);
+  assertEq(lastKind(st), "session.started");
+  report(st, "mac", "s1", [{ kind: "assistant", text: "Fixed it in #12." }], "idle", "abc", 0.5, "", "", 1200);
+  const ev = st.s.events[st.s.events.length - 1];
+  assertEq(ev.kind, "session.idle");
+  assertEq(ev.to ?? "", "lead");
+  assert(ev.text.includes("Fixed it in #12."));
+  // Addressed to the lead only: other agents don't hear it.
+  assertEq(st.eventsFor("lead", 0).filter((e) => e.kind === "session.idle").length, 1);
+  assertEq(st.eventsFor("other", 0).filter((e) => e.kind.startsWith("session.")).length, 0);
+  assertEq(st.sessions[0].claudeId, "abc");
+  assertEq(st.sessions[0].turns, 1);
+
+  say(st, "lead", "s1", "now add a test", 1300);
+  assertEq(takeCommands(st, "mac")[0].kind, "say");
+  interrupt(st, "operator", "mac-s1", 1350);
+  assertEq(takeCommands(st, "mac")[0].kind, "interrupt");
+  stop(st, "lead", "s1", 1400);
+  assertEq(st.sessions[0].status, "stopping");
+  // Lines while stopping don't make it look alive again.
+  report(st, "mac", "s1", [], "idle", "", -1.0, "", "", 1450);
+  assertEq(st.sessions[0].status, "stopping");
+  report(st, "mac", "s1", [], "exited", "", -1.0, "exited", "", 1500);
+  assertEq(st.sessions[0].status, "exited");
+  assertEq(lastKind(st), "session.exited");
+}
+
+export function test_only_spawner_or_operator_controls() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0);
+  spawnSession(st, "lead", "mac", null, "", "hi", "plan", "", "", 0);
+  let refused = false;
+  try {
+    say(st, "stranger", "s1", "hello", 1);
+  } catch (e) {
+    refused = e.status === 403;
+  }
+  assert(refused);
+  say(st, "operator", "s1", "hello", 1);
+}
+
+export function test_bypass_needs_a_runner_that_allows_it() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0);
+  let refused = false;
+  try {
+    spawnSession(st, "lead", "mac", null, "", "hi", "bypassPermissions", "", "", 0);
+  } catch (e) {
+    refused = e.status === 403;
+  }
+  assert(refused);
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  assertEq(spawnSession(st, "lead", "mac", null, "", "hi", "bypassPermissions", "", "", 0).mode, "bypassPermissions");
+}
+
+// Several runners: the spawner names one (or an OS that only one has).
+export function test_picking_a_runner() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0);
+  runnerJoin(st, "box", "h2", "linux", ["/y"], false, [], 0);
+  let ambiguous = false;
+  try {
+    spawnSession(st, "lead", null, null, "", "hi", "", "", "", 0);
+  } catch (e) {
+    ambiguous = e.status === 409;
+  }
+  assert(ambiguous);
+  assertEq(spawnSession(st, "lead", null, "linux", "", "hi", "", "", "", 0).runner, "box");
+}
+
+// A runner that comes back without a session lost it; saying something resumes it.
+export function test_runner_restart_loses_sessions_and_say_resumes() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0);
+  spawnSession(st, "lead", "mac", null, "", "hi", "", "", "", 0);
+  takeCommands(st, "mac");
+  report(st, "mac", "s1", [], "working", "cid-1", -1.0, "", "", 1);
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, ["s1"], 2);
+  assertEq(st.sessions[0].status, "working");
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 3);
+  assertEq(st.sessions[0].status, "lost");
+  say(st, "lead", "s1", "carry on", 4);
+  const c = takeCommands(st, "mac");
+  assertEq(c[0].kind, "start");
+  assertEq(c[0].resume, "cid-1");
+}
+
+// An old state file has no sessions: it loads, and saving adds them.
+export function test_state_from_before_sessions_loads() {
+  const st = new Store(JSON.parse(`{"agents":[],"tasks":[],"events":[],"nextTask":1,"nextSeq":1}`));
+  assertEq(st.sessions.length, 0);
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0);
+  spawnSession(st, "lead", "mac", null, "", "hi", "", "", "", 0);
+  assert(JSON.stringify(st.s).includes(`"sessions":[{"id":"s1"`));
+}
+
+export function test_claude_frames() {
+  const init = parseFrame(`{"type":"system","subtype":"init","cwd":"/w","session_id":"sid","model":"m","permissionMode":"auto"}`);
+  assertEq(init.claudeId, "sid");
+  assertEq(init.lines[0].kind, "system");
+  const a = parseFrame(`{"type":"assistant","message":{"content":[{"type":"text","text":"hello"},{"type":"tool_use","name":"Bash","input":{"command":"ls -la\\npwd"}}]},"parent_tool_use_id":null}`);
+  assertEq(a.lines.length, 2);
+  assertEq(a.lines[0].text, "hello");
+  assertEq(a.lines[1].text, "Bash: ls -la");
+  const r = parseFrame(`{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":[{"type":"text","text":"denied"}]}]},"parent_tool_use_id":"t1"}`);
+  assertEq(r.lines[0].kind, "tool-error");
+  assertEq(r.lines[0].text, "↳ denied");
+  const done = parseFrame(`{"type":"result","subtype":"success","is_error":false,"num_turns":3,"total_cost_usd":0.1234,"session_id":"sid","result":"ok"}`);
+  assert(done.turnEnded);
+  assertEq(done.lines[0].kind, "result");
+  assert(done.cost > 0.12);
+  assertEq(parseFrame(`{"type":"stream_event","event":{}}`).lines.length, 0);
+  assertEq(parseFrame("not json").lines[0].kind, "system");
+}
+
+export function test_claude_input_and_args() {
+  assertEq(userFrame("hi \"x\""), `{"type":"user","message":{"role":"user","content":"hi \\"x\\""}}\n`);
+  assert(interruptFrame("crew-1").includes(`"subtype":"interrupt"`));
+  const a = claudeArgs("plan", "opus", "sid");
+  assert(a.includes("--resume") && a.includes("sid") && a.includes("plan") && a.includes("stream-json"));
+  const s = splitLines("a\nb\nc");
+  assertEq(s.lines.join(","), "a,b");
+  assertEq(s.rest, "c");
+}
+
+export function test_tunnel_url_and_args() {
+  assertEq(quickUrl("2026-11-23T10:00:00Z INF |  https://calm-river-12ab.trycloudflare.com                 |"), "https://calm-river-12ab.trycloudflare.com");
+  assertEq(quickUrl("INF Requesting new quick Tunnel on https://api.trycloudflare.com/x..."), "");
+  assertEq(quickUrl("nothing here"), "");
+  assert(tunnelArgs("quick", 4747).includes("http://127.0.0.1:4747"));
+  assertEq(tunnelArgs("crew", 4747)[tunnelArgs("crew", 4747).length - 1], "crew");
+}

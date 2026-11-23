@@ -1,9 +1,11 @@
 # Installs crew for Claude Code on Windows: builds it, puts crew.exe on the user PATH, installs the
 # /crew command, and adds the SessionStart/SessionEnd hooks so every session joins the crew.
 #   pwsh -File install.ps1 -Tags windows,maintainer,github [-Hub host:4747] [-Token secret]
-#   pwsh -File install.ps1 ... -RunHub [-HubData <file>] [-Repo owner/name]
+#   pwsh -File install.ps1 ... -RunHub [-HubData <file>] [-Repo owner/name] [-Tunnel quick|token|<name>]
+#   pwsh -File install.ps1 ... -RunRunner [-Roots C:\code,D:\work] [-AllowBypass]
 # -RunHub also makes this machine the hub: it builds the dashboard (web/dist) and registers a
-# scheduled task, `crew-hub`, that starts the hub at logon, and starts it now.
+# scheduled task, `crew-hub`, that starts the hub at logon, and starts it now. -RunRunner registers
+# `crew-runner`, which starts Claude Code sessions for the crew in the -Roots directories.
 # Run it again after `git pull` to update; it changes nothing it already set.
 param(
     [string]$Tags = "windows",
@@ -11,7 +13,11 @@ param(
     [string]$Token = "",
     [switch]$RunHub,
     [string]$HubData = "",
-    [Alias("Repo")][string]$GitHubRepo = ""   # not $Repo: PowerShell names ignore case, and $repo is this folder
+    [Alias("Repo")][string]$GitHubRepo = "",  # not $Repo: PowerShell names ignore case, and $repo is this folder
+    [string]$Tunnel = "",
+    [switch]$RunRunner,
+    [string]$Roots = "",
+    [switch]$AllowBypass
 )
 $ErrorActionPreference = "Stop"
 $repo = $PSScriptRoot
@@ -45,6 +51,17 @@ function Set-CrewSetting($name, $value) {
 Set-CrewSetting "CREW_TAGS" $Tags
 if ($Hub -ne "") { Set-CrewSetting "CREW_HUB" $Hub }
 if ($Token -ne "") { Set-CrewSetting "CREW_TOKEN" $Token }
+if ($Roots -ne "") { Set-CrewSetting "CREW_RUNNER_ROOTS" $Roots }
+if ($Tunnel -ne "" -and -not ($lines | Where-Object { $_ -match "^export CREW_TOKEN=." })) {
+    throw "-Tunnel puts the hub on the internet: pass -Token <secret> too"
+}
+if ($RunRunner) {
+    $claudeCmd = Get-Command claude -ErrorAction SilentlyContinue
+    if (-not $claudeCmd) { throw "-RunRunner: claude is not on your PATH" }
+    # The native claude.exe by path; an npm install (claude.ps1/claude.cmd) the runner finds
+    # through PATH itself, and runs its .cmd shim under cmd.exe.
+    if ($claudeCmd.Source -like "*.exe") { Set-CrewSetting "CREW_CLAUDE" ($claudeCmd.Source -replace "\\", "/") }
+}
 [IO.File]::WriteAllText($envFile, (($lines -join "`n") + "`n"))
 
 if ($RunHub) {
@@ -58,6 +75,7 @@ if ($RunHub) {
     $log = Join-Path $HOME ".crew\hub.log"
     $hubArgs = "hub --data `"$HubData`" --web `"$(Join-Path $repo 'web\dist')`""
     if ($GitHubRepo -ne "") { $hubArgs += " --repo $GitHubRepo" }
+    if ($Tunnel -ne "") { $hubArgs += " --tunnel $Tunnel" }
     # crew.exe under a headless console host: no window, and no PowerShell or pipe in between
     # (a PowerShell wrapper could take minutes to start crew on a busy machine). The hub writes
     # ~/.crew/hub.log itself (--log).
@@ -89,6 +107,30 @@ if ($RunHub) {
     # The hub's own machine reaches it locally, whatever CREW_HUB other machines use.
     if ($Hub -eq "") { $env:CREW_HUB = "127.0.0.1:4747" }
     Write-Host "hub registered as scheduled task '$taskName' (starts at logon; log: $log, state: $HubData)"
+}
+
+if ($RunRunner) {
+    $runnerTask = "crew-runner"
+    $log = Join-Path $HOME ".crew\runner.log"
+    $runnerArgs = "runner --log `"$log`""
+    if ($AllowBypass) { $runnerArgs += " --allow-bypass" }
+    $action = New-ScheduledTaskAction -Execute "conhost.exe" `
+        -Argument "--headless `"$(Join-Path $bin 'crew.exe')`" $runnerArgs" -WorkingDirectory $HOME
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $trigger.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)).Repetition
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 `
+        -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -MultipleInstances IgnoreNew
+    $settings.Priority = 4
+    $old = Get-ScheduledTask -TaskName $runnerTask -ErrorAction SilentlyContinue
+    if ($old -and $old.State -eq "Running") { Stop-ScheduledTask -TaskName $runnerTask }
+    Get-CimInstance Win32_Process -Filter "Name = 'crew.exe'" |
+        Where-Object { $_.CommandLine -match '"?crew(\.exe)?"?\s+runner(\s|$)' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Register-ScheduledTask -TaskName $runnerTask -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
+    Start-ScheduledTask -TaskName $runnerTask
+    $where = if ($Roots -ne "") { $Roots } else { $HOME }
+    Write-Host "runner registered as scheduled task '$runnerTask' (log: $log); sessions may start in: $where"
 }
 
 # Every Claude Code config directory: ~/.claude, ~/.claude-* and $env:CLAUDE_CONFIG_DIR.

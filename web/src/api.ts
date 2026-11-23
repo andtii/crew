@@ -38,6 +38,44 @@ export type CrewEvent = {
     text: string;
 };
 
+export type Runner = {
+    name: string;
+    host: string;
+    os: string;
+    roots: string[];
+    bypass: boolean;
+    lastSeen: number;
+};
+
+export type Line = { n: number; at: number; kind: string; text: string };
+
+export type Session = {
+    id: string;
+    runner: string;
+    os: string;
+    dir: string;
+    by: string;
+    title: string;
+    mode: string;
+    model: string;
+    agent: string;
+    status: 'queued' | 'starting' | 'working' | 'idle' | 'stopping' | 'exited' | 'failed' | 'lost';
+    claudeId: string;
+    cost: number;
+    turns: number;
+    exit: string;
+    created: number;
+    updated: number;
+    lines: Line[];
+    nextLine: number;
+};
+
+export const MODES = ['auto', 'acceptEdits', 'plan', 'default', 'dontAsk', 'bypassPermissions'];
+
+export function ended(s: Session): boolean {
+    return s.status === 'exited' || s.status === 'failed' || s.status === 'lost';
+}
+
 export type Snapshot = {
     agents: Agent[];
     tasks: Task[];
@@ -45,6 +83,9 @@ export type Snapshot = {
     last: number;
     repo: string;
     now: number;
+    runners: Runner[];
+    sessions: Session[];
+    publicUrl: string;
 };
 
 export const OPERATOR = 'operator';
