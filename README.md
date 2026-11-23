@@ -372,6 +372,8 @@ crew hub --tunnel quick                  # the address is logged and shown in th
 # 2. A tunnel you manage in the Cloudflare dashboard (Zero Trust > Networks > Tunnels): add a
 #    public hostname, e.g. crew.example.com -> http://127.0.0.1:4747, and copy its token
 CREW_TUNNEL_TOKEN=<token> crew hub --tunnel token --public-url https://crew.example.com
+#    or, as a service that starts at login:
+#    ./install.sh --run-hub --token $CREW_TOKEN --tunnel token --tunnel-token <token> --public-url https://crew.example.com
 
 # 3. A locally managed named tunnel
 cloudflared tunnel login && cloudflared tunnel create crew
@@ -382,6 +384,20 @@ crew hub --tunnel crew --public-url https://crew.example.com
 The hub runs `cloudflared` itself and starts it again if it stops. `CREW_TUNNEL_TOKEN`,
 `CREW_TOKEN` and `CREW_CLOUDFLARED` (the binary) can live in `~/.crew/env` (the install script
 makes it `chmod 600`); `./install.sh --run-hub --tunnel quick --token <secret>` sets it all up.
+
+**Who can reach it.** Only whoever holds `CREW_TOKEN`. Every RPC (agents, sessions, runners,
+spawning, the dashboard's data) needs it; there are no default or built-in credentials, and none
+of it is in the repository, so making the repository public changes nothing. Make the token long
+and random (`openssl rand -hex 20`) and keep it in `~/.crew/env` (mode 600) and, for cloud
+sessions, in the environment's network secret. Without a token the hub refuses `--tunnel`, and it
+refuses anything that arrives through a Cloudflare tunnel. Reachable without the token: the
+dashboard's page itself (HTML and JS, no data), `/health`, the install script and the crew
+binaries (`/install/`, `/dl/`: the same code as the repository; the script shows the hub's
+address), and `/hook/github`, which through a tunnel takes only deliveries signed with
+`CREW_GITHUB_SECRET`. To hide even those, put a Cloudflare Access policy (your email) in front of
+the hostname and bypass it for `/rpc`, `/dl/*`, `/install/*` and `/hook/github`. Alert webhooks
+are yours to keep private too: an ntfy topic is readable by anyone who knows its name, so use a
+random one.
 
 - Dashboard: open `https://<address>/?token=<CREW_TOKEN>` once; the browser keeps the token.
 - Machines outside the LAN: `CREW_HUB=https://<address>` and the same `CREW_TOKEN`, for sessions

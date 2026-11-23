@@ -48,7 +48,8 @@ function interesting(line: string): bool {
   return line.includes("ERR") || line.includes("Registered tunnel connection") || line.includes("error") || line.includes("failed");
 }
 
-async function readLog(child: ChildProcess, store: shared<Mutex<Store>>, logPath: string): Promise<void> {
+// `quick`: the address is the trycloudflare.com one cloudflared logs; otherwise it is --public-url.
+async function readLog(child: ChildProcess, store: shared<Mutex<Store>>, logPath: string, quick: bool): Promise<void> {
   let rest = "";
   while (true) {
     let chunk = "";
@@ -68,7 +69,7 @@ async function readLog(child: ChildProcess, store: shared<Mutex<Store>>, logPath
     }
     rest = all.slice(cut + 1);
     for (const line of all.slice(0, cut).split("\n")) {
-      const url = quickUrl(line);
+      const url = quick ? quickUrl(line) : "";
       if (url !== "") {
         store.with((s) => {
           s.publicUrl = url;
@@ -99,7 +100,7 @@ export async function runTunnel(mode: string, port: number, publicUrl: string, s
     try {
       const child = spawnChild(program, tunnelArgs(mode, port), { env, stdin: "ignore", stdout: "ignore", stderr: "pipe" });
       say(logPath, `tunnel (${mode}): cloudflared started`);
-      await readLog(child, store.clone(), logPath);
+      await readLog(child, store.clone(), logPath, mode === "quick");
       const code = await child.wait();
       child.close();
       say(logPath, `tunnel: cloudflared exited (${code}); starting it again`);

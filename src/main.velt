@@ -522,13 +522,17 @@ async function run(argv: string[]): Promise<void> {
           say(log, msg);
         }
       };
-      if ((a.get("tunnel") ?? "") !== "" && setting("CREW_TOKEN") === "") {
+      if ((a.get("tunnel") ?? setting("CREW_TUNNEL")) !== "" && setting("CREW_TOKEN") === "") {
         tell("crew hub: --tunnel puts the hub on the internet, where it can start sessions on your machines: set CREW_TOKEN first");
         exit(2);
       }
       let server: HttpServer | null = null;
       try {
-        const tunnel = { mode: a.get("tunnel") ?? "", publicUrl: a.get("public-url") ?? "" };
+        // --tunnel / --public-url, else CREW_TUNNEL / CREW_PUBLIC_URL in ~/.crew/env (install.sh writes them).
+        const tunnel = {
+          mode: a.get("tunnel") ?? setting("CREW_TUNNEL"),
+          publicUrl: a.get("public-url") ?? setting("CREW_PUBLIC_URL"),
+        };
         // The /crew command next to the dashboard's checkout (web/dist -> claude/commands/crew.md).
         const cmdFile = web !== "" ? `${web}/../../claude/commands/crew.md` : "";
         const serve = {

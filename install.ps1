@@ -15,6 +15,8 @@ param(
     [string]$HubData = "",
     [Alias("Repo")][string]$GitHubRepo = "",  # not $Repo: PowerShell names ignore case, and $repo is this folder
     [string]$Tunnel = "",
+    [string]$TunnelToken = "",
+    [string]$PublicUrl = "",
     [switch]$RunRunner,
     [string]$Roots = "",
     [switch]$AllowBypass,
@@ -56,6 +58,9 @@ Set-CrewSetting "CREW_TAGS" $Tags
 if ($Hub -ne "") { Set-CrewSetting "CREW_HUB" $Hub }
 if ($Token -ne "") { Set-CrewSetting "CREW_TOKEN" $Token }
 if ($Roots -ne "") { Set-CrewSetting "CREW_RUNNER_ROOTS" $Roots }
+if ($Tunnel -ne "") { Set-CrewSetting "CREW_TUNNEL" $Tunnel }
+if ($TunnelToken -ne "") { Set-CrewSetting "CREW_TUNNEL_TOKEN" $TunnelToken }
+if ($PublicUrl -ne "") { Set-CrewSetting "CREW_PUBLIC_URL" $PublicUrl }
 if ($Profiles -ne "") { Set-CrewSetting "CREW_PROFILES" ($Profiles -replace "\\", "/") }
 if ($DefaultProfile -ne "") { Set-CrewSetting "CREW_DEFAULT_PROFILE" $DefaultProfile }
 if ($AlertWebhook -ne "") { Set-CrewSetting "CREW_ALERT_WEBHOOK" $AlertWebhook }
@@ -83,7 +88,6 @@ if ($RunHub) {
     $log = Join-Path $HOME ".crew\hub.log"
     $hubArgs = "hub --data `"$HubData`" --web `"$(Join-Path $repo 'web\dist')`""
     if ($GitHubRepo -ne "") { $hubArgs += " --repo $GitHubRepo" }
-    if ($Tunnel -ne "") { $hubArgs += " --tunnel $Tunnel" }
     # crew.exe under a headless console host: no window, and no PowerShell or pipe in between
     # (a PowerShell wrapper could take minutes to start crew on a busy machine). The hub writes
     # ~/.crew/hub.log itself (--log).

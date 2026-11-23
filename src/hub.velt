@@ -383,6 +383,10 @@ export async function startHub(port: number, dataPath: string, token: string, gh
       return await download(req, path.slice(4), files);
     }
     if (path === "/hook/github" && req.method === "POST") {
+      // Through a tunnel anyone could post here: only GitHub's signed deliveries count then.
+      if (ghSecret === "" && req.headers.get("cf-connecting-ip") != null) {
+        return new Response("set CREW_GITHUB_SECRET to take webhooks through the tunnel\n", { status: 403 });
+      }
       const body = await req.text();
       if (!verify(ghSecret, body, req.headers.get("x-hub-signature-256"))) {
         return new Response("bad signature\n", { status: 401 });

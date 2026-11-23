@@ -3,6 +3,7 @@
 # the /crew command, and adds the SessionStart/SessionEnd hooks so every session joins the crew.
 #   ./install.sh --tags linux,bench [--hub host:4747] [--token secret]
 #   ./install.sh ... --run-hub [--hub-data <file>] [--repo owner/name] [--tunnel quick|token|<name>]
+#       [--tunnel-token <cloudflare tunnel token>] [--public-url https://crew.example.com]
 #   ./install.sh ... --run-runner [--roots ~/code,~/work] [--allow-bypass] [--profiles name=dir,...] [--default-profile name] [--max-sessions n]
 #   ./install.sh ... --run-hub --alert-webhook https://ntfy.sh/<topic>   (alerts to your phone; Slack/Discord webhooks work too)
 # --run-hub also makes this machine the hub: it builds the dashboard (web/dist) and registers the
@@ -11,7 +12,7 @@
 # agent dev.crew.runner / systemd user unit crew-runner) in the given directories.
 # Run it again after `git pull` to update. Hub, tags and token go in ~/.crew/env, which the hooks read.
 set -euo pipefail
-tags="" hub="" token="" run_hub="" hub_data="" gh_repo="" tunnel="" run_runner="" roots="" bypass="" profiles="" default_profile="" alert_webhook="" max_sessions=""
+tags="" hub="" token="" run_hub="" hub_data="" gh_repo="" tunnel="" run_runner="" roots="" bypass="" profiles="" default_profile="" alert_webhook="" max_sessions="" tunnel_token="" public_url=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --tags) tags=$2; shift 2;; --hub) hub=$2; shift 2;; --token) token=$2; shift 2;;
@@ -19,6 +20,7 @@ while [ $# -gt 0 ]; do
     --tunnel) tunnel=$2; shift 2;; --run-runner) run_runner=1; shift;; --roots) roots=$2; shift 2;;
     --allow-bypass) bypass=1; shift;; --profiles) profiles=$2; shift 2;; --default-profile) default_profile=$2; shift 2;;
     --alert-webhook) alert_webhook=$2; shift 2;; --max-sessions) max_sessions=$2; shift 2;;
+    --tunnel-token) tunnel_token=$2; shift 2;; --public-url) public_url=$2; shift 2;;
     *) echo "usage: $0 [--tags a,b] [--hub host:port] [--token secret] [--run-hub [--hub-data f] [--repo o/n] [--tunnel quick|token|<name>]] [--run-runner [--roots a,b] [--allow-bypass]]" >&2; exit 2;;
   esac
 done
@@ -42,6 +44,10 @@ set_env() { grep -v "^export $1=" ~/.crew/env > ~/.crew/env.tmp || true; echo "e
 [ -n "$default_profile" ] && set_env CREW_DEFAULT_PROFILE "$default_profile"
 [ -n "$alert_webhook" ] && set_env CREW_ALERT_WEBHOOK "$alert_webhook"
 [ -n "$max_sessions" ] && set_env CREW_MAX_SESSIONS "$max_sessions"
+# The tunnel: the hub reads these at every start (the token stays out of the service definition).
+[ -n "$tunnel" ] && set_env CREW_TUNNEL "$tunnel"
+[ -n "$tunnel_token" ] && set_env CREW_TUNNEL_TOKEN "$tunnel_token"
+[ -n "$public_url" ] && set_env CREW_PUBLIC_URL "$public_url"
 chmod 600 ~/.crew/env   # it can hold the token and CREW_TUNNEL_TOKEN
 if [ -n "$tunnel" ] && ! grep -q "^export CREW_TOKEN=." ~/.crew/env && [ -z "${CREW_TOKEN:-}" ]; then
   echo "--tunnel puts the hub on the internet: pass --token <secret> too (openssl rand -hex 20)" >&2; exit 2
@@ -95,7 +101,6 @@ if [ -n "$run_hub" ]; then
   hub_data=${hub_data:-$HOME/.crew/hub-state.json}
   args=(hub --data "$hub_data" --web "$repo/web/dist")
   [ -n "$gh_repo" ] && args+=(--repo "$gh_repo")
-  [ -n "$tunnel" ] && args+=(--tunnel "$tunnel")
   log=$HOME/.crew/hub.log
   if [ "$(uname)" = Darwin ]; then
     plist=~/Library/LaunchAgents/dev.crew.hub.plist
