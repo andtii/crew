@@ -8,7 +8,7 @@ import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe } from "./github";
 import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow } from "./store";
-import { LineIn, profileRows, applyUsage, probeUsage, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session } from "./fleet";
+import { LineIn, profileRows, applyUsage, probeUsage, ownProfile, kill, handoff, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session } from "./fleet";
 import { say } from "./log";
 import { runTunnel } from "./tunnel";
 
@@ -50,6 +50,7 @@ export type Rpc = {
   limitUntil?: i64;
   usage?: UsageWindow[];
   plan?: string;
+  keep?: bool;
 };
 
 type Reply = { status: number; body: string };
@@ -142,6 +143,12 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
       return ok(st.runners);
     case "profiles":
       return ok(profileRows(st, now));
+    case "usage":
+      return ok(ownProfile(st, need(r.as, "name"), now));
+    case "kill":
+      return ok(summary(kill(st, need(r.as, "name"), need(r.session, "session"), now)));
+    case "handoff":
+      return ok(handoff(st, need(r.as, "name"), r.text ?? "", orNull(r.on), orNull(r.os), r.profile ?? "", r.dir ?? "", r.mode ?? "", r.model ?? "", r.keep ?? false, now));
     case "probe-usage":
       return ok({ asked: probeUsage(st, orNull(r.on), now) });
     case "profile-usage": {
@@ -253,7 +260,7 @@ async function saver(store: shared<Mutex<Store>>, path: string, logPath: string)
 }
 
 // The RPCs that only read: they don't make the saver write the state.
-const READS = ["who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session"];
+const READS = ["who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage"];
 
 // The longest a long poll waits: a client asking for more gets an empty answer after this.
 const MAX_WAIT_S: i64 = 60;

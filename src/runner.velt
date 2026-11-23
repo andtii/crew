@@ -227,6 +227,13 @@ async function pumpErr(child: ChildProcess, tail: shared<Mutex<string[]>>): Prom
   }
 }
 
+async function finisher(child: ChildProcess): Promise<void> {
+  await delay(2000);
+  if (child.exitCode == null) {
+    await killTree(child, "SIGKILL");
+  }
+}
+
 // After a stop: the session gets 10 seconds to end its turn and exit, then it is killed.
 async function reaper(child: ChildProcess): Promise<void> {
   await delay(10000);
@@ -433,6 +440,10 @@ async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now:
       }
       await child.closeStdin();
       spawn(reaper(child));
+    } else if (c.kind === "kill") {
+      // At once: the tree now, SIGKILL if it lingers.
+      await killTree(child, "SIGTERM");
+      spawn(finisher(child));
     }
   } catch (e) {
     await report(o.name, c.session, [{ kind: "error", text: `${c.kind}: ${e.message}` }], "", "", -1.0, "", "");

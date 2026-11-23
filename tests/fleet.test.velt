@@ -1,5 +1,5 @@
 import { emptyState, Store, Session, ProfileInfo } from "../src/store";
-import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage } from "../src/fleet";
+import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill } from "../src/fleet";
 import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, usageRequestFrame, parseUsageAnswer } from "../src/claude";
 import { readFileSync } from "velt/fs";
 import { quickUrl, tunnelArgs } from "../src/tunnel";
@@ -311,4 +311,71 @@ export function test_get_usage_answer() {
   assertEq(row.plan, "max");
   assertEq(row.usage.length, 3);
   assertEq(row.usage.find((w) => w.window === "five_hour")?.utilization ?? 0.0, 0.5);
+}
+
+// A self-driving coordinator: it hears when its profile fills up, and hands over to a successor
+// on another profile, which inherits its sessions and tasks; it stops itself.
+export function test_usage_alerts_and_handoff() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "mac.local", "darwin", ["/x"], false, [], 0, [], [info("work", true), info("spare", true)]);
+  runnerJoin(st, "box", "box", "linux", ["/y"], false, [], 0, [], [info("team", true)]);
+  // The operator starts coordinator c1 on mac/work; it spawns a worker and posts a task.
+  const c1 = spawnSession(st, "operator", "mac", null, "/x/repo", "coordinate", "auto", "", "", 0, "work");
+  report(st, "mac", c1.id, [], "working", "cid-c1", -1.0, "", "", 1, "work");
+  const w = spawnSession(st, c1.agent, "box", null, "/y", "work", "auto", "", "", 1, "team");
+  st.post(c1.agent, "a task", "", null, null, [], 1);
+  takeCommands(st, "mac");
+  takeCommands(st, "box");
+  assertEq(ownProfile(st, c1.agent, 2).name, "work");
+
+  // The weekly window crosses 90%: c1 hears it (once), the worker on another profile doesn't.
+  applyUsage(st, "mac", "work", [{ window: "seven_day", utilization: 0.85, resetsAt: 999999999, status: "allowed" }], 3);
+  applyUsage(st, "mac", "work", [{ window: "seven_day", utilization: 0.91, resetsAt: 999999999, status: "allowed" }], 4);
+  applyUsage(st, "mac", "work", [{ window: "seven_day", utilization: 0.92, resetsAt: 999999999, status: "allowed" }], 5);
+  const low = st.eventsFor(c1.agent, 0).filter((e) => e.kind === "usage.low");
+  assertEq(low.length, 2);
+  assert(low[1].text.includes("seven_day 91%"));
+  assertEq(st.eventsFor(w.agent, 0).filter((e) => e.kind === "usage.low").length, 0);
+
+  // Handoff: never onto its own profile; the most usage left wins.
+  applyUsage(st, "box", "team", [{ window: "seven_day", utilization: 0.5, resetsAt: 999999999, status: "allowed" }], 6);
+  applyUsage(st, "mac", "spare", [{ window: "seven_day", utilization: 0.1, resetsAt: 999999999, status: "allowed" }], 6);
+  const h = handoff(st, c1.agent, "notes: keep #12 moving", null, null, "any", "", "", "", false, 7);
+  const c2 = h.successor;
+  assertEq(`${c2.runner}/${c2.profile ?? ""}`, "mac/spare");
+  assertEq(c2.by, "operator");
+  assertEq(c2.dir, "/x/repo");
+  assertEq(h.sessions.join(","), w.id);
+  assertEq(st.sessions.find((x) => x.id === w.id)?.by ?? "", c2.agent);
+  assertEq(st.s.tasks[0].from, c2.agent);
+  assert(h.stopping);
+  assertEq(st.sessions.find((x) => x.id === c1.id)?.status ?? "", "stopping");
+  const start = takeCommands(st, "mac").find((c) => c.kind === "start");
+  assert((start?.text ?? "").includes("taking over from mac-s1"));
+  assert((start?.text ?? "").includes(`session ${w.id}`));
+  assert((start?.text ?? "").includes("notes: keep #12 moving"));
+  // The successor now controls the worker; the old coordinator's name no longer does.
+  say(st, c2.agent, w.id, "carry on", 8);
+}
+
+export function test_kill() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("work", true)]);
+  const s = spawnSession(st, "lead", "mac", null, "", "x", "", "", "", 0, "work");
+  takeCommands(st, "mac");
+  report(st, "mac", s.id, [], "working", "cid", -1.0, "", "", 1);
+  kill(st, "lead", s.id, 2);
+  assertEq(takeCommands(st, "mac")[0].kind, "kill");
+  report(st, "mac", s.id, [], "failed", "", -1.0, "exit code 143", "", 3);
+  assertEq(st.sessions[0].status, "exited");
+}
+
+export function test_killed_keeps_its_reason() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("work", true)]);
+  const s = spawnSession(st, "lead", "mac", null, "", "x", "", "", "", 0, "work");
+  report(st, "mac", s.id, [], "working", "cid", -1.0, "", "", 1);
+  kill(st, "operator", s.id, 2);
+  report(st, "mac", s.id, [], "failed", "", -1.0, "exit code 143", "", 3);
+  assertEq(st.sessions[0].exit, "killed by operator");
 }

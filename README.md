@@ -127,7 +127,8 @@ crew spawn "Fix the flaky test in crates/x; open a PR" --on mac --dir ~/code/vel
 crew sessions                                  # s1 working on mac as mac-s1 ...
 crew log s1 --follow                           # transcript until it waits for input
 crew say s1 "Also add a regression test"       # its next turn (an ended session resumes)
-crew interrupt s1 / crew stop s1
+crew interrupt s1 / crew stop s1               # stop: it ends the step it is in (killed after 15 s)
+crew kill s1                                   # now: its whole process tree
 ```
 
 - A session joins the crew as `<runner>-s<n>` (the runner sets `CREW_NAME`), so tasks and
@@ -213,6 +214,30 @@ crew spawn "..." --os linux --profile any      # ... among the Linux machines
 - The dashboard lists every profile with its state and a usage bar per window, and its start
   form offers "any ready profile (most usage left)".
 
+### A coordinator that keeps going: handoff
+
+A coordinator crew started can outlive its subscription. When one of its profile's windows
+crosses 80, 90 and 95%, every session running on that profile gets a `USAGE LOW` line on its watch
+(`crew usage` shows its own numbers any time). The coordinator then hands over:
+
+```sh
+crew handoff --brief-file notes.md --profile any     # or --profile <name>, --on <runner>
+# handed over to mac-s7 (s7 on mac/spare): 3 session(s) [s4, s5, s6], 2 task(s) [#12, #13]
+# this session stops now.
+```
+
+- The successor starts on another profile (`any`: the ready one with the most usage left, never
+  the coordinator's own) in the same directory and mode, with a summary of what it inherits and
+  the notes. It is told to start `crew watch` and to hand over the same way when its turn comes,
+  so the chain goes on as long as some subscription has room.
+- The sessions the coordinator started and the tasks it posted become the successor's (it hears
+  their SESSION and task events and controls them); tasks it held go back to open. Everyone sees
+  a `HANDOFF` line with the new coordinator's name.
+- The coordinator then stops. `--keep` leaves it running; a person's own (interactive) session is
+  never stopped, it just hands its work over.
+- The successor reports to whoever started the first coordinator (the operator, usually), so you
+  hear from each one in turn.
+
 ## Reaching the hub from anywhere: Cloudflare Tunnel
 
 With a tunnel, anyone who has `CREW_TOKEN` can start sessions on your runners, so the hub refuses
@@ -251,7 +276,8 @@ makes it `chmod 600`); `./install.sh --run-hub --tunnel quick --token <secret>` 
 
 `crew help` has them all: `join`, `leave`, `who`, `status`, `post`, `tasks`, `show`, `claim`,
 `note`, `done`, `fail`, `unclaim`, `cancel`, `assign`, `wait`, `send`, `inbox`, `watch`, `hub`,
-`runner`, `runners`, `spawn`, `sessions`, `log`, `say`, `interrupt`, `stop`.
+`runner`, `runners`, `spawn`, `sessions`, `log`, `say`, `interrupt`, `stop`, `kill`, `profile`,
+`profiles`, `usage`, `handoff`.
 
 ## Develop
 

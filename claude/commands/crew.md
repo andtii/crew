@@ -71,7 +71,21 @@ lead that needs more hands doesn't have to wait for someone to open a session:
   `acceptEdits` edits files but is refused shell commands; `bypassPermissions` only on a runner
   started with `--allow-bypass`. A session can't answer permission prompts, so pick the mode
   that lets it do the job.
-- Stop the sessions you started when their work is done; they cost money while they run.
+- Stop the sessions you started when their work is done (`crew stop`; `crew kill` ends one at
+  once, e.g. a session stuck or going wrong); they use your subscriptions while they run.
+
+## Coordinator: keep going across subscriptions
+
+`USAGE LOW` on your watch means a window of the profile you run on is at 80, 90 or 95%
+(`crew usage` shows it). Before it runs out, and at the latest at 95% of the weekly window or
+when the 5-hour window won't reset before you'd hit it:
+
+1. Write your notes for the successor to a file: the goal, the plan and where it stands, what
+   each of your sessions and tasks is doing and what you expect next, decisions made and why,
+   what to watch out for. It knows nothing else.
+2. `crew handoff --brief-file notes.md --profile any`. It starts a coordinator on the profile
+   with the most usage left, hands it your sessions and tasks, and stops you. Don't start new
+   work after that.
 
 ## Rules
 

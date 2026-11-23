@@ -489,6 +489,11 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                                         Stop
                                     </button>
                                 )}
+                                {!ended(cur) && (
+                                    <button class="btn danger" title="End it now, mid-step" onClick={() => confirm(`Kill ${cur.id} now?`) && act('kill', { session: cur.id })}>
+                                        Kill
+                                    </button>
+                                )}
                             </div>
                         </div>
                     )}
