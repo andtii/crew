@@ -43,7 +43,7 @@ function queue(st: Store, s: Session, kind: string, text: string, resume: string
   st.s.nextCommand = n + 1;
   st.commands.push({
     n, runner: s.runner, session: s.id, kind, text, dir: s.dir, mode: s.mode, model: s.model,
-    resume, agent: s.agent, by: s.by,
+    resume, profile: s.profile ?? "", agent: s.agent, by: s.by,
   });
 }
 
@@ -72,10 +72,10 @@ function lastSaid(s: Session): string {
 
 // A runner registers (again): `live` are the sessions it still holds. Sessions it held before
 // and doesn't now died with it (a restart); their commands are dropped.
-export function runnerJoin(st: Store, name: string, host: string, os: string, roots: string[], bypass: bool, live: string[], now: i64): Runner {
+export function runnerJoin(st: Store, name: string, host: string, os: string, roots: string[], bypass: bool, live: string[], now: i64, profiles: string[] = []): Runner {
   let r = runner(st, name);
   if (r == null) {
-    const fresh: Runner = { name, host, os, roots, bypass, lastSeen: now };
+    const fresh: Runner = { name, host, os, roots, bypass, profiles, lastSeen: now };
     st.runners.push(fresh);
     r = fresh;
     st.emit(now, "runner", name, null, 0, `runner ${name} up (${os} on ${host})`);
@@ -84,6 +84,7 @@ export function runnerJoin(st: Store, name: string, host: string, os: string, ro
   r.os = os;
   r.roots = roots;
   r.bypass = bypass;
+  r.profiles = profiles;
   r.lastSeen = now;
   const lost: Session[] = [];
   for (const s of st.sessions) {
@@ -119,7 +120,7 @@ export function takeCommands(st: Store, name: string): Command[] {
   return mine;
 }
 
-function pickRunner(st: Store, on: string | null, os: string | null, now: i64): Runner {
+function pickRunner(st: Store, on: string | null, os: string | null, now: i64, profile: string): Runner {
   if (on != null) {
     const r = runner(st, on);
     if (r == null) {
@@ -127,9 +128,9 @@ function pickRunner(st: Store, on: string | null, os: string | null, now: i64): 
     }
     return r;
   }
-  const live = st.runners.filter((r) => now - r.lastSeen < RUNNER_LIVE_MS && (os == null || r.os === os));
+  const live = st.runners.filter((r) => now - r.lastSeen < RUNNER_LIVE_MS && (os == null || r.os === os) && (profile === "" || (r.profiles ?? []).includes(profile)));
   if (live.length === 0) {
-    throw new CrewError(404, `no live runner${os != null ? ` on ${os}` : ""}: start \`crew runner\` on a machine`);
+    throw new CrewError(404, `no live runner${os != null ? ` on ${os}` : ""}${profile !== "" ? ` with profile ${profile}` : ""}: start \`crew runner\` on a machine`);
   }
   if (live.length > 1) {
     throw new CrewError(409, `several runners (${live.map((r) => r.name).join(", ")}): pick one with --on`);
@@ -137,8 +138,13 @@ function pickRunner(st: Store, on: string | null, os: string | null, now: i64): 
   return live[0];
 }
 
-export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64): Session {
-  const r = pickRunner(st, on, os, now);
+export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64, profile: string = ""): Session {
+  const r = pickRunner(st, on, os, now, profile);
+  // "" runs under the runner's default profile; it says which that is when the session starts.
+  const offered = r.profiles ?? [];
+  if (profile !== "" && !offered.includes(profile)) {
+    throw new CrewError(404, `runner ${r.name} has no profile ${profile} (it has ${offered.length > 0 ? offered.join(", ") : "only its default"})`);
+  }
   const m = mode === "" ? "auto" : mode;
   if (!modes().includes(m)) {
     throw new CrewError(400, `unknown mode ${m} (${modes().join(", ")})`);
@@ -151,7 +157,7 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
   const id = `s${n}`;
   const s: Session = {
     id, runner: r.name, os: r.os, dir, by, title: title !== "" ? title : firstLine(prompt, 80),
-    mode: m, model, agent: `${r.name}-${id}`, status: "queued", claudeId: "", cost: 0.0, turns: 0,
+    mode: m, model, profile, agent: `${r.name}-${id}`, status: "queued", claudeId: "", cost: 0.0, turns: 0,
     exit: "", created: now, updated: now, lines: [], nextLine: 1,
   };
   if (prompt.trim() !== "") {
@@ -227,14 +233,27 @@ export function stop(st: Store, who: string, id: string, now: i64): Session {
 }
 
 // What a runner reports: transcript lines, and the facts that changed ("" / -1 = unchanged).
-export function report(st: Store, runnerName: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, now: i64): Session {
+export function report(st: Store, runnerName: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, now: i64, profile: string = ""): Session {
   runnerSeen(st, runnerName, now);
   const s = session(st, id);
   if (s.runner !== runnerName) {
     throw new CrewError(403, `${s.id} runs on ${s.runner}, not ${runnerName}`);
   }
+  let limit = "";
   for (const l of lines) {
     addLine(s, now, l.kind, l.text);
+    if (l.kind === "limit") {
+      limit = l.text;
+    }
+  }
+  if (profile !== "") {
+    s.profile = profile;
+  }
+  if (limit !== "") {
+    // The subscription behind this profile is spent: the spawner can start the work again on another.
+    const agent = s.agent.clone();
+    const by = s.by.clone();
+    st.emit(now, "session.limit", agent, by, 0, `${s.id} on profile ${(s.profile ?? "") !== "" ? (s.profile ?? "") : "default"}: ${limit} (crew spawn ... --profile <another>; crew runners lists them)`);
   }
   if (claudeId !== "") {
     s.claudeId = claudeId;
@@ -276,7 +295,7 @@ export function report(st: Store, runnerName: string, id: string, lines: LineIn[
 export function summary(s: Session): Session {
   return {
     id: s.id, runner: s.runner, os: s.os, dir: s.dir, by: s.by, title: s.title, mode: s.mode,
-    model: s.model, agent: s.agent, status: s.status, claudeId: s.claudeId, cost: s.cost,
+    model: s.model, profile: s.profile, agent: s.agent, status: s.status, claudeId: s.claudeId, cost: s.cost,
     turns: s.turns, exit: s.exit, created: s.created, updated: s.updated, lines: [], nextLine: s.nextLine,
   };
 }

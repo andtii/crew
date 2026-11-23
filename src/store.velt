@@ -9,6 +9,7 @@ export type Agent = {
   dir: string;
   status: string;
   lastSeen: i64;
+  profile?: string; // the Claude Code profile (CLAUDE_CONFIG_DIR) the session runs under
 };
 
 export type Note = { at: i64; by: string; text: string };
@@ -48,6 +49,7 @@ export type Runner = {
   os: string;
   roots: string[]; // the directories sessions may start in
   bypass: bool; // started with --allow-bypass: may run sessions in bypassPermissions mode
+  profiles?: string[]; // the Claude Code profiles (subscriptions) it can start sessions under
   lastSeen: i64;
 };
 
@@ -67,6 +69,7 @@ export type Command = {
   mode: string;
   model: string;
   resume: string; // Claude's session id, to resume
+  profile?: string; // the Claude Code profile to run under ("" = the runner's default)
   agent: string; // the crew name the session joins as
   by: string; // who spawned it
 };
@@ -81,6 +84,7 @@ export type Session = {
   title: string;
   mode: string; // Claude Code permission mode
   model: string;
+  profile?: string; // the Claude Code profile (subscription) it runs under
   agent: string; // its crew name: <runner>-s<n>
   status: string; // queued | starting | working | idle | stopping | exited | failed | lost
   claudeId: string; // Claude Code's session id, once it said
@@ -99,7 +103,8 @@ export type State = {
   events: Event[];
   nextTask: i64;
   nextSeq: i64;
-  // Added with sessions; optional so a state file from before still loads.
+  // Added with sessions; optional so a state file from before still loads (and so are the
+  // fields added to them since: profiles).
   runners?: Runner[];
   sessions?: Session[];
   commands?: Command[];
@@ -242,13 +247,14 @@ export class Store {
     return a;
   }
 
-  join(name: string, host: string, os: string, tags: string[], dir: string, now: i64): Agent {
+  join(name: string, host: string, os: string, tags: string[], dir: string, now: i64, profile: string = ""): Agent {
     const isNew = this.agent(name) == null;
     const a = this.touch(name, now);
     a.host = host;
     a.os = os;
     a.tags = tags;
     a.dir = dir;
+    a.profile = profile;
     if (isNew) {
       this.emit(now, "join", name, null, 0, `${name} joined (${os} on ${host})`);
     }

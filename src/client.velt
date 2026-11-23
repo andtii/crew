@@ -116,6 +116,17 @@ export function sessionName(sid: string): string {
   return sid !== "" ? `${base}-${slug(sid).slice(0, 4)}` : base;
 }
 
+// The Claude Code profile this session runs under: "default" for ~/.claude, <name> for
+// ~/.claude-<name>, else the config directory's own name.
+export function profileName(): string {
+  const dir = (process.env.CLAUDE_CONFIG_DIR ?? "").replace(/[\\/]+$/, "");
+  if (dir === "") {
+    return "default";
+  }
+  const base = dir.split(/[\\/]/).pop() ?? "";
+  return base === ".claude" ? "default" : base.startsWith(".claude-") ? base.slice(8) : base;
+}
+
 export function sessionId(): string {
   return process.env.CLAUDE_CODE_SESSION_ID ?? "";
 }

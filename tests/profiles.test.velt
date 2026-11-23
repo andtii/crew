@@ -1,0 +1,21 @@
+import { findProfiles } from "../src/runner";
+import { mkdirSync, writeFileSync } from "velt/fs";
+import { tmpdir } from "velt/os";
+
+// ~/.claude is "default", every ~/.claude-<name> directory is <name>; files and other dot
+// directories are not profiles. --profiles lists them instead.
+export function test_profiles_found_in_home() {
+  const home = `${tmpdir()}/crew-profiles-${Date.now()}`;
+  mkdirSync(`${home}/.claude`, { recursive: true });
+  mkdirSync(`${home}/.claude-work`, { recursive: true });
+  mkdirSync(`${home}/.claude-personal`, { recursive: true });
+  mkdirSync(`${home}/.config`, { recursive: true });
+  writeFileSync(`${home}/.claude.json`, "{}");
+  writeFileSync(`${home}/.claude-notes`, "a file");
+  const ps = findProfiles("", home);
+  assertEq(ps.map((p) => p.name).join(","), "default,personal,work");
+  assertEq(ps[0].dir, "");
+  assertEq(ps[2].dir, `${home}/.claude-work`);
+  const listed = findProfiles("a=~/.claude-a,default=/opt/c", home);
+  assertEq(listed.map((p) => `${p.name}:${p.dir}`).join(","), `default:/opt/c,a:${home}/.claude-a`);
+}

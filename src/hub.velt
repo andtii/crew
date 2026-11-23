@@ -44,6 +44,8 @@ export type Rpc = {
   claudeId?: string;
   cost?: f64;
   exit?: string;
+  profile?: string;
+  profiles?: string[];
 };
 
 type Reply = { status: number; body: string };
@@ -85,7 +87,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
   }
   switch (r.op) {
     case "join":
-      return ok(st.join(need(r.as, "name"), r.host ?? "", r.os ?? "", r.tags ?? [], r.dir ?? "", now));
+      return ok(st.join(need(r.as, "name"), r.host ?? "", r.os ?? "", r.tags ?? [], r.dir ?? "", now, r.profile ?? ""));
     case "leave":
       return ok({ released: st.leave(need(r.as, "name"), now) });
     case "status": {
@@ -134,9 +136,9 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
     case "runners":
       return ok(st.runners);
     case "runner-join":
-      return ok(runnerJoin(st, need(r.as, "runner name"), r.host ?? "", r.os ?? "", r.roots ?? [], r.bypass ?? false, r.ids ?? [], now));
+      return ok(runnerJoin(st, need(r.as, "runner name"), r.host ?? "", r.os ?? "", r.roots ?? [], r.bypass ?? false, r.ids ?? [], now, r.profiles ?? []));
     case "spawn":
-      return ok(summary(spawnSession(st, need(r.as, "name"), orNull(r.on), orNull(r.os), r.dir ?? "", r.text ?? "", r.mode ?? "", r.model ?? "", r.title ?? "", now)));
+      return ok(summary(spawnSession(st, need(r.as, "name"), orNull(r.on), orNull(r.os), r.dir ?? "", r.text ?? "", r.mode ?? "", r.model ?? "", r.title ?? "", now, r.profile ?? "")));
     case "sessions": {
       const all = r.all ?? false;
       return ok(st.sessions.filter((x) => all || !["exited", "failed", "lost"].includes(x.status)).map((x) => summary(x)));
@@ -150,7 +152,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
     case "stop":
       return ok(summary(stop(st, need(r.as, "name"), need(r.session, "session"), now)));
     case "session-out":
-      return ok(summary(report(st, need(r.as, "runner name"), need(r.session, "session"), r.lines ?? [], r.status ?? "", r.claudeId ?? "", r.cost ?? -1.0, r.exit ?? "", r.dir ?? "", now)));
+      return ok(summary(report(st, need(r.as, "runner name"), need(r.session, "session"), r.lines ?? [], r.status ?? "", r.claudeId ?? "", r.cost ?? -1.0, r.exit ?? "", r.dir ?? "", now, r.profile ?? "")));
     case "send": {
       st.send(need(r.as, "name"), need(r.to, "recipient"), need(r.text, "text"), now);
       return ok({ ok: true });

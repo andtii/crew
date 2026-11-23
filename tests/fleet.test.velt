@@ -110,6 +110,14 @@ export function test_runner_restart_loses_sessions_and_say_resumes() {
   assertEq(c[0].resume, "cid-1");
 }
 
+// A state written before profiles existed still loads.
+export function test_state_from_before_profiles_loads() {
+  const st = new Store(JSON.parse(`{"agents":[],"tasks":[],"events":[],"nextTask":1,"nextSeq":1,"runners":[{"name":"mac","host":"h","os":"darwin","roots":["/x"],"bypass":false,"lastSeen":0}],"sessions":[{"id":"s1","runner":"mac","os":"darwin","dir":"","by":"lead","title":"t","mode":"auto","model":"","agent":"mac-s1","status":"idle","claudeId":"c","cost":0.0,"turns":1,"exit":"","created":0,"updated":0,"lines":[],"nextLine":1}],"commands":[],"nextSession":2,"nextCommand":1}`));
+  assertEq(st.sessions.length, 1);
+  say(st, "lead", "s1", "hi", 1);
+  assertEq(takeCommands(st, "mac")[0].kind, "say");
+}
+
 // An old state file has no sessions: it loads, and saving adds them.
 export function test_state_from_before_sessions_loads() {
   const st = new Store(JSON.parse(`{"agents":[],"tasks":[],"events":[],"nextTask":1,"nextSeq":1}`));
@@ -154,4 +162,49 @@ export function test_tunnel_url_and_args() {
   assertEq(quickUrl("nothing here"), "");
   assert(tunnelArgs("quick", 4747).includes("http://127.0.0.1:4747"));
   assertEq(tunnelArgs("crew", 4747)[tunnelArgs("crew", 4747).length - 1], "crew");
+}
+
+// Several subscriptions on one machine: a session runs under the profile asked for, a profile the
+// runner doesn't have is refused, and without --on the runner that has the profile is picked.
+export function test_profiles() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, ["default", "work", "personal"]);
+  runnerJoin(st, "box", "h2", "linux", ["/y"], false, [], 0, ["default"]);
+  const s = spawnSession(st, "lead", null, null, "", "hi", "", "", "", 0, "work");
+  assertEq(s.runner, "mac");
+  assertEq(s.profile ?? "", "work");
+  assertEq(takeCommands(st, "mac")[0].profile ?? "", "work");
+  let refused = false;
+  try {
+    spawnSession(st, "lead", "box", null, "", "hi", "", "", "", 0, "work");
+  } catch (e) {
+    refused = e.status === 404;
+  }
+  assert(refused);
+  // The runner says which profile a session without one ran under.
+  const d = spawnSession(st, "lead", "box", null, "", "hi", "", "", "", 0);
+  report(st, "box", d.id, [], "working", "", -1.0, "", "", 1, "default");
+  assertEq(st.sessions[1].profile ?? "", "default");
+  // A resume keeps the profile: its transcript lives in that profile's directory.
+  report(st, "mac", "s1", [], "working", "cid", -1.0, "", "", 1, "work");
+  report(st, "mac", "s1", [], "exited", "", -1.0, "", "", 2);
+  takeCommands(st, "mac");
+  say(st, "lead", "s1", "again", 3);
+  assertEq(takeCommands(st, "mac")[0].profile ?? "", "work");
+}
+
+// A spent subscription: the spawner hears SESSION LIMIT with the profile, to go on elsewhere.
+export function test_usage_limit_reaches_the_spawner() {
+  const f = parseFrame(`{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1795773600,"rateLimitType":"five_hour"}}`);
+  assertEq(f.lines[0].kind, "limit");
+  assert(f.lines[0].text.includes("five_hour"));
+  assertEq(parseFrame(`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}`).lines.length, 0);
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, ["default", "work"]);
+  spawnSession(st, "lead", "mac", null, "", "hi", "", "", "", 0, "work");
+  report(st, "mac", "s1", [{ kind: f.lines[0].kind, text: f.lines[0].text }], "", "", -1.0, "", "", 1);
+  const ev = st.s.events[st.s.events.length - 1];
+  assertEq(ev.kind, "session.limit");
+  assertEq(ev.to ?? "", "lead");
+  assert(ev.text.includes("profile work"));
 }

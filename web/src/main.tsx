@@ -48,7 +48,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         session: '', // session id shown in the transcript pane
     });
     const tr = signal({ id: '', lines: [] as Line[], last: 0 });
-    const sp = signal({ on: '', dir: '', mode: 'auto', model: '', prompt: '' });
+    const sp = signal({ on: '', dir: '', mode: 'auto', model: '', profile: '', prompt: '' });
     const talk = signal({ text: '' });
     const clock = signal({ now: Date.now() });
     const form = signal({ title: '', body: '', to: '', os: '', tags: '' });
@@ -178,7 +178,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         ev.preventDefault();
         if (!sp.prompt.trim()) return;
         try {
-            const s = await rpc<Session>('spawn', { on: sp.on, dir: sp.dir, mode: sp.mode, model: sp.model, text: sp.prompt });
+            const s = await rpc<Session>('spawn', { on: sp.on, dir: sp.dir, mode: sp.mode, model: sp.model, profile: sp.profile, text: sp.prompt });
             sp.prompt = '';
             st.error = '';
             await refresh();
@@ -314,6 +314,11 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         [...st.sessions].sort((a, b) => Number(ended(a)) - Number(ended(b)) || b.updated - a.updated).slice(0, 40),
     );
     const selectedSession = computed(() => st.sessions.find((s) => s.id === st.session) ?? null);
+    // The profiles the chosen runner offers (one per Claude subscription on that machine).
+    const spawnProfiles = computed(() => {
+        const r = sp.on ? st.runners.find((x) => x.name === sp.on) : liveRunners.value.length === 1 ? liveRunners.value[0] : undefined;
+        return r?.profiles ?? [];
+    });
 
     const Sessions = () => {
         const cur = selectedSession.value;
@@ -335,6 +340,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                                 <span>{s.runner}</span>
                                 <span>by {s.by}</span>
                                 <span class="pill">{s.mode}</span>
+                                {s.profile && <span class="pill">{s.profile}</span>}
                                 {s.cost > 0 && <span>${s.cost.toFixed(2)}</span>}
                                 <span class="dim">{ago(s.updated, now.value)}</span>
                             </div>
@@ -352,6 +358,12 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                             <select model={() => sp.mode}>
                                 {MODES.map((m) => (
                                     <option key={m} value={m}>{m}</option>
+                                ))}
+                            </select>
+                            <select model={() => sp.profile} title="Claude Code profile (subscription)">
+                                <option value="">runner's default profile</option>
+                                {spawnProfiles.value.map((p) => (
+                                    <option key={p} value={p}>{p}</option>
                                 ))}
                             </select>
                         </div>
@@ -376,6 +388,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                                 <span>crew name {cur.agent}</span>
                                 <span>by {cur.by}</span>
                                 <span class="pill">{cur.mode}</span>
+                                {cur.profile && <span class="pill">profile {cur.profile}</span>}
                                 {cur.model && <span class="pill">{cur.model}</span>}
                                 <span class="dim">{cur.dir}</span>
                                 {cur.exit && <span class="err">{cur.exit}</span>}
@@ -446,6 +459,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                                 <span class="dot" />
                                 <b>{a.name}</b>
                                 <span class="pill">{OS_LABEL[a.os] ?? a.os}</span>
+                                {a.profile && a.profile !== 'default' && <span class="pill">{a.profile}</span>}
                                 <span class="dim right">{ago(a.lastSeen, now.value)}</span>
                             </div>
                             <div class="agent-status">{a.status || <span class="dim">idle</span>}</div>

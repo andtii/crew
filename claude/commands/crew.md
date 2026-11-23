@@ -58,6 +58,9 @@ lead that needs more hands doesn't have to wait for someone to open a session:
   (`--follow` waits for the turn to end).
 - Steer it with `crew say s<n> "<next instruction>"` (an ended session resumes),
   `crew interrupt s<n>` to stop a turn going the wrong way, `crew stop s<n>` when it is done.
+- Profiles: a runner can hold several Claude subscriptions (`crew runners` lists its profiles).
+  `--profile <name>` picks one; spread parallel sessions across profiles, and on
+  `SESSION LIMIT s<n> on profile <p>` start the remaining work on another profile.
 - Modes: `auto` (default) lets it run tools with Claude Code's safety checks; `plan` only plans;
   `acceptEdits` edits files but is refused shell commands; `bypassPermissions` only on a runner
   started with `--allow-bypass`. A session can't answer permission prompts, so pick the mode

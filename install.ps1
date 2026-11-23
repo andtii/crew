@@ -2,7 +2,7 @@
 # /crew command, and adds the SessionStart/SessionEnd hooks so every session joins the crew.
 #   pwsh -File install.ps1 -Tags windows,maintainer,github [-Hub host:4747] [-Token secret]
 #   pwsh -File install.ps1 ... -RunHub [-HubData <file>] [-Repo owner/name] [-Tunnel quick|token|<name>]
-#   pwsh -File install.ps1 ... -RunRunner [-Roots C:\code,D:\work] [-AllowBypass]
+#   pwsh -File install.ps1 ... -RunRunner [-Roots C:\code,D:\work] [-AllowBypass] [-Profiles name=dir,...] [-DefaultProfile name]
 # -RunHub also makes this machine the hub: it builds the dashboard (web/dist) and registers a
 # scheduled task, `crew-hub`, that starts the hub at logon, and starts it now. -RunRunner registers
 # `crew-runner`, which starts Claude Code sessions for the crew in the -Roots directories.
@@ -17,7 +17,9 @@ param(
     [string]$Tunnel = "",
     [switch]$RunRunner,
     [string]$Roots = "",
-    [switch]$AllowBypass
+    [switch]$AllowBypass,
+    [string]$Profiles = "",
+    [string]$DefaultProfile = ""
 )
 $ErrorActionPreference = "Stop"
 $repo = $PSScriptRoot
@@ -52,6 +54,8 @@ Set-CrewSetting "CREW_TAGS" $Tags
 if ($Hub -ne "") { Set-CrewSetting "CREW_HUB" $Hub }
 if ($Token -ne "") { Set-CrewSetting "CREW_TOKEN" $Token }
 if ($Roots -ne "") { Set-CrewSetting "CREW_RUNNER_ROOTS" $Roots }
+if ($Profiles -ne "") { Set-CrewSetting "CREW_PROFILES" ($Profiles -replace "\\", "/") }
+if ($DefaultProfile -ne "") { Set-CrewSetting "CREW_DEFAULT_PROFILE" $DefaultProfile }
 if ($Tunnel -ne "" -and -not ($lines | Where-Object { $_ -match "^export CREW_TOKEN=." })) {
     throw "-Tunnel puts the hub on the internet: pass -Token <secret> too"
 }

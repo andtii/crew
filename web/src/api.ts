@@ -8,6 +8,7 @@ export type Agent = {
     dir: string;
     status: string;
     lastSeen: number;
+    profile?: string;
 };
 
 export type Note = { at: number; by: string; text: string };
@@ -44,6 +45,7 @@ export type Runner = {
     os: string;
     roots: string[];
     bypass: boolean;
+    profiles?: string[];
     lastSeen: number;
 };
 
@@ -58,6 +60,7 @@ export type Session = {
     title: string;
     mode: string;
     model: string;
+    profile?: string;
     agent: string;
     status: 'queued' | 'starting' | 'working' | 'idle' | 'stopping' | 'exited' | 'failed' | 'lost';
     claudeId: string;

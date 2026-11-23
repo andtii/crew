@@ -4,7 +4,7 @@
 
 import { spawn as spawnChild, exec, ChildProcess } from "velt/process/child";
 import { platform, hostname } from "velt/os";
-import { realpathSync, statSync } from "velt/fs";
+import { realpathSync, statSync, readDirSync, existsSync } from "velt/fs";
 import { delay } from "velt/time";
 import { call, hubUrl, slug } from "./client";
 import { Command } from "./store";
@@ -12,7 +12,71 @@ import { say } from "./log";
 import { LineIn } from "./fleet";
 import { claudeArgs, userFrame, interruptFrame, parseFrame, splitLines, resolveClaude } from "./claude";
 
-export type RunnerOptions = { name: string; roots: string[]; bypass: bool; claude: string; log: string };
+// A Claude Code profile: its own config directory, so its own login and subscription.
+// dir "" = the runner's own environment (~/.claude, or the CLAUDE_CONFIG_DIR it was started with).
+export type Profile = { name: string; dir: string };
+
+export type RunnerOptions = {
+  name: string;
+  roots: string[];
+  bypass: bool;
+  claude: string;
+  log: string;
+  profiles: Profile[];
+  defaultProfile: string; // what a spawn without --profile runs under
+};
+
+// The profiles a runner offers. `spec` lists them as name=dir,name=dir; empty means every
+// Claude Code config directory in the home directory: ~/.claude as "default", ~/.claude-<name> as
+// <name> (the layout CLAUDE_CONFIG_DIR profiles and crew's install scripts use).
+export function findProfiles(spec: string, home: string): Profile[] {
+  const out: Profile[] = [{ name: "default", dir: "" }];
+  if (spec.trim() !== "") {
+    for (const part of spec.split(",")) {
+      const eq = part.indexOf("=");
+      if (eq <= 0) {
+        throw new Error(`--profiles wants name=dir,name=dir; got '${part}'`);
+      }
+      const name = part.slice(0, eq).trim();
+      const dir = expandIn(part.slice(eq + 1).trim(), home);
+      if (name === "default") {
+        out[0] = { name, dir };
+      } else {
+        out.push({ name, dir });
+      }
+    }
+    return out;
+  }
+  let names: string[] = [];
+  try {
+    names = readDirSync(home);
+  } catch (e) {
+    return out;
+  }
+  names.sort();
+  for (const n of names) {
+    if (!n.startsWith(".claude-") || n.length <= 8) {
+      continue;
+    }
+    const dir = `${home}/${n}`;
+    try {
+      if (statSync(dir).isDirectory()) {
+        out.push({ name: n.slice(8), dir });
+      }
+    } catch (e) {
+      // gone meanwhile
+    }
+  }
+  return out;
+}
+
+function expandIn(p: string, home: string): string {
+  return p === "~" ? home : p.startsWith("~/") ? `${home}${p.slice(1)}` : p;
+}
+
+export function profileFor(profiles: Profile[], name: string): Profile | null {
+  return profiles.find((p) => p.name === name) ?? null;
+}
 
 type Procs = shared<Mutex<Map<string, ChildProcess>>>;
 
@@ -64,10 +128,10 @@ function clip(s: string, max: i64): string {
 
 // Reports to the hub, trying again a few times while it is away; a report it never takes is
 // dropped (the session goes on).
-async function report(me: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string): Promise<void> {
+async function report(me: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, profile: string = ""): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      await call({ op: "session-out", as: me, session: id, lines, status, claudeId, cost, exit, dir });
+      await call({ op: "session-out", as: me, session: id, lines, status, claudeId, cost, exit, dir, profile });
       return;
     } catch (e) {
       if (e.message.includes("no session")) {
@@ -218,6 +282,19 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string): P
     await report(o.name, c.session, [{ kind: "error", text: e.message }], "failed", "", -1.0, e.message, "");
     return;
   }
+  const asked = c.profile ?? "";
+  const profileName = asked !== "" ? asked : o.defaultProfile;
+  const profile = profileFor(o.profiles, profileName);
+  if (profile == null) {
+    const why = `no profile ${profileName} on this runner (${o.profiles.map((p) => p.name).join(", ")})`;
+    await report(o.name, c.session, [{ kind: "error", text: why }], "failed", "", -1.0, why, dir);
+    return;
+  }
+  if (profile.dir !== "" && !existsSync(profile.dir)) {
+    const why = `profile ${profile.name}: no directory ${profile.dir}`;
+    await report(o.name, c.session, [{ kind: "error", text: why }], "failed", "", -1.0, why, dir);
+    return;
+  }
   const exe = resolveClaude(o.claude);
   const args: string[] = [];
   for (const a of exe.pre) {
@@ -232,6 +309,11 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string): P
   env.set("CREW_SESSION", c.session);
   env.set("CREW_SPAWNED_BY", c.by);
   env.set("CREW_HUB", hub);
+  // The profile: its config directory holds its login, so the session bills that subscription.
+  // A resumed session runs under the profile it started with (its transcript lives there).
+  if (profile.dir !== "") {
+    env.set("CLAUDE_CONFIG_DIR", profile.dir);
+  }
   let child: ChildProcess | null = null;
   try {
     child = spawnChild(exe.program, args, { cwd: dir, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
@@ -247,7 +329,7 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string): P
   procs.with((m) => {
     m.set(c.session, ch);
   });
-  tell(o.log, `crew runner ${o.name}: ${c.session} started ${c.resume !== "" ? `(resuming ${c.resume}) ` : ""}in ${dir} as ${c.agent}, mode ${c.mode}`);
+  tell(o.log, `crew runner ${o.name}: ${c.session} started ${c.resume !== "" ? `(resuming ${c.resume}) ` : ""}in ${dir} as ${c.agent}, mode ${c.mode}, profile ${profile.name}`);
   const tail = shared(new Mutex<string[]>([]));
   spawn(pumpErr(ch, tail.clone()));
   spawn(pump(o.name, o.log, c.session, ch, procs.clone(), tail.clone()));
@@ -259,7 +341,7 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string): P
       // it died at once; pump reports how
     }
   }
-  await report(o.name, c.session, [], c.text.trim() !== "" ? "working" : "idle", "", -1.0, "", dir);
+  await report(o.name, c.session, [], c.text.trim() !== "" ? "working" : "idle", "", -1.0, "", dir, profile.name);
 }
 
 async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string): Promise<void> {
@@ -297,6 +379,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
   const procs: Procs = shared(new Mutex<Map<string, ChildProcess>>(new Map<string, ChildProcess>()));
   let joined = false;
   let failures = 0;
+  tell(o.log, `crew runner ${o.name}: profiles ${o.profiles.map((p) => `${p.name}${p.dir !== "" ? ` (${p.dir})` : ""}`).join(", ")}; default ${o.defaultProfile}`);
   tell(o.log, `crew runner ${o.name}: sessions may start in ${o.roots.join(", ")}${o.bypass ? " (bypassPermissions allowed)" : ""}`);
   while (true) {
     try {
@@ -309,7 +392,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
           }
           return ids;
         });
-        await call({ op: "runner-join", as: o.name, host: hostname(), os: platform(), roots: o.roots, bypass: o.bypass, ids: live });
+        await call({ op: "runner-join", as: o.name, host: hostname(), os: platform(), roots: o.roots, bypass: o.bypass, ids: live, profiles: o.profiles.map((p) => p.name) });
         joined = true;
         tell(o.log, `crew runner ${o.name}: on the hub at ${hub}`);
       }

@@ -6,13 +6,13 @@ import { readFileSync, existsSync } from "velt/fs";
 import { delay } from "velt/time";
 import { startHub } from "./hub";
 import { say } from "./log";
-import { runRunner, defaultRunnerName } from "./runner";
+import { runRunner, defaultRunnerName, findProfiles, profileFor } from "./runner";
 import { Session, Runner } from "./store";
 import { HttpServer } from "http-server";
 import { sessionStart, sessionEnd } from "./session";
 import { Agent, Task, Event, seen } from "./store";
 import {
-  UsageError, call, hubUrl, whoAmI, tagsSetting, derivedName, defaultName, rememberName, forgetName, readSeq, writeSeq, home,
+  UsageError, call, hubUrl, profileName, whoAmI, tagsSetting, derivedName, defaultName, rememberName, forgetName, readSeq, writeSeq, home,
 } from "./client";
 import { cwd } from "velt/process";
 import { setting } from "./client";
@@ -54,10 +54,13 @@ Claude Code hooks (install.sh / install.ps1 set them up; CREW_TAGS=a,b sets the 
 
 Sessions crew starts by itself (a runner on the machine starts Claude Code; see crew runner):
   crew runner [--name <n>] [--root <dir>,<dir>] [--allow-bypass] [--claude <path>] [--log <file>]
-                                  run here: start and drive sessions for the crew (default root: ~)
+              [--profiles name=dir,name=dir] [--default-profile <name>]
+                                  run here: start and drive sessions for the crew (default root: ~).
+                                  Profiles (one per Claude subscription): ~/.claude is "default",
+                                  every ~/.claude-<name> is <name>, unless --profiles lists them
   crew runners                    the machines that can start sessions
   crew spawn <prompt> [--on <runner>] [--os darwin|linux|win32] [--dir <d>] [--mode auto|acceptEdits|plan|default|bypassPermissions]
-             [--model <m>] [--title <t>] [--body-file <f>]
+             [--profile <name>] [--model <m>] [--title <t>] [--body-file <f>]
                                   start a session; you hear SESSION lines on your watch when it waits or ends
   crew sessions [--all]           running sessions (--all: ended ones too)
   crew log <session> [--since n] [--follow]   its transcript (--follow: until it waits for input or ends)
@@ -97,6 +100,9 @@ function parser(): ArgParser {
     .option("claude", {})
     .option("tunnel", {})
     .option("public-url", {})
+    .option("profile", {})
+    .option("profiles", {})
+    .option("default-profile", {})
     .flag("allow-bypass", {})
     .flag("follow", {})
     .flag("all", {})
@@ -186,6 +192,8 @@ function eventLine(e: Event): string {
       return `SESSION IDLE ${e.text}`;
     case "session.exited":
       return `SESSION ENDED ${e.text}`;
+    case "session.limit":
+      return `SESSION LIMIT ${e.text}`;
     case "runner":
       return `RUNNER ${e.text}`;
     default:
@@ -202,7 +210,7 @@ function sessionArg(a: ParsedArgs): string {
 
 function sessionLine(s: Session): string {
   const cost = s.cost > 0.0 ? `, $${Math.round(s.cost * 100.0) / 100.0}` : "";
-  return `${s.id} ${s.status} on ${s.runner} as ${s.agent}: ${s.title}  (by ${s.by}, ${s.mode}${cost}, ${s.turns} turns, ${ago(s.updated)})${s.dir !== "" ? `  ${s.dir}` : ""}${s.exit !== "" ? `  [${s.exit}]` : ""}`;
+  return `${s.id} ${s.status} on ${s.runner}${(s.profile ?? "") !== "" ? `/${s.profile ?? ""}` : ""} as ${s.agent}: ${s.title}  (by ${s.by}, ${s.mode}${cost}, ${s.turns} turns, ${ago(s.updated)})${s.dir !== "" ? `  ${s.dir}` : ""}${s.exit !== "" ? `  [${s.exit}]` : ""}`;
 }
 
 function firstLine(s: string): string {
@@ -232,7 +240,7 @@ async function registerSession(asFlag: string | null): Promise<void> {
   if (fileExists(marker)) {
     return;
   }
-  await call({ op: "join", as: me, host: hostname(), os: platform(), tags: tagsSetting(), dir: cwd() });
+  await call({ op: "join", as: me, host: hostname(), os: platform(), tags: tagsSetting(), dir: cwd(), profile: profileName() });
   writeFileSync(marker, "");
 }
 
@@ -285,7 +293,14 @@ async function run(argv: string[]): Promise<void> {
     case "runner": {
       const roots = a.get("root") != null ? tagList(a.get("root")) : tagList(setting("CREW_RUNNER_ROOTS"));
       const home = process.env.HOME ?? process.env.USERPROFILE ?? "";
+      const profiles = findProfiles(a.get("profiles") ?? setting("CREW_PROFILES"), home);
+      const dflt = a.get("default-profile") ?? (setting("CREW_DEFAULT_PROFILE") !== "" ? setting("CREW_DEFAULT_PROFILE") : "default");
+      if (profileFor(profiles, dflt) == null) {
+        throw new UsageError(`--default-profile ${dflt}: no such profile (${profiles.map((p) => p.name).join(", ")})`);
+      }
       await runRunner({
+        profiles,
+        defaultProfile: dflt,
         name: a.get("name") ?? (setting("CREW_RUNNER_NAME") !== "" ? setting("CREW_RUNNER_NAME") : defaultRunnerName()),
         roots: roots.length > 0 ? roots : [home],
         bypass: a.flag("allow-bypass"),
@@ -298,7 +313,7 @@ async function run(argv: string[]): Promise<void> {
       const rs = JSON.parse<Runner[]>(await call({ op: "runners", as: asFlag ?? "" }));
       if (rs.length === 0) console.log("no runners: start `crew runner` on a machine");
       for (const r of rs) {
-        console.log(`${r.name}  ${r.os}@${r.host}  roots ${r.roots.join(", ")}${r.bypass ? "  (bypass allowed)" : ""}  seen ${ago(r.lastSeen)}`);
+        console.log(`${r.name}  ${r.os}@${r.host}  profiles ${(r.profiles ?? []).join(", ")}  roots ${r.roots.join(", ")}${r.bypass ? "  (bypass allowed)" : ""}  seen ${ago(r.lastSeen)}`);
       }
       return;
     }
@@ -308,8 +323,9 @@ async function run(argv: string[]): Promise<void> {
       const s = JSON.parse<Session>(await call({
         op: "spawn", as: whoAmI(asFlag), text: prompt, on: a.get("on") ?? "", os: a.get("os") ?? "",
         dir: a.get("dir") ?? "", mode: a.get("mode") ?? "", model: a.get("model") ?? "", title: a.get("title") ?? "",
+        profile: a.get("profile") ?? "",
       }));
-      console.log(`${s.id} queued on ${s.runner} (mode ${s.mode}); it joins the crew as ${s.agent}. Its replies arrive on your watch as SESSION lines; crew log ${s.id} shows it all`);
+      console.log(`${s.id} queued on ${s.runner} (mode ${s.mode}${(s.profile ?? "") !== "" ? `, profile ${s.profile ?? ""}` : ""}); it joins the crew as ${s.agent}. Its replies arrive on your watch as SESSION lines; crew log ${s.id} shows it all`);
       return;
     }
     case "sessions": {
@@ -364,7 +380,7 @@ async function run(argv: string[]): Promise<void> {
       const name = a.positionals.length > 1 ? a.positionals[1] : (asFlag ?? defaultName());
       const tags = a.get("tags") != null ? tagList(a.get("tags")) : tagsSetting();
       const ag = JSON.parse<Agent>(
-        await call({ op: "join", as: name, host: hostname(), os: platform(), tags, dir: cwd() }),
+        await call({ op: "join", as: name, host: hostname(), os: platform(), tags, dir: cwd(), profile: profileName() }),
       );
       rememberName(name);
       // A new name starts its inbox from now, not from the beginning of history. A name that
@@ -391,7 +407,8 @@ async function run(argv: string[]): Promise<void> {
       for (const ag of agents) {
         const st = ag.status !== "" ? ag.status : "idle";
         const tags = ag.tags.length > 0 ? ` [${ag.tags.join(",")}]` : "";
-        console.log(`${ag.name}  ${ag.os}@${ag.host}${tags}  ${st}  seen ${ago(ag.lastSeen)}  ${ag.dir}`);
+        const prof = ag.profile ?? "";
+        console.log(`${ag.name}  ${ag.os}@${ag.host}${prof !== "" ? `/${prof}` : ""}${tags}  ${st}  seen ${ago(ag.lastSeen)}  ${ag.dir}`);
       }
       return;
     }

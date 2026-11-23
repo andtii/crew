@@ -145,6 +145,20 @@ export function parseFrame(line: string): Frame {
     }
     return f;
   }
+  if (type === "rate_limit_event") {
+    // A subscription's usage window: "rejected" means this profile can't go on until it resets.
+    const info = v.get("rate_limit_info");
+    const status = str(info, "status");
+    if (status === "rejected" || status === "allowed_warning") {
+      const resets = info == null ? 0.0 : (info.get("resetsAt")?.asNumber() ?? 0.0);
+      const when = resets > 0.0 ? `, resets ${new Date(resets * 1000.0).toISOString()}` : "";
+      const which = str(info, "rateLimitType");
+      f.lines.push(status === "rejected"
+        ? { kind: "limit", text: `usage limit reached (${which !== "" ? which : "subscription"}${when})` }
+        : { kind: "system", text: `close to the usage limit (${which}${when})` });
+    }
+    return f;
+  }
   if (type === "result") {
     f.turnEnded = true;
     f.claudeId = str(v, "session_id");

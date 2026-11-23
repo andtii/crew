@@ -86,3 +86,4 @@ textarea { resize: vertical; }
 .ln-tool .ln-text, .ln-tool-result .ln-text, .ln-system .ln-text { color: var(--dim); }
 .ln-tool-error .ln-text, .ln-error .ln-text { color: var(--bad); }
 .ln-result .ln-text { color: var(--ok); }
+.ln-limit .ln-text { color: var(--warn); font-weight: 600; }
