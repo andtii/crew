@@ -1,6 +1,7 @@
 # Builds crew for every platform and publishes a GitHub release with the binaries and the
-# dashboard, on a version tag (git tag v0.2.0 && git push origin v0.2.0) or by hand (Actions >
-# release > Run workflow, which makes a prerelease named after the commit).
+# dashboard: on a version tag (git tag v0.2.0 && git push origin v0.2.0), or by hand (Actions >
+# release > Run workflow) with a version, which tags the commit v<version> and releases it; by
+# hand without a version it makes a prerelease named after the commit.
 #
 # Assets are named crew-<os>-<uname -m>, the names a hub serves at /dl/ and the cloud setup
 # script asks for: crew-linux-x86_64, crew-linux-aarch64, crew-darwin-arm64, crew-darwin-x86_64,
@@ -11,6 +12,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, e.g. 0.1.0 (tags the commit v0.1.0); empty: a prerelease named after the commit"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -105,9 +111,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
         run: |
           if [ "${GITHUB_REF_TYPE}" = tag ]; then
             tag="${GITHUB_REF_NAME}"
+            gh release create "$tag" dist/* --title "crew $tag" --generate-notes --target "$GITHUB_SHA"
+          elif [ -n "$VERSION" ]; then
+            tag="v${VERSION#v}"
+            # Creates the tag on this commit too.
             gh release create "$tag" dist/* --title "crew $tag" --generate-notes --target "$GITHUB_SHA"
           else
             tag="build-${GITHUB_SHA::7}"
