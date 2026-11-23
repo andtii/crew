@@ -147,6 +147,24 @@ crew kill s1                                   # now: its whole process tree
 - The runner finds `claude` on `PATH` (`--claude <path>` or `CREW_CLAUDE` otherwise; the install
   script records it, since launchd and systemd don't see your shell's `PATH`).
 
+### Room on the machines
+
+Every runner samples its machine every 30 s and reports it: CPU (load and busy %), memory,
+disk where its sessions work, and how much memory its sessions take (their whole process trees).
+From that it estimates how many more sessions fit: the memory left after a reserve (10%, at
+least 1 GiB) over what a session takes there (700 MiB until it has measured one), and half a
+core of free CPU each, capped by `crew runner --max-sessions <n>` (or `CREW_MAX_SESSIONS`).
+
+```sh
+crew machines
+#  mac  darwin@mac.local: 10 cores, load 3.2, cpu 31% · mem 9.9G free of 32G · disk 120G free · 3 session(s) (1.8G) of max 8 · room ~5
+```
+
+`crew spawn` refuses a machine with no room (`--force` overrides) and `--profile any` skips it,
+so a coordinator spreads work where it fits. Linux reads `/proc`; macOS asks `sysctl`,
+`memory_pressure` and `ps`; Windows asks CIM through PowerShell. The dashboard shows a bar per
+reading.
+
 ### Several subscriptions on one machine: profiles
 
 Claude Code keeps a login per config directory (`CLAUDE_CONFIG_DIR`), so one machine can hold
@@ -238,6 +256,42 @@ crew handoff --brief-file notes.md --profile any     # or --profile <name>, --on
 - The successor reports to whoever started the first coordinator (the operator, usually), so you
   hear from each one in turn.
 
+## Alerts
+
+The hub looks at the crew every 30 seconds and tells you what needs a person, once:
+
+| Alert | When |
+|---|---|
+| runner down | a runner hasn't reported for 2 minutes (critical when sessions were on it) |
+| low memory / disk, overloaded | under 10% (5%: critical) memory free, under 5% disk, load over 1.5 per core; held for two looks |
+| usage | a profile at 90% of a window; hit its limit (critical with sessions on it); logged out after use |
+| no capacity | every profile is limited, logged out, full or down while work is running: a coordinator can't hand over |
+| stuck | a session working with no output for 20 minutes |
+| failed / lost | a session failed or its runner lost it (for an hour) |
+| orphans | a coordinator ended without handing over, leaving sessions that report to nobody (critical) |
+| waits for you | a session you started finished its turn 30 minutes ago (info) |
+
+- **One alert per thing.** It is keyed by the runner, profile or session, so a condition that lasts
+  hours is one alert, updated in place. It notifies when it starts and again only if it gets
+  worse; it resolves by itself when the condition clears, and a resolved critical one says so.
+  A condition that clears and comes back within 30 minutes reopens quietly. `crew alerts ack <id>`
+  silences one until it resolves or gets worse.
+- **Batched.** What one look finds goes out as one message.
+- **Where they go:** the dashboard's alert bar (with Ack) and, with "Notify me", browser
+  notifications; `crew alerts` (`--all` for resolved ones); `ALERT` lines on
+  `crew watch --as operator`; and webhooks, set on the hub:
+
+```sh
+CREW_ALERT_WEBHOOK=https://ntfy.sh/<your-topic>,https://hooks.slack.com/services/... crew hub
+CREW_ALERT_MIN=warning      # info | warning (default) | critical
+crew alerts test            # a test message through them
+```
+
+Slack and Discord webhooks get their own message format, ntfy (ntfy.sh or your own; good for
+phone push) gets a title, a priority by severity and a link to the dashboard, anything else a
+JSON body with the alerts. Agents don't receive alerts: they have their own lines (`USAGE LOW`,
+`SESSION ...`).
+
 ## Reaching the hub from anywhere: Cloudflare Tunnel
 
 With a tunnel, anyone who has `CREW_TOKEN` can start sessions on your runners, so the hub refuses
@@ -277,7 +331,7 @@ makes it `chmod 600`); `./install.sh --run-hub --tunnel quick --token <secret>` 
 `crew help` has them all: `join`, `leave`, `who`, `status`, `post`, `tasks`, `show`, `claim`,
 `note`, `done`, `fail`, `unclaim`, `cancel`, `assign`, `wait`, `send`, `inbox`, `watch`, `hub`,
 `runner`, `runners`, `spawn`, `sessions`, `log`, `say`, `interrupt`, `stop`, `kill`, `profile`,
-`profiles`, `usage`, `handoff`.
+`profiles`, `usage`, `handoff`, `machines`, `alerts`.
 
 ## Develop
 

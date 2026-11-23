@@ -157,7 +157,17 @@ export type ProfileRow = {
   used: f64; // its fullest window, 0..1 (-1 unknown)
   plan: string; // pro, max, team, ... when Claude Code says
   usageNote: string; // why there are no numbers, when so
+  room: i64; // about how many more sessions its machine fits (-1 unknown)
 };
+
+// How many more sessions runner `r`'s machine fits, from a sample under two minutes old; -1 unknown.
+export function roomOf(r: Runner, now: i64): i64 {
+  const m = r.machine;
+  if (m == null || now - m.at > 120000) {
+    return -1;
+  }
+  return m.room;
+}
 
 // The fullest of a profile's windows that haven't reset yet, or -1.
 export function usedOf(usage: UsageWindow[], now: i64): f64 {
@@ -323,6 +333,7 @@ export function profileRows(st: Store, now: i64): ProfileRow[] {
         account: p.account, state: stateOf(r, p, now), limitedUntil: p.limitedUntil, limit: p.limit,
         running: runningOn(st, r.name, p.name), usage: p.usage ?? [], usageAt: p.usageAt ?? 0,
         used: usedOf(p.usage ?? [], now), plan: p.plan ?? "", usageNote: p.usageNote ?? "",
+        room: roomOf(r, now),
       });
     }
   }
@@ -343,9 +354,10 @@ function load(p: ProfileRow): f64 {
 // runners that --on and --os allow.
 function pickAny(st: Store, on: string | null, os: string | null, now: i64, avoid: string = ""): ProfileRow {
   const rows = profileRows(st, now).filter((p) => (on == null || p.runner === on) && (os == null || p.os === os) && `${p.runner}/${p.name}` !== avoid);
-  const ready = rows.filter((p) => p.state === "ready");
+  // Ready, on a machine with room (or not known to be full).
+  const ready = rows.filter((p) => p.state === "ready" && p.room !== 0);
   if (ready.length === 0) {
-    const why = rows.length === 0 ? "no runner offers a profile" : rows.map((p) => `${p.runner}/${p.name} ${p.state}${p.state === "limited" ? ` until ${untilText(p.limitedUntil)}` : ""}`).join(", ");
+    const why = rows.length === 0 ? "no runner offers a profile" : rows.map((p) => `${p.runner}/${p.name} ${p.state === "ready" && p.room === 0 ? "machine full" : p.state}${p.state === "limited" ? ` until ${untilText(p.limitedUntil)}` : ""}`).join(", ");
     throw new CrewError(409, `no profile is ready (${why})`);
   }
   let best = ready[0];
@@ -375,7 +387,7 @@ function pickRunner(st: Store, on: string | null, os: string | null, now: i64, p
   return live[0];
 }
 
-export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64, asked: string = ""): Session {
+export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64, asked: string = "", force: bool = false): Session {
   let profile = asked;
   let target = on;
   if (asked === "any") {
@@ -384,6 +396,11 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
     target = pick.runner;
   }
   const r = pickRunner(st, target, os, now, profile);
+  if (!force && roomOf(r, now) === 0) {
+    const m = r.machine;
+    const mem = m != null && m.memTotal > 0 ? `, ${Math.round(((m.memTotal - m.memAvail) as f64) * 100.0 / (m.memTotal as f64))}% memory used` : "";
+    throw new CrewError(409, `${r.name} has no room for another session (${m != null ? m.sessions : 0} running${mem}); crew machines shows the others, or --force`);
+  }
   // "" runs under the runner's default profile; it says which that is when the session starts.
   const offered = r.profiles ?? [];
   if (profile !== "" && !offered.includes(profile)) {

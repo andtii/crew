@@ -19,7 +19,9 @@ param(
     [string]$Roots = "",
     [switch]$AllowBypass,
     [string]$Profiles = "",
-    [string]$DefaultProfile = ""
+    [string]$DefaultProfile = "",
+    [string]$AlertWebhook = "",
+    [string]$MaxSessions = ""
 )
 $ErrorActionPreference = "Stop"
 $repo = $PSScriptRoot
@@ -56,6 +58,8 @@ if ($Token -ne "") { Set-CrewSetting "CREW_TOKEN" $Token }
 if ($Roots -ne "") { Set-CrewSetting "CREW_RUNNER_ROOTS" $Roots }
 if ($Profiles -ne "") { Set-CrewSetting "CREW_PROFILES" ($Profiles -replace "\\", "/") }
 if ($DefaultProfile -ne "") { Set-CrewSetting "CREW_DEFAULT_PROFILE" $DefaultProfile }
+if ($AlertWebhook -ne "") { Set-CrewSetting "CREW_ALERT_WEBHOOK" $AlertWebhook }
+if ($MaxSessions -ne "") { Set-CrewSetting "CREW_MAX_SESSIONS" $MaxSessions }
 if ($Tunnel -ne "" -and -not ($lines | Where-Object { $_ -match "^export CREW_TOKEN=." })) {
     throw "-Tunnel puts the hub on the internet: pass -Token <secret> too"
 }

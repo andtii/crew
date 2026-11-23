@@ -1,0 +1,317 @@
+// Alerts for the person running the crew: what needs a human, said once. Every 30 s the hub
+// looks at the crew; each condition has a key (one machine, profile or session), so it is one
+// alert however long it lasts. It notifies when it starts and when it gets worse, resolves by
+// itself when the condition clears (a critical one says so), stays quiet once acknowledged, and a
+// condition that comes back within 30 minutes reopens its alert without notifying again. Machine
+// readings must hold for two looks in a row, so a spike is not an alert.
+
+import { Store, Alert, Session, Runner, OPERATOR } from "./store";
+import { ended, usedOf, roomOf } from "./fleet";
+
+type Cond = { key: string; severity: string; title: string; text: string; sustain: bool };
+
+export type Notice = { alert: Alert; kind: string }; // kind: new | worse | resolved
+
+const MIN: i64 = 60000;
+
+export function rank(severity: string): i64 {
+  return severity === "critical" ? 3 : severity === "warning" ? 2 : 1;
+}
+
+function pct(x: f64): string {
+  return `${Math.round(x * 100.0)}%`;
+}
+
+function hours(ms: i64): string {
+  return ms >= 3600000 ? `${ms / 3600000}h` : `${ms / MIN}m`;
+}
+
+function machineConds(r: Runner, now: i64, out: Cond[]): void {
+  const m = r.machine;
+  if (m == null || now - m.at > 2 * MIN) {
+    return;
+  }
+  if (m.memTotal > 0 && m.memAvail >= 0) {
+    const free = (m.memAvail as f64) / (m.memTotal as f64);
+    if (free < 0.1) {
+      out.push({
+        key: `mem:${r.name}`, severity: free < 0.05 ? "critical" : "warning", sustain: true,
+        title: `${r.name} is low on memory`,
+        text: `${pct(free)} free (${m.sessions} session(s) there). Stop or move a session, or cap it: crew runner --max-sessions.`,
+      });
+    }
+  }
+  if (m.diskTotal > 0 && m.diskAvail >= 0 && (m.diskAvail as f64) / (m.diskTotal as f64) < 0.05) {
+    out.push({
+      key: `disk:${r.name}`, severity: "warning", sustain: true, title: `${r.name} is low on disk`,
+      text: `${pct((m.diskAvail as f64) / (m.diskTotal as f64))} free where its sessions work.`,
+    });
+  }
+  const cores = m.cores > 0 ? (m.cores as f64) : 1.0;
+  const busy = m.load1 >= 0.0 ? m.load1 / cores : m.cpu;
+  if (busy > 1.5 || (m.load1 < 0.0 && m.cpu > 0.95)) {
+    out.push({
+      key: `cpu:${r.name}`, severity: "warning", sustain: true, title: `${r.name} is overloaded`,
+      text: `${m.load1 >= 0.0 ? `load ${Math.round(m.load1 * 10.0) / 10.0} on ${m.cores} cores` : `CPU ${pct(m.cpu)}`} with ${m.sessions} session(s): they will be slow.`,
+    });
+  }
+}
+
+// What is wrong right now.
+export function conditions(st: Store, now: i64): Cond[] {
+  const out: Cond[] = [];
+  for (const r of st.runners) {
+    const mine = st.sessions.filter((s) => s.runner === r.name && !ended(s));
+    const away = now - r.lastSeen;
+    if (away > 2 * MIN && away < 24 * 60 * MIN) {
+      out.push({
+        key: `runner:${r.name}`, severity: mine.length > 0 ? "critical" : "warning", sustain: false,
+        title: `runner ${r.name} is down`,
+        text: `not heard from for ${hours(away)}${mine.length > 0 ? `; ${mine.length} session(s) there may be lost: ${mine.map((s) => s.id).join(", ")}` : ""}. Is the machine asleep or offline?`,
+      });
+      continue;
+    }
+    machineConds(r, now, out);
+    for (const p of r.profileInfo ?? []) {
+      const on = mine.filter((s) => (s.profile ?? "") === p.name).length;
+      if (p.limitedUntil > now) {
+        out.push({
+          key: `limit:${r.name}/${p.name}`, severity: on > 0 ? "critical" : "warning", sustain: false,
+          title: `profile ${p.name} on ${r.name} hit its usage limit`,
+          text: `${p.limit}; resets in ${hours(p.limitedUntil - now)}.${on > 0 ? ` ${on} session(s) on it are stalled: hand them over or wait.` : ""}`,
+        });
+        continue;
+      }
+      const used = usedOf(p.usage ?? [], now);
+      if (used >= 0.9) {
+        out.push({
+          key: `usage:${r.name}/${p.name}`, severity: "warning", sustain: false,
+          title: `profile ${p.name} on ${r.name} is at ${pct(used)}`,
+          text: `${(p.usage ?? []).filter((w) => w.utilization >= 0.9).map((w) => `${w.window} ${pct(w.utilization)}${w.resetsAt > now ? ` (resets in ${hours(w.resetsAt - now)})` : ""}`).join(", ")}. ${on > 0 ? `${on} session(s) run on it.` : ""}`,
+        });
+      }
+      if (!p.loggedIn && (p.usageAt ?? 0) > 0) {
+        out.push({
+          key: `login:${r.name}/${p.name}`, severity: "warning", sustain: false,
+          title: `profile ${p.name} on ${r.name} is logged out`,
+          text: `it was in use; log it in again there (CLAUDE_CONFIG_DIR=<its dir> claude, /login).`,
+        });
+      }
+    }
+  }
+  // Work going on and nowhere to start more: every profile limited, logged out, down or full.
+  const working = st.sessions.filter((s) => !ended(s)).length;
+  let ready = 0;
+  let any = 0;
+  for (const r of st.runners) {
+    for (const p of r.profileInfo ?? []) {
+      any++;
+      if (now - r.lastSeen < 2 * MIN && p.loggedIn && p.limitedUntil <= now && roomOf(r, now) !== 0) {
+        ready++;
+      }
+    }
+  }
+  if (any > 0 && ready === 0 && working > 0) {
+    out.push({
+      key: "capacity", severity: "critical", sustain: false, title: "no profile can take more work",
+      text: `every profile is at its limit, logged out, on a full machine or a runner that is down, and ${working} session(s) are running. A coordinator that must hand over can't.`,
+    });
+  }
+  for (const s of st.sessions) {
+    if (s.status === "working" && now - s.updated > 20 * MIN) {
+      out.push({
+        key: `stuck:${s.id}`, severity: "warning", sustain: false, title: `${s.id} has been quiet for ${hours(now - s.updated)}`,
+        text: `${s.agent} on ${s.runner} is working but has said nothing: ${s.title}. crew log ${s.id}; crew interrupt / kill ${s.id}.`,
+      });
+    }
+    if ((s.status === "failed" || s.status === "lost") && now - s.updated < 60 * MIN) {
+      out.push({
+        key: `ended:${s.id}`, severity: "warning", sustain: false, title: `${s.id} ${s.status}`,
+        text: `${s.agent} (${s.title}): ${s.exit !== "" ? s.exit : s.status}. ${s.claudeId !== "" ? `crew say ${s.id} ... resumes it.` : ""}`,
+      });
+    }
+    if (s.status === "idle" && s.by === OPERATOR && now - s.updated > 30 * MIN && now - s.updated < 24 * 60 * MIN) {
+      out.push({
+        key: `waiting:${s.id}`, severity: "info", sustain: false, title: `${s.id} waits for you`,
+        text: `${s.agent} finished its turn ${hours(now - s.updated)} ago: ${s.title}. crew log ${s.id}; crew say ${s.id} ...`,
+      });
+    }
+  }
+  // A coordinator that ended without handing over leaves its sessions with nobody to hear them.
+  const owners: string[] = [];
+  for (const s of st.sessions) {
+    if (!ended(s) && s.by !== OPERATOR && !owners.includes(s.by)) {
+      owners.push(s.by.clone());
+    }
+  }
+  for (const o of owners) {
+    const boss = st.sessions.find((x) => x.agent === o);
+    if (boss != null && ended(boss)) {
+      const orphans = st.sessions.filter((s) => s.by === o && !ended(s)).map((s) => s.id);
+      out.push({
+        key: `orphans:${o}`, severity: "critical", sustain: false, title: `${o} ended and left ${orphans.length} session(s) behind`,
+        text: `${orphans.join(", ")} report to nobody now (${boss.id} ${boss.status}${boss.exit !== "" ? `: ${boss.exit}` : ""}). Resume it (crew say ${boss.id} ...), or start a coordinator and give them to it.`,
+      });
+    }
+  }
+  return out;
+}
+
+function alerts(st: Store): Alert[] {
+  return st.s.alerts ?? [];
+}
+
+// Looks at the crew once: opens, worsens and resolves alerts. Returns what to tell a person.
+export function evaluate(st: Store, now: i64): Notice[] {
+  const conds = conditions(st, now);
+  const list = alerts(st);
+  const notices: Notice[] = [];
+  const keys: string[] = [];
+  for (const c of conds) {
+    keys.push(c.key);
+    const open = list.find((a) => a.key === c.key && a.resolvedAt === 0);
+    if (open != null) {
+      open.lastAt = now;
+      open.count++;
+      open.text = c.text;
+      open.title = c.title;
+      if (rank(c.severity) > rank(open.severity)) {
+        open.severity = c.severity;
+        open.acked = false;
+        notices.push({ alert: open, kind: "worse" });
+      } else {
+        open.severity = c.severity;
+      }
+      continue;
+    }
+    // A machine reading counts once it held for two looks in a row.
+    if (c.sustain && !st.sustained.includes(c.key)) {
+      continue;
+    }
+    const recent = list.find((a) => a.key === c.key && a.resolvedAt > 0 && now - a.resolvedAt < 30 * MIN);
+    if (recent != null) {
+      // It flapped: reopen quietly, unless it came back worse.
+      const worse = rank(c.severity) > rank(recent.severity);
+      recent.resolvedAt = 0;
+      recent.lastAt = now;
+      recent.count++;
+      recent.text = c.text;
+      recent.title = c.title;
+      recent.severity = c.severity;
+      if (worse) {
+        recent.acked = false;
+        notices.push({ alert: recent, kind: "worse" });
+      }
+      continue;
+    }
+    const id = st.s.nextAlert ?? 1;
+    st.s.nextAlert = id + 1;
+    const a: Alert = {
+      id, key: c.key, severity: c.severity, title: c.title, text: c.text, firstAt: now, lastAt: now,
+      resolvedAt: 0, acked: false, count: 1,
+    };
+    list.push(a);
+    notices.push({ alert: a, kind: "new" });
+  }
+  for (const a of list) {
+    if (a.resolvedAt === 0 && !keys.includes(a.key)) {
+      a.resolvedAt = now;
+      notices.push({ alert: a, kind: "resolved" });
+    }
+  }
+  st.sustained = keys;
+  // Keep a week of history, at most 200.
+  let kept = list.filter((a) => a.resolvedAt === 0 || now - a.resolvedAt < 7 * 24 * 60 * MIN);
+  if (kept.length > 200) {
+    kept = kept.slice(kept.length - 200);
+  }
+  st.s.alerts = kept;
+  for (const n of notices) {
+    const kind = n.kind === "resolved" ? "alert.resolved" : "alert";
+    st.emit(now, kind, "crew", OPERATOR, 0, `[${n.alert.severity}] ${n.kind === "resolved" ? "resolved: " : ""}${n.alert.title}${n.kind === "resolved" ? "" : `: ${n.alert.text}`}`);
+  }
+  if (notices.length > 0) {
+    st.dirty = true;
+  }
+  return notices;
+}
+
+// Which notices are pushed: new or worse ones at `min` severity or above, not acknowledged; and
+// the resolution of a critical one.
+export function worthPushing(n: Notice, min: string): bool {
+  if (n.kind === "resolved") {
+    return n.alert.severity === "critical";
+  }
+  return !n.alert.acked && rank(n.alert.severity) >= rank(min);
+}
+
+export function ack(st: Store, id: i64): Alert | null {
+  const a = alerts(st).find((x) => x.id === id) ?? null;
+  if (a != null) {
+    a.acked = true;
+    st.dirty = true;
+  }
+  return a;
+}
+
+function icon(n: Notice): string {
+  return n.kind === "resolved" ? "✅" : n.alert.severity === "critical" ? "🚨" : n.alert.severity === "warning" ? "⚠️" : "ℹ️";
+}
+
+// One message for a batch: a title line and one line per alert.
+export function render(ns: Notice[], link: string): string[] {
+  const head = ns.length === 1
+    ? `${icon(ns[0])} crew: ${ns[0].kind === "resolved" ? "resolved: " : ""}${ns[0].alert.title}`
+    : `crew: ${ns.length} alerts`;
+  const lines = ns.map((n) => `${icon(n)} ${n.kind === "resolved" ? "resolved: " : n.kind === "worse" ? "worse: " : ""}${n.alert.title}${n.kind === "resolved" ? "" : ` — ${n.alert.text}`}`);
+  if (link !== "") {
+    lines.push(link);
+  }
+  return [head, lines.join("\n")];
+}
+
+type SlackBody = { text: string };
+type DiscordBody = { content: string };
+type GenericAlert = { id: i64; key: string; severity: string; title: string; text: string; kind: string };
+type GenericBody = { source: string; title: string; text: string; alerts: GenericAlert[] };
+
+// Posts the batch to each webhook, shaped for what it is: Slack, Discord, ntfy, else plain JSON.
+export async function push(urls: string[], ns: Notice[], link: string): Promise<string[]> {
+  const msg = render(ns, link);
+  const top = ns.map((n) => rank(n.alert.severity)).reduce((a, b) => (a > b ? a : b), 1);
+  const errors: string[] = [];
+  for (const url of urls) {
+    try {
+      let res: Response | null = null;
+      if (url.includes("hooks.slack.com")) {
+        const b: SlackBody = { text: `*${msg[0]}*\n${msg[1]}` };
+        res = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) });
+      } else if (url.includes("discord.com/api/webhooks") || url.includes("discordapp.com/api/webhooks")) {
+        const b: DiscordBody = { content: `**${msg[0]}**\n${msg[1]}`.slice(0, 1900) };
+        res = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) });
+      } else if (url.includes("ntfy")) {
+        const headers: Record<string, string> = {
+          "Title": msg[0].replace(/[^\x20-\x7e]/g, "").trim(),
+          "Priority": top >= 3 ? "5" : top === 2 ? "4" : "3",
+          "Tags": top >= 3 ? "rotating_light" : top === 2 ? "warning" : "information_source",
+        };
+        if (link !== "") {
+          headers["Click"] = link;
+        }
+        res = await fetch(url, { method: "POST", headers, body: msg[1] });
+      } else {
+        const b: GenericBody = {
+          source: "crew", title: msg[0], text: msg[1],
+          alerts: ns.map((n) => ({ id: n.alert.id, key: n.alert.key, severity: n.alert.severity, title: n.alert.title, text: n.alert.text, kind: n.kind })),
+        };
+        res = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) });
+      }
+      if (res != null && (res.status < 200 || res.status >= 300)) {
+        errors.push(`${url.split("?")[0]}: HTTP ${res.status}`);
+      }
+    } catch (e) {
+      errors.push(`${url.split("?")[0]}: ${e.message}`);
+    }
+  }
+  return errors;
+}

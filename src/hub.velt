@@ -7,10 +7,12 @@ import { existsSync, readFileSync, writeFile, rename, mkdirSync, removeSync } fr
 import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe } from "./github";
-import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow } from "./store";
-import { LineIn, profileRows, applyUsage, probeUsage, ownProfile, kill, handoff, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session } from "./fleet";
+import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow, MachineStats } from "./store";
+import { LineIn, runner, profileRows, applyUsage, probeUsage, ownProfile, kill, handoff, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session } from "./fleet";
 import { say } from "./log";
 import { runTunnel } from "./tunnel";
+import { evaluate, worthPushing, push, ack, Notice } from "./alerts";
+import { setting } from "./client";
 
 export { say } from "./log";
 
@@ -51,6 +53,8 @@ export type Rpc = {
   usage?: UsageWindow[];
   plan?: string;
   keep?: bool;
+  machine?: MachineStats;
+  force?: bool;
 };
 
 type Reply = { status: number; body: string };
@@ -136,6 +140,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
         runners: st.runners,
         sessions: st.sessions.map((x) => summary(x)),
         profiles: profileRows(st, now),
+        alerts: (st.s.alerts ?? []).filter((x) => x.resolvedAt === 0 || now - x.resolvedAt < 3600000),
         publicUrl: st.publicUrl,
       });
     }
@@ -143,6 +148,25 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
       return ok(st.runners);
     case "profiles":
       return ok(profileRows(st, now));
+    case "runner-stats": {
+      const rn = runner(st, need(r.as, "runner name"));
+      if (rn != null && r.machine != null) {
+        rn.machine = r.machine;
+        rn.lastSeen = now;
+      }
+      return ok({ ok: true });
+    }
+    case "alerts": {
+      const all = r.all ?? false;
+      return ok((st.s.alerts ?? []).filter((x) => all || x.resolvedAt === 0));
+    }
+    case "alert-ack": {
+      const a = ack(st, needId(r));
+      if (a == null) {
+        throw new CrewError(404, `no alert ${r.id ?? 0} (crew alerts lists them)`);
+      }
+      return ok(a);
+    }
     case "usage":
       return ok(ownProfile(st, need(r.as, "name"), now));
     case "kill":
@@ -158,7 +182,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
     case "runner-join":
       return ok(runnerJoin(st, need(r.as, "runner name"), r.host ?? "", r.os ?? "", r.roots ?? [], r.bypass ?? false, r.ids ?? [], now, r.profiles ?? [], r.profileInfo ?? []));
     case "spawn":
-      return ok(summary(spawnSession(st, need(r.as, "name"), orNull(r.on), orNull(r.os), r.dir ?? "", r.text ?? "", r.mode ?? "", r.model ?? "", r.title ?? "", now, r.profile ?? "")));
+      return ok(summary(spawnSession(st, need(r.as, "name"), orNull(r.on), orNull(r.os), r.dir ?? "", r.text ?? "", r.mode ?? "", r.model ?? "", r.title ?? "", now, r.profile ?? "", r.force ?? false)));
     case "sessions": {
       const all = r.all ?? false;
       return ok(st.sessions.filter((x) => all || !["exited", "failed", "lost"].includes(x.status)).map((x) => summary(x)));
@@ -260,7 +284,7 @@ async function saver(store: shared<Mutex<Store>>, path: string, logPath: string)
 }
 
 // The RPCs that only read: they don't make the saver write the state.
-const READS = ["who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage"];
+const READS = ["who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts"];
 
 // The longest a long poll waits: a client asking for more gets an empty answer after this.
 const MAX_WAIT_S: i64 = 60;
@@ -329,6 +353,20 @@ export async function startHub(port: number, dataPath: string, token: string, gh
       r = JSON.parse<Rpc>(await req.text());
     } catch (e) {
       return new Response(JSON.stringify({ error: `bad request: ${e.message}` }), { status: 400 });
+    }
+    if (r.op === "alert-test") {
+      // A test message through the configured webhooks, to see that they arrive.
+      const urls = setting("CREW_ALERT_WEBHOOK").split(",").map((u) => u.trim()).filter((u) => u !== "");
+      if (urls.length === 0) {
+        return jsonResponse(`{"error":"no CREW_ALERT_WEBHOOK set on the hub"}`, 400);
+      }
+      const n: Notice = {
+        kind: "new",
+        alert: { id: 0, key: "test", severity: "warning", title: "test alert", text: "crew alerts reach you here.", firstAt: nowMs(), lastAt: nowMs(), resolvedAt: 0, acked: false, count: 1 },
+      };
+      const link: string = store.with((s) => s.publicUrl);
+      const errors = await push(urls, [n], link);
+      return jsonResponse(JSON.stringify({ sent: urls.length - errors.length, errors }), errors.length > 0 ? 502 : 200);
     }
     if (r.op === "runner-poll") {
       // A runner's long poll: its commands as soon as there are any, or [] after `wait` seconds.
@@ -402,11 +440,38 @@ export async function startHub(port: number, dataPath: string, token: string, gh
     return jsonResponse(reply.body, reply.status);
   });
   spawn(saver(store.clone(), dataPath, logPath));
+  spawn(watchdog(store.clone(), logPath));
   if (tunnel.mode !== "") {
     spawn(runTunnel(tunnel.mode, server.port, tunnel.publicUrl, store.clone(), logPath));
   }
   spawn(answerDiscovery(server.port, logPath));
   return server;
+}
+
+// Every 30 s: the alerts (alerts.velt). What is worth a person's attention goes to the webhooks
+// in CREW_ALERT_WEBHOOK (Slack, Discord, ntfy or any JSON endpoint; comma-separated), from
+// CREW_ALERT_MIN severity up (default warning), as one message per look. The dashboard and
+// `crew watch --as operator` get every alert as an event.
+async function watchdog(store: shared<Mutex<Store>>, logPath: string): Promise<void> {
+  await delay(20000); // runners report in first
+  while (true) {
+    const urls = setting("CREW_ALERT_WEBHOOK").split(",").map((u) => u.trim()).filter((u) => u !== "");
+    const minSetting = setting("CREW_ALERT_MIN");
+    const min = minSetting !== "" ? minSetting : "warning";
+    const out: Notice[] = store.with((s) => evaluate(s, nowMs()));
+    const link: string = store.with((s) => s.publicUrl);
+    const send = out.filter((n) => worthPushing(n, min));
+    for (const n of out) {
+      say(logPath, `alert ${n.kind}: [${n.alert.severity}] ${n.alert.title}`);
+    }
+    if (send.length > 0 && urls.length > 0) {
+      const errors = await push(urls, send, link);
+      for (const e of errors) {
+        say(logPath, `alert webhook failed: ${e}`);
+      }
+    }
+    await delay(30000);
+  }
 }
 
 // Replies "crew <port>" to every "crew?" datagram, so clients find the hub without configuration.

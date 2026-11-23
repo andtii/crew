@@ -39,6 +39,34 @@ export type CrewEvent = {
     text: string;
 };
 
+export type MachineStats = {
+    at: number;
+    cores: number;
+    load1: number;
+    cpu: number;
+    memTotal: number;
+    memAvail: number;
+    diskTotal: number;
+    diskAvail: number;
+    sessions: number;
+    sessionsRss: number;
+    room: number;
+    maxSessions: number;
+};
+
+export type Alert = {
+    id: number;
+    key: string;
+    severity: 'info' | 'warning' | 'critical';
+    title: string;
+    text: string;
+    firstAt: number;
+    lastAt: number;
+    resolvedAt: number;
+    acked: boolean;
+    count: number;
+};
+
 export type Runner = {
     name: string;
     host: string;
@@ -46,6 +74,7 @@ export type Runner = {
     roots: string[];
     bypass: boolean;
     profiles?: string[];
+    machine?: MachineStats;
     lastSeen: number;
 };
 
@@ -109,6 +138,7 @@ export type Snapshot = {
     runners: Runner[];
     sessions: Session[];
     profiles: ProfileRow[];
+    alerts: Alert[];
     publicUrl: string;
 };
 

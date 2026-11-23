@@ -1,0 +1,104 @@
+import { emptyState, Store, ProfileInfo, MachineStats } from "../src/store";
+import { runnerJoin, spawnSession, report, takeCommands, stop } from "../src/fleet";
+import { evaluate, worthPushing, ack, render } from "../src/alerts";
+import { meminfo, cpuTicks, dfBytes, treeRss, roomFor } from "../src/machine";
+
+const GB: i64 = 1073741824;
+
+function info(name: string): ProfileInfo {
+  return { name, note: "", account: "", loggedIn: true, limitedUntil: 0, limit: "" };
+}
+
+function machine(at: i64, memTotal: i64, memAvail: i64, load1: f64, sessions: i64): MachineStats {
+  return { at, cores: 8, load1, cpu: -1.0, memTotal, memAvail, diskTotal: 100 * GB, diskAvail: 50 * GB, sessions, sessionsRss: sessions * GB, room: -1, maxSessions: 0 };
+}
+
+export function test_machine_readings() {
+  assertEq(meminfo("MemTotal:       16318412 kB\nMemAvailable:    8000000 kB\n", "MemAvailable"), 8000000 * 1024);
+  const t = cpuTicks("cpu  100 0 50 800 50 0 0 0\ncpu0 1 2 3");
+  assertEq(t.total, 1000);
+  assertEq(t.idle, 850);
+  const d = dfBytes("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1000 400 600 40% /\n");
+  assertEq(d[1], 600 * 1024);
+  // pid ppid rss(kB): session 10 has children 11 and 12 (12's child 13); 20 is elsewhere.
+  const rss = treeRss("10 1 1000\n11 10 500\n12 10 200\n13 12 100\n20 1 9999\n", [10]);
+  assertEq(rss[0], 1800 * 1024);
+}
+
+// Room: memory over what a session takes here, CPU at half a core each, the cap.
+export function test_room() {
+  const m = machine(0, 32 * GB, 12 * GB, 2.0, 2);
+  // 12G free - 3.2G reserve = 8.8G over 1G each -> 8; CPU (8 - 2) / 0.5 = 12; -> 8
+  assertEq(roomFor(m, 2, 0), 8);
+  assertEq(roomFor(m, 2, 3), 1);
+  assertEq(roomFor(machine(0, 32 * GB, 2 * GB, 1.0, 2), 2, 0), 0);
+  assertEq(roomFor(machine(0, 32 * GB, 30 * GB, 7.8, 0), 0, 0), 0);
+}
+
+export function test_alerts_dedupe_sustain_worse_resolve() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("work")]);
+  const r = st.runners[0];
+  // Memory low: not on the first look (a spike), on the second; then once only.
+  r.machine = machine(0, 32 * GB, 3 * GB, 1.0, 3);
+  assertEq(evaluate(st, 1000).length, 0);
+  const n1 = evaluate(st, 2000);
+  assertEq(n1.length, 1);
+  assertEq(n1[0].alert.key, "mem:mac");
+  assertEq(n1[0].alert.severity, "warning");
+  assert(worthPushing(n1[0], "warning"));
+  assertEq(evaluate(st, 3000).length, 0);
+  // Worse: critical, notified again.
+  r.machine = machine(3000, 32 * GB, 1 * GB, 1.0, 3);
+  const n2 = evaluate(st, 4000);
+  assertEq(n2[0].kind, "worse");
+  assertEq(n2[0].alert.severity, "critical");
+  // Acknowledged: quiet.
+  ack(st, n2[0].alert.id);
+  assert(!worthPushing({ alert: n2[0].alert, kind: "new" }, "warning"));
+  // Cleared: resolved, and a critical resolution is pushed.
+  r.machine = machine(5000, 32 * GB, 20 * GB, 1.0, 3);
+  const n3 = evaluate(st, 6000);
+  assertEq(n3[0].kind, "resolved");
+  assert(worthPushing(n3[0], "warning"));
+  // Back within 30 min at the same level: reopened, not notified.
+  r.machine = machine(7000, 32 * GB, 1 * GB, 1.0, 3);
+  evaluate(st, 7000);
+  assertEq(evaluate(st, 8000).length, 0);
+  assertEq((st.s.alerts ?? []).filter((a) => a.resolvedAt === 0).length, 1);
+  // Every alert is an event for the operator, nobody else.
+  assert(st.eventsFor("operator", 0).filter((e) => e.kind === "alert").length >= 2);
+  assertEq(st.eventsFor("mac-s1", 0).filter((e) => e.kind.startsWith("alert")).length, 0);
+}
+
+export function test_alert_conditions() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("work")]);
+  const c = spawnSession(st, "operator", "mac", null, "", "coordinate", "", "", "", 0, "work");
+  report(st, "mac", c.id, [], "working", "cid", -1.0, "", "", 0, "work");
+  const w = spawnSession(st, c.agent, "mac", null, "", "work", "", "", "", 0, "work");
+  report(st, "mac", w.id, [], "working", "cid2", -1.0, "", "", 0, "work");
+  takeCommands(st, "mac");
+  st.runners[0].lastSeen = 25 * 60000;
+  st.runners[0].machine = machine(25 * 60000, 32 * GB, 20 * GB, 1.0, 2);
+  // Quiet for 25 minutes while working: stuck.
+  const keys = evaluate(st, 25 * 60000).map((n) => n.alert.key);
+  assert(keys.includes(`stuck:${c.id}`));
+  // The coordinator ends without handing over: its worker is orphaned (critical).
+  stop(st, "operator", c.id, 25 * 60000);
+  report(st, "mac", c.id, [], "exited", "", -1.0, "", "", 25 * 60000);
+  report(st, "mac", w.id, [{ kind: "assistant", text: "busy" }], "", "", -1.0, "", "", 25 * 60000);
+  const n = evaluate(st, 25 * 60000 + 1000);
+  const orphan = n.find((x) => x.alert.key === `orphans:${c.agent}`);
+  assertEq(orphan?.alert.severity ?? "", "critical");
+  // The profile hits its limit with a session on it: critical, and no profile can take work.
+  st.runners[0].profileInfo = [{ name: "work", note: "", account: "", loggedIn: true, limitedUntil: 99 * 60000, limit: "usage limit reached (five_hour)" }];
+  const m = evaluate(st, 26 * 60000).map((x) => `${x.alert.key}:${x.alert.severity}`);
+  assert(m.includes("limit:mac/work:critical"));
+  assert(m.includes("capacity:critical"));
+  // The runner goes quiet: down, critical (a session is there).
+  const down = evaluate(st, 40 * 60000).find((x) => x.alert.key === "runner:mac");
+  assertEq(down?.alert.severity ?? "", "critical");
+  const msg = render(evaluate(st, 40 * 60000 + 1), "https://crew.example.com");
+  assertEq(msg.length, 2);
+}

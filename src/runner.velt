@@ -8,6 +8,7 @@ import { realpathSync, statSync, existsSync } from "velt/fs";
 import { delay } from "velt/time";
 import { call, hubUrl, slug } from "./client";
 import { Command, ProfileInfo, UsageWindow } from "./store";
+import { sample, CpuTicks } from "./machine";
 import { timeout } from "velt/task";
 import { Profile, ProfileFile, readProfileFile, findProfiles, pickDefault, profileFor, describe } from "./profiles";
 import { say } from "./log";
@@ -26,6 +27,7 @@ export type RunnerOptions = {
   defaultProfile: string; // --default-profile / CREW_DEFAULT_PROFILE; "" = the file's or "default"
   home: string;
   crewHome: string;
+  maxSessions: i64; // 0 = no cap
 };
 
 type Offer = { profiles: Profile[]; dflt: string; info: ProfileInfo[] };
@@ -408,6 +410,29 @@ async function probe(o: RunnerOptions, name: string, now: Offer): Promise<void> 
   }
 }
 
+// Every 30 s: the machine's CPU, memory and disk, and what its sessions use, to the hub.
+async function machineLoop(o: RunnerOptions, procs: Procs): Promise<void> {
+  let ticks: CpuTicks = { total: 0, idle: 0 };
+  const dir = o.roots.length > 0 ? o.roots[0].replace(/^~/, o.home) : o.home;
+  while (true) {
+    const pids: i64[] = procs.with((m) => {
+      const out: i64[] = [];
+      for (const c of m.values()) {
+        out.push(c.pid as i64);
+      }
+      return out;
+    });
+    try {
+      const s = await sample(pids, dir, o.maxSessions, ticks);
+      ticks = s.ticks;
+      await call({ op: "runner-stats", as: o.name, machine: s.stats });
+    } catch (e) {
+      // the hub is away; the next sample goes
+    }
+    await delay(30000);
+  }
+}
+
 // How often the runner checks its profiles' usage by itself (it costs nothing).
 const USAGE_EVERY_MS: i64 = 600000;
 
@@ -456,6 +481,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
   let failures = 0;
   let offered = "";
   let checked: i64 = 0;
+  spawn(machineLoop(o, procs.clone()));
   tell(o.log, `crew runner ${o.name}: sessions may start in ${o.roots.join(", ")}${o.bypass ? " (bypassPermissions allowed)" : ""}`);
   while (true) {
     try {

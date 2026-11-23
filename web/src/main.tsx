@@ -1,5 +1,5 @@
 import { defineApp, component, computed } from 'sigx';
-import { rpc, OPERATOR, MODES, ended, type Agent, type Task, type CrewEvent, type Snapshot, type Runner, type Session, type Line, type ProfileRow, type UsageWindow } from './api';
+import { rpc, OPERATOR, MODES, ended, type Agent, type Task, type CrewEvent, type Snapshot, type Runner, type Session, type Line, type ProfileRow, type UsageWindow, type Alert, type MachineStats } from './api';
 import './style.css';
 
 // ---------- helpers ----------
@@ -45,6 +45,8 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         runners: [] as Runner[],
         sessions: [] as Session[],
         profiles: [] as ProfileRow[],
+        alerts: [] as Alert[],
+        notify: false, // browser notifications for new alerts
         publicUrl: '',
         session: '', // session id shown in the transcript pane
     });
@@ -102,6 +104,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         st.runners = s.runners ?? [];
         st.sessions = s.sessions ?? [];
         st.profiles = s.profiles ?? [];
+        st.alerts = s.alerts ?? [];
         st.publicUrl = s.publicUrl ?? '';
         return s.last;
     }
@@ -115,12 +118,42 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                 st.connected = true;
                 st.error = '';
                 const p = await rpc<{ events: CrewEvent[]; last: number }>('feed', { since: last, wait: 25 });
-                if (p.events.length > 0) last = await refresh();
+                if (p.events.length > 0) {
+                    notifyAlerts(p.events);
+                    last = await refresh();
+                }
             } catch (e) {
                 st.connected = false;
                 st.error = (e as Error).message;
                 await new Promise((r) => setTimeout(r, 3000));
             }
+        }
+    }
+
+    // New alerts as browser notifications, when turned on (the page has to be open somewhere).
+    function notifyAlerts(evs: CrewEvent[]) {
+        if (!st.notify || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+        for (const e of evs) {
+            if (e.kind !== 'alert' && e.kind !== 'alert.resolved') continue;
+            try {
+                new Notification('crew', { body: e.text, tag: `crew-${e.seq}` });
+            } catch {
+                // not allowed here
+            }
+        }
+    }
+
+    async function toggleNotify() {
+        if (st.notify) {
+            st.notify = false;
+        } else if (typeof Notification !== 'undefined') {
+            const p = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+            st.notify = p === 'granted';
+        }
+        try {
+            localStorage.setItem('crew.notify', st.notify ? '1' : '');
+        } catch {
+            // no storage
         }
     }
 
@@ -206,6 +239,45 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         );
     };
 
+    const Bar = (label: string, frac: number, title = '') => {
+        const pct = Math.max(0, Math.min(100, Math.round(frac * 100)));
+        return (
+            <div class="usage" title={title}>
+                <span class="usage-label">{label}</span>
+                <span class="usage-bar">
+                    <span class={`usage-fill ${pct >= 90 ? 'hot' : pct >= 70 ? 'warm' : ''}`} style={`width:${pct}%`} />
+                </span>
+                <span class="usage-pct">{pct}%</span>
+            </div>
+        );
+    };
+
+    const gb = (b: number) => `${(b / 1073741824).toFixed(1)}G`;
+
+    const Machine = (name: string, m: MachineStats) => {
+        const stale = now.value - m.at > 120000;
+        const cpu = m.load1 >= 0 ? m.load1 / Math.max(1, m.cores) : m.cpu;
+        return (
+            <tr key={name} class={stale ? 'pr-runner-down' : m.room === 0 ? 'pr-limited' : 'pr-ready'}>
+                <td>
+                    <b>{name}</b>
+                    <div class="dim">{m.cores} cores</div>
+                    <span class="status">{stale ? 'stale' : m.room === 0 ? 'full' : m.room >= 0 ? `room ~${m.room}` : 'room ?'}</span>
+                </td>
+                <td class="usage-cell">
+                    {cpu >= 0 && Bar('cpu', cpu, m.load1 >= 0 ? `load ${m.load1.toFixed(1)}` : '')}
+                    {m.memTotal > 0 && Bar('mem', 1 - m.memAvail / m.memTotal, `${gb(m.memAvail)} free of ${gb(m.memTotal)}`)}
+                    {m.diskTotal > 0 && Bar('disk', 1 - m.diskAvail / m.diskTotal, `${gb(m.diskAvail)} free`)}
+                </td>
+                <td class="dim">
+                    {m.sessions} session(s)
+                    {m.sessionsRss > 0 && <div>{gb(m.sessionsRss)}</div>}
+                    {m.maxSessions > 0 && <div>max {m.maxSessions}</div>}
+                </td>
+            </tr>
+        );
+    };
+
     async function spawnSession(ev: Event) {
         ev.preventDefault();
         if (!sp.prompt.trim()) return;
@@ -231,6 +303,11 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
     let tick: ReturnType<typeof setInterval> | undefined;
     let tail: ReturnType<typeof setInterval> | undefined;
     onMounted(() => {
+        try {
+            st.notify = localStorage.getItem('crew.notify') === '1' && typeof Notification !== 'undefined' && Notification.permission === 'granted';
+        } catch {
+            // no storage
+        }
         loop();
         tick = setInterval(() => (clock.now = Date.now()), 5000);
         tail = setInterval(() => {
@@ -341,6 +418,9 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         );
     };
 
+    const activeAlerts = computed(() =>
+        st.alerts.filter((a) => a.resolvedAt === 0).sort((a, b) => (b.severity === 'critical' ? 2 : b.severity === 'warning' ? 1 : 0) - (a.severity === 'critical' ? 2 : a.severity === 'warning' ? 1 : 0)),
+    );
     const liveRunners = computed(() => st.runners.filter((r) => now.value - r.lastSeen < 90000));
     const shownSessions = computed(() =>
         [...st.sessions].sort((a, b) => Number(ended(a)) - Number(ended(b)) || b.updated - a.updated).slice(0, 40),
@@ -378,6 +458,14 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                             </div>
                         </button>
                     ))}
+                    {st.runners.some((r) => r.machine) && <h2>Machines</h2>}
+                    {st.runners.some((r) => r.machine) && (
+                        <table class="profiles">
+                            <tbody>
+                                {st.runners.filter((r) => r.machine).map((r) => Machine(r.name, r.machine as MachineStats))}
+                            </tbody>
+                        </table>
+                    )}
                     {st.profiles.length > 0 && (
                         <div class="row">
                             <h2>Profiles</h2>
@@ -521,7 +609,25 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                     </a>
                 )}
                 {st.error && <span class="err">{st.error}</span>}
+                <button class="btn right" onClick={toggleNotify} title="Browser notifications for new alerts">
+                    {st.notify ? 'Notifications on' : 'Notify me'}
+                </button>
             </header>
+            {activeAlerts.value.length > 0 && (
+                <div class="alerts">
+                    {activeAlerts.value.map((a) => (
+                        <div key={a.id} class={`alert al-${a.severity} ${a.acked ? 'acked' : ''}`}>
+                            <b>{a.title}</b> <span>{a.text}</span>
+                            <span class="dim"> · {ago(a.firstAt, now.value)}</span>
+                            {!a.acked && (
+                                <button class="btn" onClick={() => act('alert-ack', { id: a.id }).then(refresh)} title="Quiet until it resolves or gets worse">
+                                    Ack
+                                </button>
+                            )}
+                        </div>
+                    ))}
+                </div>
+            )}
 
             <main class="grid">
                 <section class="agents">

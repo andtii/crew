@@ -58,6 +58,9 @@ lead that needs more hands doesn't have to wait for someone to open a session:
   (`--follow` waits for the turn to end).
 - Steer it with `crew say s<n> "<next instruction>"` (an ended session resumes),
   `crew interrupt s<n>` to stop a turn going the wrong way, `crew stop s<n>` when it is done.
+- Machines: `crew machines` shows each runner's CPU, memory and disk, what its sessions use and
+  about how many more fit ("room"). Spread sessions to machines with room; a spawn onto a full
+  one is refused (only `--force` it when you know the estimate is off).
 - Profiles: each machine sets up its Claude subscriptions as profiles. `crew profiles` lists them
   all: ready, limited (until when), logged out, usage left per window (five hours, seven days)
   and when each resets, who they're logged in as, how many sessions run on each, and the

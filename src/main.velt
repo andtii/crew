@@ -10,7 +10,7 @@ import { runRunner, defaultRunnerName } from "./runner";
 import { readProfileFile, writeProfileFile, findProfiles, profileFor, pickDefault, defaultDirFor, expandIn, loginOf, Profile, ProfileFile } from "./profiles";
 import { ProfileRow, Handoff } from "./fleet";
 import { mkdirSync, realpathSync } from "velt/fs";
-import { Session, Runner } from "./store";
+import { Session, Runner, Alert } from "./store";
 import { HttpServer } from "http-server";
 import { sessionStart, sessionEnd } from "./session";
 import { Agent, Task, Event, seen } from "./store";
@@ -62,6 +62,9 @@ Sessions crew starts by itself (a runner on the machine starts Claude Code; see 
                                   Profiles (one per Claude subscription): ~/.claude is "default",
                                   every ~/.claude-<name> is <name>, unless --profiles lists them
   crew runners                    the machines that can start sessions
+  crew machines                   their CPU, memory, disk, what the sessions use, and about how
+                                  many more sessions fit (spawn refuses a full one without --force;
+                                  --profile any skips it); crew runner --max-sessions <n> caps one
   crew profiles [--refresh] [--on <runner>]
                                   every machine's profiles: ready, limited (until when) or logged out,
                                   the plan and usage per window (five_hour, seven_day, per model),
@@ -88,6 +91,13 @@ Profiles on this machine (one per Claude subscription; the runner here offers th
   crew interrupt <session>        stop its current turn
   crew stop <session>             end it (it finishes the step it is in; killed after 15 s)
   crew kill <session>             end it now (its process tree; crew say resumes it later)
+
+Alerts for you (the hub looks every 30 s; one alert per thing, notified when it starts or gets
+worse, resolved by itself; CREW_ALERT_WEBHOOK=<Slack/Discord/ntfy/JSON url,...> on the hub pushes them,
+CREW_ALERT_MIN=info|warning|critical):
+  crew alerts [--all]             what is on (--all: resolved ones too)
+  crew alerts ack <id>            quiet until it resolves or gets worse
+  crew alerts test                a test message through the webhooks
 
 A coordinator that keeps going across subscriptions:
   crew usage                      the profile you run on and its usage (USAGE LOW lines arrive on your
@@ -136,6 +146,8 @@ function parser(): ArgParser {
     .flag("default", {})
     .flag("refresh", {})
     .flag("keep", {})
+    .flag("force", {})
+    .option("max-sessions", {})
     .option("brief-file", {})
     .flag("allow-bypass", {})
     .flag("follow", {})
@@ -228,6 +240,10 @@ function eventLine(e: Event): string {
       return `SESSION ENDED ${e.text}`;
     case "session.limit":
       return `SESSION LIMIT ${e.text}`;
+    case "alert":
+      return `ALERT ${e.text}`;
+    case "alert.resolved":
+      return `ALERT ${e.text}`;
     case "usage.low":
       return `USAGE LOW ${e.text}`;
     case "handoff":
@@ -237,6 +253,28 @@ function eventLine(e: Event): string {
     default:
       return `${e.kind}${task} ${e.from}: ${e.text}`;
   }
+}
+
+const OPERATOR_NAME = "operator";
+
+function gb(bytes: i64): string {
+  return `${Math.round((bytes as f64) / 107374182.4) / 10.0}G`;
+}
+
+// "10 cores, load 3.2, cpu 31% · mem 9.9G free of 32G · disk 120G free · 3 sessions (1.8G) · room ~6"
+function machineLine(r: Runner): string {
+  const m = r.machine;
+  if (m == null) {
+    return `${r.os}@${r.host}: no machine stats yet`;
+  }
+  const parts: string[] = [];
+  parts.push(`${m.cores} cores${m.load1 >= 0.0 ? `, load ${Math.round(m.load1 * 10.0) / 10.0}` : ""}${m.cpu >= 0.0 ? `, cpu ${Math.round(m.cpu * 100.0)}%` : ""}`);
+  if (m.memTotal > 0 && m.memAvail >= 0) parts.push(`mem ${gb(m.memAvail)} free of ${gb(m.memTotal)}`);
+  if (m.diskAvail >= 0) parts.push(`disk ${gb(m.diskAvail)} free`);
+  parts.push(`${m.sessions} session(s)${m.sessionsRss > 0 ? ` (${gb(m.sessionsRss)})` : ""}${m.maxSessions > 0 ? ` of max ${m.maxSessions}` : ""}`);
+  parts.push(m.room >= 0 ? `room ~${m.room}` : "room ?");
+  const age = (Date.now() as i64) - m.at;
+  return `${r.os}@${r.host}: ${parts.join(" · ")}${age > 120000 ? ` (stale: ${ago(m.at)})` : ""}`;
 }
 
 function hhmm(ms: i64): string {
@@ -486,6 +524,7 @@ async function run(argv: string[]): Promise<void> {
         bypass: a.flag("allow-bypass"),
         claude: a.get("claude") ?? setting("CREW_CLAUDE"),
         log: a.get("log") ?? "",
+        maxSessions: (a.getInt("max-sessions") ?? ((parseInt(setting("CREW_MAX_SESSIONS"), 10) || 0) as i64)) as i64,
       });
       return;
     }
@@ -517,10 +556,16 @@ async function run(argv: string[]): Promise<void> {
       await profileCommand(a);
       return;
     }
+    case "machines":
     case "runners": {
       const rs = JSON.parse<Runner[]>(await call({ op: "runners", as: asFlag ?? "" }));
       if (rs.length === 0) console.log("no runners: start `crew runner` on a machine");
       for (const r of rs) {
+        const m = r.machine;
+        if (cmd === "machines" || m != null) {
+          console.log(`${r.name}  ${machineLine(r)}`);
+          if (cmd === "machines") continue;
+        }
         console.log(`${r.name}  ${r.os}@${r.host}  profiles ${(r.profiles ?? []).join(", ")}  roots ${r.roots.join(", ")}${r.bypass ? "  (bypass allowed)" : ""}  seen ${ago(r.lastSeen)}`);
       }
       return;
@@ -531,7 +576,7 @@ async function run(argv: string[]): Promise<void> {
       const s = JSON.parse<Session>(await call({
         op: "spawn", as: whoAmI(asFlag), text: prompt, on: a.get("on") ?? "", os: a.get("os") ?? "",
         dir: a.get("dir") ?? "", mode: a.get("mode") ?? "", model: a.get("model") ?? "", title: a.get("title") ?? "",
-        profile: a.get("profile") ?? "",
+        profile: a.get("profile") ?? "", force: a.flag("force"),
       }));
       console.log(`${s.id} queued on ${s.runner} (mode ${s.mode}${(s.profile ?? "") !== "" ? `, profile ${s.profile ?? ""}` : ""}); it joins the crew as ${s.agent}. Its replies arrive on your watch as SESSION lines; crew log ${s.id} shows it all`);
       return;
@@ -567,6 +612,26 @@ async function run(argv: string[]): Promise<void> {
       const id = sessionArg(a);
       const s = JSON.parse<Session>(await call({ op: "say", as: whoAmI(asFlag), session: id, text: rest(a, 2) }));
       console.log(`${s.id}: ${s.status === "queued" ? "resuming with it" : "sent"}`);
+      return;
+    }
+    case "alerts": {
+      const sub = a.positionals.length > 1 ? a.positionals[1] : "";
+      if (sub === "ack") {
+        const al = JSON.parse<Alert>(await call({ op: "alert-ack", as: OPERATOR_NAME, id: idArg(a, 2) }));
+        console.log(`acknowledged #${al.id}: ${al.title} (quiet until it resolves or gets worse)`);
+        return;
+      }
+      if (sub === "test") {
+        const r = JSON.parse<{ sent: i64; errors: string[] }>(await call({ op: "alert-test", as: OPERATOR_NAME }));
+        console.log(`sent to ${r.sent} webhook(s)`);
+        return;
+      }
+      const list = JSON.parse<Alert[]>(await call({ op: "alerts", as: OPERATOR_NAME, all: a.flag("all") }));
+      if (list.length === 0) console.log("no alerts");
+      for (const al of list) {
+        console.log(`#${al.id} [${al.severity}]${al.acked ? " (acked)" : ""}${al.resolvedAt > 0 ? ` resolved ${ago(al.resolvedAt)}` : ` since ${ago(al.firstAt)}`}  ${al.title}`);
+        if (al.resolvedAt === 0) console.log(`    ${al.text}`);
+      }
       return;
     }
     case "usage": {
