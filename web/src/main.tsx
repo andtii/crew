@@ -666,6 +666,11 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                                 <b>{a.name}</b>
                                 <span class="pill">{OS_LABEL[a.os] ?? a.os}</span>
                                 {a.profile && a.profile !== 'default' && <span class="pill">{a.profile}</span>}
+                                {a.link && (
+                                    <a class="pill" href={a.link} target="_blank" rel="noreferrer" title="Open this cloud session on claude.ai" onClick={(e: Event) => e.stopPropagation()}>
+                                        cloud ↗
+                                    </a>
+                                )}
                                 <span class="dim right">{ago(a.lastSeen, now.value)}</span>
                             </div>
                             <div class="agent-status">{a.status || <span class="dim">idle</span>}</div>

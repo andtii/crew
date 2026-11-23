@@ -9,6 +9,7 @@ export type Agent = {
     status: string;
     lastSeen: number;
     profile?: string;
+    link?: string;
 };
 
 export type Note = { at: number; by: string; text: string };

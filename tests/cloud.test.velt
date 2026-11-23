@@ -1,0 +1,33 @@
+import { withHooks, cloudScript, cloudLink } from "../src/cloud";
+
+// The hooks go in beside whatever else settings.json holds; an older crew hook is replaced, not
+// doubled.
+export function test_hooks_merge() {
+  const before = `{"model":"opus","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"other start"}]},{"hooks":[{"type":"command","command":"\\"/old/crew\\" session-start"}]}],"PreToolUse":[{"matcher":"Bash","hooks":[]}]}}`;
+  const after = withHooks(before, "/usr/local/bin/crew");
+  const v = JsonValue.parse(after);
+  assertEq(v.get("model")?.asString() ?? "", "opus");
+  const start = v.get("hooks")?.get("SessionStart");
+  assertEq(start?.len() ?? 0, 2);
+  assert(after.includes("other start"));
+  assert(!after.includes("/old/crew"));
+  assert(after.includes(`\\"/usr/local/bin/crew\\" session-start`));
+  assert(after.includes(`\\"/usr/local/bin/crew\\" session-end`));
+  assert(v.get("hooks")?.get("PreToolUse") != null);
+  // Again: still one crew hook each.
+  const twice = JsonValue.parse(withHooks(after, "/usr/local/bin/crew"));
+  assertEq(twice.get("hooks")?.get("SessionEnd")?.len() ?? 0, 1);
+  assert(withHooks("", "crew").includes(`\\"crew\\" session-start`));
+}
+
+export function test_cloud_script_and_link() {
+  const s = cloudScript("https://crew.example.com", "me/crew");
+  assert(s.startsWith("#!/bin/sh"));
+  assert(s.includes("HUB='https://crew.example.com'"));
+  assert(s.includes(`"$HUB/dl/crew-linux-$ARCH"`));
+  assert(s.includes("REPO='me/crew'"));
+  assert(s.includes("install-hooks"));
+  assert(cloudScript("https://x.y/it's").includes(`'https://x.y/it'\\''s'`));
+  assertEq(cloudLink("cse_01ABC"), "https://claude.ai/code/session_01ABC");
+  assertEq(cloudLink("cloud"), "");
+}

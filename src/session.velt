@@ -7,6 +7,7 @@ import { appendFileSync } from "velt/fs";
 import { platform, hostname } from "velt/os";
 import { timeout } from "velt/task";
 import { call, chosenName, hubUrl, sessionName, setting, tagsSetting, profileName } from "./client";
+import { cloudSessionId, cloudLink } from "./cloud";
 import { Agent } from "./store";
 
 type HookInput = { session_id?: string; cwd?: string; source?: string };
@@ -45,7 +46,7 @@ export async function sessionStart(): Promise<void> {
   const name = setting("CREW_NAME") !== "" ? setting("CREW_NAME") : chosen !== "" ? chosen : sessionName(sid);
   try {
     const joined = await timeout(
-      call({ op: "join", as: name, host: hostname(), os: platform(), tags: tagsSetting(), dir: cwd, profile: profileName() }),
+      call({ op: "join", as: name, host: hostname(), os: platform(), tags: tagsSetting(), dir: cwd, profile: profileName(), link: cloudLink(cloudSessionId()) }),
       6000,
     );
     const ag = JSON.parse<Agent>(joined);

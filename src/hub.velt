@@ -11,6 +11,8 @@ import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileI
 import { LineIn, runner, profileRows, applyUsage, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session } from "./fleet";
 import { say } from "./log";
 import { runTunnel } from "./tunnel";
+import { cloudScript, extraCa } from "./cloud";
+import { platform, arch } from "velt/os";
 import { evaluate, worthPushing, push, ack, Notice } from "./alerts";
 import { setting } from "./client";
 
@@ -55,6 +57,7 @@ export type Rpc = {
   keep?: bool;
   machine?: MachineStats;
   force?: bool;
+  link?: string;
 };
 
 type Reply = { status: number; body: string };
@@ -96,7 +99,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
   }
   switch (r.op) {
     case "join":
-      return ok(st.join(need(r.as, "name"), r.host ?? "", r.os ?? "", r.tags ?? [], r.dir ?? "", now, r.profile ?? ""));
+      return ok(st.join(need(r.as, "name"), r.host ?? "", r.os ?? "", r.tags ?? [], r.dir ?? "", now, r.profile ?? "", r.link ?? ""));
     case "leave":
       return ok({ released: st.leave(need(r.as, "name"), now) });
     case "status": {
@@ -314,7 +317,42 @@ type Poll = { events: Event[]; last: i64 };
 
 export type TunnelOptions = { mode: string; publicUrl: string };
 
-export async function startHub(port: number, dataPath: string, token: string, ghSecret: string, repo: string, webRoot: string, logPath: string, tunnel: TunnelOptions = { mode: "", publicUrl: "" }): Promise<HttpServer> {
+// What the hub hands out for installs: its own binary, binaries built for other machines (a
+// directory of crew-<os>-<uname -m> files), and the /crew command text.
+export type ServeOptions = { self: string; dist: string; commandFile: string };
+
+// The hub's address as a client should use it: the tunnel's, else what the request came to.
+function publicBase(store: shared<Mutex<Store>>, req: Request): string {
+  const pub: string = store.with((s) => s.publicUrl);
+  if (pub !== "") {
+    return pub;
+  }
+  const host = req.headers.get("host") ?? "";
+  const proto = req.headers.get("x-forwarded-proto") ?? (req.headers.get("cf-visitor") != null ? "https" : "http");
+  return `${proto}://${host}`;
+}
+
+// /dl/crew-<os>-<machine>: from the dist directory, else this hub's own binary when it is that one.
+async function download(req: Request, name: string, serve: ServeOptions): Promise<Response> {
+  if (!/^crew-(linux|darwin|win32)-[a-z0-9_]+(\.exe)?$/.test(name)) {
+    return new Response("not found\n", { status: 404 });
+  }
+  if (serve.dist !== "") {
+    const file = await resolveUnder(serve.dist, `/${name}`);
+    if (file != null) {
+      return await serveFile(req, file);
+    }
+  }
+  const machine = arch() === "x64" ? "x86_64" : arch() === "arm64" ? (platform() === "darwin" ? "arm64" : "aarch64") : arch();
+  if (serve.self !== "" && name === `crew-${platform()}-${machine}${platform() === "win32" ? ".exe" : ""}`) {
+    const res = await serveFile(req, serve.self);
+    res.headers.set("content-type", "application/octet-stream");
+    return res;
+  }
+  return new Response(`no ${name} on this hub: build it (velt build --release --target <triple>) into its --dist directory\n`, { status: 404 });
+}
+
+export async function startHub(port: number, dataPath: string, token: string, ghSecret: string, repo: string, webRoot: string, logPath: string, tunnel: TunnelOptions = { mode: "", publicUrl: "" }, files: ServeOptions = { self: "", dist: "", commandFile: "" }): Promise<HttpServer> {
   if (tunnel.mode !== "" && token === "") {
     throw new CrewError(400, "--tunnel puts the hub on the internet: set CREW_TOKEN first (crew can then start sessions on your machines)");
   }
@@ -326,6 +364,23 @@ export async function startHub(port: number, dataPath: string, token: string, gh
     const path = new URL(req.url).pathname;
     if (path === "/health") {
       return new Response("crew ok\n");
+    }
+    // Installs for cloud sessions (and any machine): the script, the binary, the /crew command.
+    // None of it is secret; the RPCs still need the token.
+    if (req.method === "GET" && path === "/install/cloud.sh") {
+      const res = new Response(cloudScript(publicBase(store, req), setting("CREW_RELEASE_REPO")));
+      res.headers.set("content-type", "text/x-shellscript");
+      return res;
+    }
+    if (req.method === "GET" && path === "/install/crew.md") {
+      const fromDist = files.dist !== "" ? await resolveUnder(files.dist, "/crew.md") : null;
+      const f = files.commandFile !== "" ? files.commandFile : (fromDist ?? "");
+      if (f !== "") {
+        return await serveFile(req, f);
+      }
+    }
+    if (req.method === "GET" && path.startsWith("/dl/")) {
+      return await download(req, path.slice(4), files);
     }
     if (path === "/hook/github" && req.method === "POST") {
       const body = await req.text();

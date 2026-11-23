@@ -10,6 +10,7 @@ export type Agent = {
   status: string;
   lastSeen: i64;
   profile?: string; // the Claude Code profile (CLAUDE_CONFIG_DIR) the session runs under
+  link?: string; // a cloud session's page on claude.ai
 };
 
 export type Note = { at: i64; by: string; text: string };
@@ -329,7 +330,7 @@ export class Store {
     return a;
   }
 
-  join(name: string, host: string, os: string, tags: string[], dir: string, now: i64, profile: string = ""): Agent {
+  join(name: string, host: string, os: string, tags: string[], dir: string, now: i64, profile: string = "", link: string = ""): Agent {
     const isNew = this.agent(name) == null;
     const a = this.touch(name, now);
     a.host = host;
@@ -337,6 +338,7 @@ export class Store {
     a.tags = tags;
     a.dir = dir;
     a.profile = profile;
+    a.link = link;
     if (isNew) {
       this.emit(now, "join", name, null, 0, `${name} joined (${os} on ${host})`);
     }

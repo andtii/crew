@@ -1,0 +1,190 @@
+// Claude Code cloud sessions on the crew. A cloud session runs in a fresh Linux container whose
+// HTTPS goes through an egress proxy with its own CA: crew trusts that CA (client.velt), names the
+// session cloud-<id>, tags it `cloud` and remembers its claude.ai link. The hub serves what an
+// environment's setup script needs: an install script (/install/cloud.sh) that downloads crew from
+// the hub (/dl/crew-linux-<arch>), points it at the hub and adds the SessionStart/SessionEnd hooks.
+
+import { existsSync, readFileSync, writeFileSync, mkdirSync, realpathSync } from "velt/fs";
+import { platform } from "velt/os";
+
+// A Claude Code cloud session: its remote id (cse_...), or "".
+export function cloudSessionId(): string {
+  if ((process.env.CLAUDE_CODE_REMOTE ?? "") !== "true") {
+    return "";
+  }
+  return process.env.CLAUDE_CODE_REMOTE_SESSION_ID ?? "cloud";
+}
+
+// Its page on claude.ai, from the remote id.
+export function cloudLink(remoteId: string): string {
+  return remoteId.startsWith("cse_") ? `https://claude.ai/code/session_${remoteId.slice(4)}` : "";
+}
+
+// The PEM certificates to trust besides the built-in roots: CREW_CA_FILE, else what the
+// environment names for other tools (a cloud container's egress proxy CA is in SSL_CERT_FILE).
+export function extraCaFile(): string {
+  for (const name of ["CREW_CA_FILE", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE"]) {
+    const v = process.env[name] ?? "";
+    if (v !== "" && existsSync(v)) {
+      return v;
+    }
+  }
+  return "";
+}
+
+// The text of extraCaFile(), or "".
+export function extraCa(): string {
+  const f = extraCaFile();
+  if (f === "") {
+    return "";
+  }
+  try {
+    return readFileSync(f);
+  } catch (e) {
+    return "";
+  }
+}
+
+function quote(s: string): string {
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+// The setup script for a cloud environment, served by the hub at /install/cloud.sh:
+//   curl -fsSL https://<hub>/install/cloud.sh | sh -s -- --tags cloud,linux
+// `repo` (CREW_RELEASE_REPO on the hub) is where the release builds are, for a container that
+// can't get crew from the hub but has GitHub access (gh).
+export function cloudScript(hub: string, repo: string = ""): string {
+  return `#!/bin/sh
+# crew for Claude Code cloud sessions: run as the environment's setup script. Downloads crew from
+# the hub, points it at the hub and adds the SessionStart/SessionEnd hooks, so every session in this
+# environment joins the crew as cloud-<id>. The hub's token: a network secret for the hub's host
+# with header x-crew-token (the proxy adds it), or CREW_TOKEN in the environment.
+set -e
+HUB=${quote(hub)}
+REPO=${quote(repo)}
+TAGS=cloud
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --tags) TAGS="cloud,$2"; shift 2;;
+    --hub) HUB="$2"; shift 2;;
+    *) shift;;
+  esac
+done
+CURL_CA=""
+[ -n "\${SSL_CERT_FILE:-}" ] && [ -f "$SSL_CERT_FILE" ] && CURL_CA="--cacert $SSL_CERT_FILE"
+BIN=\${CREW_BIN_DIR:-/usr/local/bin}
+[ -w "$BIN" ] || [ -n "\${CREW_BIN_DIR:-}" ] || BIN="$HOME/.local/bin"
+mkdir -p "$BIN" "$HOME/.crew" "$HOME/.claude/commands"
+ARCH=$(uname -m)
+# From the hub; else the GitHub release (the repository's release workflow builds them).
+if ! curl -fsSL $CURL_CA "$HUB/dl/crew-linux-$ARCH" -o "$BIN/crew.new"; then
+  if [ -n "$REPO" ] && command -v gh >/dev/null 2>&1 && gh release download --repo "$REPO" --pattern "crew-linux-$ARCH" --output "$BIN/crew.new" --clobber; then
+    echo "crew: got crew-linux-$ARCH from the $REPO release"
+  else
+    echo "crew: no crew-linux-$ARCH from the hub ($HUB/dl/) or a GitHub release; on the hub machine: crew dist pull" >&2
+    exit 1
+  fi
+fi
+chmod +x "$BIN/crew.new"
+mv -f "$BIN/crew.new" "$BIN/crew"
+{
+  echo "export CREW_HUB=$HUB"
+  echo "export CREW_TAGS=$TAGS"
+  # The proxy replaces this with the network secret for the hub's host (header x-crew-token).
+  echo "export CREW_TOKEN=\${CREW_TOKEN:-from-network-secret}"
+} > "$HOME/.crew/env"
+chmod 600 "$HOME/.crew/env"
+curl -fsSL $CURL_CA "$HUB/install/crew.md" -o "$HOME/.claude/commands/crew.md" 2>/dev/null || true
+"$BIN/crew" install-hooks
+if "$BIN/crew" who >/dev/null 2>&1; then
+  echo "crew: sessions here join the crew at $HUB (tags $TAGS)"
+else
+  echo "crew: installed, but the hub at $HUB did not answer: allow its host in the environment's network settings and give it the token (a network secret, header x-crew-token)"
+fi
+`;
+}
+
+type HookCmd = { type: string; command: string; timeout: i64 };
+
+// Adds crew's SessionStart/SessionEnd hooks to a settings.json text, keeping every other hook and
+// setting and replacing an older crew hook. Returns the new text.
+export function withHooks(text: string, exe: string): string {
+  let v = JsonValue.object();
+  if (text.trim() !== "") {
+    v = JsonValue.parse(text);
+  }
+  // get() hands out a copy: the hooks are changed here and set back at the end.
+  const found = v.get("hooks");
+  const hooks = found != null && found.isObject() ? found : JsonValue.object();
+  const pairs: string[][] = [["SessionStart", "session-start", "10"], ["SessionEnd", "session-end", "5"]];
+  for (const pr of pairs) {
+    const ev = pr[0];
+    const sub = pr[1];
+    const keep = JsonValue.array();
+    const was = hooks.get(ev);
+    if (was != null && was.isArray()) {
+      for (let i: i64 = 0; i < was.len(); i++) {
+        const e = was.at(i);
+        if (e == null) {
+          continue;
+        }
+        const inner = e.get("hooks");
+        let ours = false;
+        if (inner != null && inner.isArray()) {
+          for (let j: i64 = 0; j < inner.len(); j++) {
+            const c = inner.at(j);
+            const cmd = c == null ? "" : (c.get("command")?.asString() ?? "");
+            if (cmd.includes(`crew" ${sub}`) || cmd.includes(`crew ${sub}`) || cmd.includes(`crew.exe" ${sub}`)) {
+              ours = true;
+            }
+          }
+        }
+        if (!ours) {
+          keep.push(e.clone());
+        }
+      }
+    }
+    const cmd: HookCmd = { type: "command", command: `"${exe}" ${sub}`, timeout: parseInt(pr[2], 10) as i64 };
+    const entry = JsonValue.object();
+    const list = JsonValue.array();
+    list.push(JsonValue.from(cmd));
+    entry.set("hooks", list);
+    keep.push(entry);
+    hooks.set(ev, keep);
+  }
+  v.set("hooks", hooks);
+  return `${v.stringify()}\n`;
+}
+
+// `crew install-hooks [--project]`: the hooks in every Claude Code config directory of this user
+// (~/.claude, ~/.claude-*, $CLAUDE_CONFIG_DIR), or with --project in ./.claude/settings.json.
+export function installHooks(dirs: string[], exe: string): string[] {
+  const done: string[] = [];
+  for (const d of dirs) {
+    mkdirSync(d, { recursive: true });
+    const path = `${d}/settings.json`;
+    const before = existsSync(path) ? readFileSync(path) : "";
+    if (before !== "" && !existsSync(`${path}.bak`)) {
+      writeFileSync(`${path}.bak`, before);
+    }
+    writeFileSync(path, withHooks(before, exe));
+    done.push(path);
+  }
+  return done;
+}
+
+// This program's own path, for the hooks and for /dl.
+export function selfPath(argv0: string): string {
+  if (platform() === "linux" && existsSync("/proc/self/exe")) {
+    try {
+      return realpathSync("/proc/self/exe");
+    } catch (e) {
+      // fall through
+    }
+  }
+  try {
+    return realpathSync(argv0);
+  } catch (e) {
+    return argv0;
+  }
+}

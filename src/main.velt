@@ -5,11 +5,14 @@ import { platform, hostname } from "velt/os";
 import { readFileSync, existsSync } from "velt/fs";
 import { delay } from "velt/time";
 import { startHub } from "./hub";
+import { installHooks, selfPath, cloudSessionId, cloudLink } from "./cloud";
+import { argv as procArgv } from "velt/process";
 import { say } from "./log";
 import { runRunner, defaultRunnerName } from "./runner";
 import { readProfileFile, writeProfileFile, findProfiles, profileFor, pickDefault, defaultDirFor, expandIn, loginOf, Profile, ProfileFile } from "./profiles";
 import { ProfileRow, Handoff } from "./fleet";
-import { mkdirSync, realpathSync } from "velt/fs";
+import { mkdirSync, realpathSync, readDirSync, statSync } from "velt/fs";
+import { exec } from "velt/process/child";
 import { Session, Runner, Alert, HandoffRecord } from "./store";
 import { HttpServer } from "http-server";
 import { sessionStart, sessionEnd } from "./session";
@@ -52,6 +55,19 @@ Tasks:
   crew wait <id> [--minutes 60]   block until the task is done or failed, print the result
 
 Claude Code hooks (install.sh / install.ps1 set them up; CREW_TAGS=a,b sets the tags):
+  crew install-hooks [--project] [--exe <path>]
+                                  add them to ~/.claude*/settings.json (--project: ./.claude/settings.json,
+                                  calling crew from PATH; commit it so every session of the repo joins)
+
+Claude Code cloud sessions (claude.ai/code): give the environment the hub's host in its network
+allowlist, the token as a network secret for that host with header x-crew-token, and this setup
+script; every session there joins as cloud-<id> (tag cloud), linked to its claude.ai page:
+  curl -fsSL https://<hub>/install/cloud.sh | sh -s -- [--tags a,b]
+  The hub serves crew for it from --dist <dir> (default ~/.crew/dist: crew-linux-x86_64,
+  crew-linux-aarch64), or its own binary when it runs on Linux. The repository's release workflow
+  builds them on a version tag; on the hub machine:
+  crew dist pull [--repo owner/name] [--tag vX]   the release into ~/.crew/dist (gh; CREW_RELEASE_REPO)
+  crew dist                       what the hub can hand out
   crew session-start              SessionStart: join as <host>-<dir>-<id>, set CREW_AS, print the guide
   crew session-end                SessionEnd: leave
 
@@ -154,6 +170,10 @@ function parser(): ArgParser {
     .flag("default", {})
     .flag("refresh", {})
     .flag("keep", {})
+    .flag("project", {})
+    .option("exe", {})
+    .option("dist", {})
+    .option("tag", {})
     .flag("force", {})
     .option("max-sessions", {})
     .option("brief-file", {})
@@ -471,7 +491,7 @@ async function registerSession(asFlag: string | null): Promise<void> {
   if (fileExists(marker)) {
     return;
   }
-  await call({ op: "join", as: me, host: hostname(), os: platform(), tags: tagsSetting(), dir: cwd(), profile: profileName() });
+  await call({ op: "join", as: me, host: hostname(), os: platform(), tags: tagsSetting(), dir: cwd(), profile: profileName(), link: cloudLink(cloudSessionId()) });
   writeFileSync(marker, "");
 }
 
@@ -509,7 +529,14 @@ async function run(argv: string[]): Promise<void> {
       let server: HttpServer | null = null;
       try {
         const tunnel = { mode: a.get("tunnel") ?? "", publicUrl: a.get("public-url") ?? "" };
-        server = await startHub(port as number, data, setting("CREW_TOKEN"), process.env.CREW_GITHUB_SECRET ?? "", repo, web, log, tunnel);
+        // The /crew command next to the dashboard's checkout (web/dist -> claude/commands/crew.md).
+        const cmdFile = web !== "" ? `${web}/../../claude/commands/crew.md` : "";
+        const serve = {
+          self: selfPath(procArgv()[0]),
+          dist: a.get("dist") ?? `${home()}/dist`,
+          commandFile: cmdFile !== "" && fileExists(cmdFile) ? cmdFile : "",
+        };
+        server = await startHub(port as number, data, setting("CREW_TOKEN"), process.env.CREW_GITHUB_SECRET ?? "", repo, web, log, tunnel, serve);
       } catch (e) {
         // Most often another hub has the port already (os error 10048 / EADDRINUSE).
         tell(`crew hub: cannot listen on 0.0.0.0:${port}: ${e.message}`);
@@ -699,6 +726,57 @@ async function run(argv: string[]): Promise<void> {
       console.log(sessionLine(s));
       return;
     }
+    case "dist": {
+      // `crew dist pull [--repo owner/name] [--tag vX]`: the release's binaries and /crew command
+      // into the directory the hub serves (/dl/), through your gh login (the repository can be
+      // private). `crew dist` lists what is there.
+      const dir = a.get("dist") ?? `${home()}/dist`;
+      mkdirSync(dir, { recursive: true });
+      if (a.positionals.length > 1 && a.positionals[1] === "pull") {
+        const repo = a.get("repo") ?? setting("CREW_RELEASE_REPO");
+        if (repo === "") {
+          throw new UsageError("which repository? --repo owner/name, or CREW_RELEASE_REPO in ~/.crew/env");
+        }
+        const args = ["release", "download"];
+        const tag = a.get("tag") ?? "";
+        if (tag !== "") args.push(tag);
+        args.push("--repo", repo, "--pattern", "crew-*", "--pattern", "crew.md", "--pattern", "SHA256SUMS", "--dir", dir, "--clobber");
+        const r = await exec("gh", args);
+        if (!r.ok) {
+          throw new UsageError(`gh ${args.join(" ")}: ${r.stderr.trim()}`);
+        }
+        console.log(`pulled the ${tag !== "" ? tag : "latest"} release of ${repo} into ${dir}`);
+      }
+      for (const n of readDirSync(dir).sort()) {
+        console.log(`${dir}/${n}  ${Math.round((statSync(`${dir}/${n}`).size as f64) / 104857.6) / 10.0} MB`);
+      }
+      return;
+    }
+    case "install-hooks": {
+      // The SessionStart/SessionEnd hooks, pointing at this binary: every Claude Code config
+      // directory of this user, or with --project this directory's .claude/settings.json.
+      const userHome = process.env.HOME ?? process.env.USERPROFILE ?? ".";
+      const dirs: string[] = [];
+      if (a.flag("project")) {
+        dirs.push(`${cwd()}/.claude`);
+      } else {
+        dirs.push(`${userHome}/.claude`);
+        for (const n of readDirSync(userHome)) {
+          if (n.startsWith(".claude-") && statSync(`${userHome}/${n}`).isDirectory()) {
+            dirs.push(`${userHome}/${n}`);
+          }
+        }
+        const extra = process.env.CLAUDE_CONFIG_DIR ?? "";
+        if (extra !== "" && !dirs.includes(extra)) {
+          dirs.push(extra);
+        }
+      }
+      const exe = a.get("exe") ?? (a.flag("project") ? "crew" : selfPath(procArgv()[0]));
+      for (const p of installHooks(dirs, exe)) {
+        console.log(`hooks added to ${p}`);
+      }
+      return;
+    }
     case "session-start":
       await sessionStart();
       return;
@@ -712,7 +790,7 @@ async function run(argv: string[]): Promise<void> {
       const name = a.positionals.length > 1 ? a.positionals[1] : (asFlag ?? defaultName());
       const tags = a.get("tags") != null ? tagList(a.get("tags")) : tagsSetting();
       const ag = JSON.parse<Agent>(
-        await call({ op: "join", as: name, host: hostname(), os: platform(), tags, dir: cwd(), profile: profileName() }),
+        await call({ op: "join", as: name, host: hostname(), os: platform(), tags, dir: cwd(), profile: profileName(), link: cloudLink(cloudSessionId()) }),
       );
       rememberName(name);
       // A new name starts its inbox from now, not from the beginning of history. A name that

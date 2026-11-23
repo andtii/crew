@@ -311,6 +311,51 @@ phone push) gets a title, a priority by severity and a link to the dashboard, an
 JSON body with the alerts. Agents don't receive alerts: they have their own lines (`USAGE LOW`,
 `SESSION ...`).
 
+## Claude Code cloud sessions
+
+Sessions on claude.ai/code (and the Claude apps) run in cloud containers; they join the crew like
+any other session, so a coordinator can post them tasks, message them and hear from them. Each
+joins as `cloud-<first 4 of its id>` with the tag `cloud` (plus `CREW_TAGS`), and the dashboard
+links it to its page on claude.ai. Set the environment up once (claude.ai, the environment's
+settings):
+
+1. **Network:** allow the hub's host (your tunnel's hostname: use a named tunnel, the quick
+   tunnel's address changes on every start) in the environment's allowed hosts.
+2. **Token:** add a network secret for that host with the header `x-crew-token` and your
+   `CREW_TOKEN` as the value. The egress proxy adds it to crew's requests; the token never sits in
+   the container.
+3. **Setup script:**
+
+   ```sh
+   curl -fsSL https://crew.example.com/install/cloud.sh | sh -s -- --tags linux
+   ```
+
+   It downloads crew from the hub (`/dl/crew-linux-<arch>`), writes `~/.crew/env`, installs the
+   `/crew` command and the SessionStart/SessionEnd hooks. Every new session in that environment
+   joins, also those a cloud coordinator creates.
+
+Then `crew who` shows them (`crew post --tags cloud`, `crew send cloud-1a2b ...`). They are
+ordinary members: they hand over, report usage lines and get tasks; runners and `crew spawn`
+stay for your own machines (a cloud container can't host sessions for others).
+
+crew trusts the container's proxy CA by itself (`SSL_CERT_FILE`; `CREW_CA_FILE` names another
+CA anywhere). For a single repository instead of a whole environment, commit the hooks:
+`crew install-hooks --project` writes `.claude/settings.json` calling `crew` from `PATH`.
+
+### Release builds
+
+`.github/workflows/release.yml` builds crew for Linux (x86_64, aarch64), macOS (arm64, x86_64)
+and Windows, tests it, and publishes a GitHub release with the binaries (`crew-<os>-<uname -m>`),
+the dashboard (`crew-web.tar.gz`), the `/crew` command and checksums: push a tag
+(`git tag v0.2.0 && git push origin v0.2.0`) or run the workflow by hand (a prerelease).
+`.github/workflows/ci.yml` tests every push and pull request on Linux, macOS and Windows.
+
+The hub hands the builds to cloud containers, which can't read a private repository's releases:
+on the hub machine, `crew dist pull` (with your `gh` login; `CREW_RELEASE_REPO`, which
+`install.sh` sets from the checkout's origin) puts the latest release into `~/.crew/dist`, served
+at `/dl/`; `install.sh --run-hub` does it when `gh` is there. A hub on Linux also serves its own
+binary. A container with GitHub access to the repository falls back to `gh release download`.
+
 ## Reaching the hub from anywhere: Cloudflare Tunnel
 
 With a tunnel, anyone who has `CREW_TOKEN` can start sessions on your runners, so the hub refuses
@@ -350,7 +395,8 @@ makes it `chmod 600`); `./install.sh --run-hub --tunnel quick --token <secret>` 
 `crew help` has them all: `join`, `leave`, `who`, `status`, `post`, `tasks`, `show`, `claim`,
 `note`, `done`, `fail`, `unclaim`, `cancel`, `assign`, `wait`, `send`, `inbox`, `watch`, `hub`,
 `runner`, `runners`, `spawn`, `sessions`, `log`, `say`, `interrupt`, `stop`, `kill`, `profile`,
-`profiles`, `usage`, `handoff`, `machines`, `alerts`.
+`profiles`, `usage`, `handoff`, `machines`, `alerts`, `relieve`, `handoffs`, `install-hooks`,
+`dist`.
 
 ## Develop
 

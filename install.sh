@@ -79,7 +79,17 @@ for d in sorted(dirs):
   print(f"hooks added to {path} (backup: settings.json.bak)")
 PY
 
+# Where the release builds are (the cloud setup script and `crew dist pull` use it).
+origin=$(git -C "$repo" remote get-url origin 2>/dev/null | sed -E 's#^(https://github.com/|git@github.com:)##; s#\.git$##' || true)
+case "$origin" in */*) set_env CREW_RELEASE_REPO "$origin";; esac
+
 if [ -n "$run_hub" ]; then
+  # Binaries for cloud sessions and other machines, from the latest release (needs gh; optional).
+  if command -v gh >/dev/null 2>&1 && ~/.crew/bin/crew dist pull >/dev/null 2>&1; then
+    echo "release builds in ~/.crew/dist (the hub serves them at /dl/; crew dist pull updates them)"
+  else
+    echo "no release builds pulled (gh, or a release, missing): the hub serves only its own binary at /dl/"
+  fi
   echo "building the dashboard (npm run build in web)..."
   (cd "$repo/web" && npm ci --no-audit --no-fund && npm run build)
   hub_data=${hub_data:-$HOME/.crew/hub-state.json}
