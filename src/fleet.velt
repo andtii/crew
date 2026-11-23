@@ -1,0 +1,762 @@
+// Sessions the crew starts by itself: a runner (`crew runner`) on a machine starts Claude Code
+// sessions when an agent or the operator asks (`crew spawn`), and passes on what they say. Pure
+// and synchronous like the rest of the Store, so tests drive it directly.
+
+import { Store, Runner, Session, Command, Line, CrewError, OPERATOR, ProfileInfo, UsageWindow, Task } from "./store";
+
+// Claude Code's permission modes a session can run in. bypassPermissions only on a runner
+// started with --allow-bypass.
+export function modes(): string[] {
+  return ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"];
+}
+
+// A runner not heard from in this long is not offered new sessions.
+const RUNNER_LIVE_MS: i64 = 90000;
+
+const MAX_LINES = 400;
+const MAX_SESSIONS = 60;
+
+export type LineIn = { kind: string; text: string };
+
+export function endedStatus(status: string): bool {
+  return status === "exited" || status === "failed" || status === "lost";
+}
+
+export function ended(s: Session): bool {
+  return endedStatus(s.status);
+}
+
+export function runner(st: Store, name: string): Runner | null {
+  return st.runners.find((r) => r.name === name) ?? null;
+}
+
+export function session(st: Store, id: string): Session {
+  const s = st.sessions.find((x) => x.id === id || x.agent === id);
+  if (s == null) {
+    throw new CrewError(404, `no session ${id} (crew sessions lists them)`);
+  }
+  return s;
+}
+
+function queue(st: Store, s: Session, kind: string, text: string, resume: string): void {
+  const n = st.s.nextCommand ?? 1;
+  st.s.nextCommand = n + 1;
+  st.commands.push({
+    n, runner: s.runner, session: s.id, kind, text, dir: s.dir, mode: s.mode, model: s.model,
+    resume, profile: s.profile ?? "", agent: s.agent, by: s.by,
+  });
+}
+
+function addLine(s: Session, now: i64, kind: string, text: string): void {
+  s.lines.push({ n: s.nextLine, at: now, kind, text });
+  s.nextLine++;
+  if (s.lines.length > MAX_LINES) {
+    s.lines = s.lines.slice(s.lines.length - MAX_LINES);
+  }
+}
+
+function firstLine(text: string, max: i64): string {
+  const l = text.trim().split("\n")[0];
+  return l.length > max ? `${l.slice(0, max - 3)}...` : l;
+}
+
+// The session's latest words: what its spawner hears when a turn ends.
+function lastSaid(s: Session): string {
+  for (let i = s.lines.length - 1; i >= 0; i--) {
+    if (s.lines[i].kind === "assistant") {
+      return s.lines[i].text;
+    }
+  }
+  return "";
+}
+
+// A runner registers (again): `live` are the sessions it still holds. Sessions it held before
+// and doesn't now died with it (a restart); their commands are dropped.
+export function runnerJoin(st: Store, name: string, host: string, os: string, roots: string[], bypass: bool, live: string[], now: i64, profiles: string[] = [], info: ProfileInfo[] = []): Runner {
+  let r = runner(st, name);
+  // What the hub learnt about a profile (its usage limit) outlives the runner's restarts.
+  const known: ProfileInfo[] = r != null ? (r.profileInfo ?? []) : [];
+  const merged: ProfileInfo[] = [];
+  for (const p of info) {
+    const was = known.find((k) => k.name === p.name);
+    merged.push({
+      name: p.name, note: p.note, account: p.account, loggedIn: p.loggedIn,
+      limitedUntil: was != null ? was.limitedUntil : 0, limit: was != null ? was.limit : "",
+      usage: was != null ? (was.usage ?? []) : [], usageAt: was != null ? (was.usageAt ?? 0) : 0,
+      plan: was != null ? (was.plan ?? "") : "", usageNote: was != null ? (was.usageNote ?? "") : "",
+    });
+  }
+  // A runner from before profile info: its names, taken as ready.
+  for (const n of profiles) {
+    if (merged.find((p) => p.name === n) == null) {
+      merged.push({ name: n, note: "", account: "", loggedIn: true, limitedUntil: 0, limit: "" });
+    }
+  }
+  const names = merged.map((p) => p.name);
+  if (r == null) {
+    const fresh: Runner = { name, host, os, roots, bypass, profiles: names, profileInfo: merged, lastSeen: now };
+    st.runners.push(fresh);
+    r = fresh;
+    st.emit(now, "runner", name, null, 0, `runner ${name} up (${os} on ${host})`);
+  }
+  r.host = host;
+  r.os = os;
+  r.roots = roots;
+  r.bypass = bypass;
+  r.profiles = names;
+  r.profileInfo = merged;
+  r.lastSeen = now;
+  const lost: Session[] = [];
+  for (const s of st.sessions) {
+    if (s.runner === name && !ended(s) && s.status !== "queued" && !live.includes(s.id)) {
+      s.status = "lost";
+      s.exit = "the runner restarted";
+      s.updated = now;
+      lost.push(s);
+    }
+  }
+  for (const s of lost) {
+    const agent = s.agent.clone();
+    const by = s.by.clone();
+    st.emit(now, "session.exited", agent, by, 0, `${s.id} lost: the runner restarted${s.claudeId !== "" ? ` (crew say ${s.id} ... resumes it)` : ""}`);
+  }
+  st.setCommands(st.commands.filter((c) => c.runner !== name || c.kind === "start" || live.includes(c.session)));
+  return r;
+}
+
+export function runnerSeen(st: Store, name: string, now: i64): void {
+  const r = runner(st, name);
+  if (r != null) {
+    r.lastSeen = now;
+  }
+}
+
+// The commands waiting for runner `name`, handed over once.
+export function takeCommands(st: Store, name: string): Command[] {
+  const mine = st.commands.filter((c) => c.runner === name);
+  if (mine.length > 0) {
+    st.setCommands(st.commands.filter((c) => c.runner !== name));
+  }
+  return mine;
+}
+
+// A profile row for `crew profiles`: where it is, what is known, how busy it is.
+export type ProfileRow = {
+  runner: string;
+  os: string;
+  live: bool;
+  name: string;
+  note: string;
+  account: string;
+  state: string; // ready | limited | logged out | runner down
+  limitedUntil: i64;
+  limit: string;
+  running: i64; // sessions running under it now
+  usage: UsageWindow[];
+  usageAt: i64; // when the usage was reported (0 = never)
+  used: f64; // its fullest window, 0..1 (-1 unknown)
+  plan: string; // pro, max, team, ... when Claude Code says
+  usageNote: string; // why there are no numbers, when so
+  room: i64; // about how many more sessions its machine fits (-1 unknown)
+};
+
+// How many more sessions runner `r`'s machine fits, from a sample under two minutes old; -1 unknown.
+export function roomOf(r: Runner, now: i64): i64 {
+  const m = r.machine;
+  if (m == null || now - m.at > 120000) {
+    return -1;
+  }
+  return m.room;
+}
+
+// The fullest of a profile's windows that haven't reset yet, or -1.
+export function usedOf(usage: UsageWindow[], now: i64): f64 {
+  let top = -1.0;
+  for (const w of usage) {
+    const u = w.resetsAt > 0 && w.resetsAt <= now ? 0.0 : w.utilization;
+    if (u > top) {
+      top = u;
+    }
+  }
+  return top;
+}
+
+// Records what Claude Code said about a profile's usage. A window it refused takes the profile
+// out until that window resets.
+export function applyUsage(st: Store, runnerName: string, profile: string, usage: UsageWindow[], now: i64, plan: string = "", note: string = ""): void {
+  const r = runner(st, runnerName);
+  if (r == null || (usage.length === 0 && note === "")) {
+    return;
+  }
+  const pi = (r.profileInfo ?? []).find((p) => p.name === profile);
+  if (pi == null) {
+    return;
+  }
+  if (usage.length > 0) {
+    for (const w of usage) {
+      const was = (pi.usage ?? []).find((x) => x.window === w.window);
+      const before = was == null || (was.resetsAt > 0 && was.resetsAt <= now) ? 0.0 : was.utilization;
+      for (const t of [0.8, 0.9, 0.95]) {
+        if (before < t && w.utilization >= t) {
+          alertUsage(st, r.name, r.host, pi.name, w, now);
+          break;
+        }
+      }
+    }
+    // A session's stream reports one window at a time: keep the others from the last full answer.
+    const merged: UsageWindow[] = [];
+    for (const w of pi.usage ?? []) {
+      if (usage.find((x) => x.window === w.window) == null) {
+        merged.push(w);
+      }
+    }
+    for (const w of usage) {
+      merged.push(w);
+    }
+    pi.usage = merged;
+  }
+  if (plan !== "") {
+    pi.plan = plan;
+  }
+  pi.usageNote = note;
+  pi.usageAt = now;
+  for (const w of usage) {
+    if (w.status === "rejected" && w.resetsAt > pi.limitedUntil) {
+      pi.limitedUntil = w.resetsAt;
+      pi.limit = `usage limit reached (${w.window})`;
+    }
+  }
+}
+
+// Tells whoever runs on a profile that one of its windows is filling up: the sessions running
+// under it (a coordinator among them hands over before it stops) and interactive sessions on that
+// machine with that profile.
+function alertUsage(st: Store, runnerName: string, host: string, profile: string, w: UsageWindow, now: i64): void {
+  const targets: string[] = [];
+  for (const s of st.sessions) {
+    if (s.runner === runnerName && (s.profile ?? "") === profile && !ended(s) && !targets.includes(s.agent)) {
+      targets.push(s.agent.clone());
+    }
+  }
+  for (const a of st.s.agents) {
+    if (a.host === host && (a.profile ?? "") === profile && !targets.includes(a.name)) {
+      targets.push(a.name.clone());
+    }
+  }
+  const pct = Math.round(w.utilization * 100.0);
+  const left = w.resetsAt > now ? ` (resets in ${(w.resetsAt - now) / 3600000}h)` : "";
+  const text = `profile ${profile} on ${runnerName}: ${w.window} ${pct}% used${left}. Wind down and hand over before it runs out: commit and push, write notes, crew handoff --brief-file <notes> --profile any`;
+  for (const t of targets) {
+    st.emit(now, "usage.low", runnerName, t, 0, text);
+  }
+  // At 95% the sessions crew started on it are asked to wind down, once each.
+  if (w.utilization >= 0.95 && !st.noAutoHandoff) {
+    const due = st.sessions.filter((s) => s.runner === runnerName && (s.profile ?? "") === profile && !ended(s) && (s.relievedAt ?? 0) === 0 && s.status !== "queued");
+    for (const s of due) {
+      say(st, OPERATOR, s.id, windDownText(`profile ${profile} is at ${pct}% of its ${w.window} window`), now);
+      s.relievedAt = now;
+    }
+  }
+}
+
+// The profile `who` runs on: its session's, or an interactive session's (its machine and
+// CLAUDE_CONFIG_DIR) when a runner there offers it.
+export function ownProfile(st: Store, who: string, now: i64): ProfileRow {
+  let runnerName = "";
+  let profile = "";
+  const s = st.sessions.find((x) => x.agent === who && !ended(x));
+  if (s != null) {
+    runnerName = s.runner;
+    profile = s.profile ?? "";
+  } else {
+    const a = st.agent(who);
+    if (a != null) {
+      const r = st.runners.find((x) => x.host === a.host);
+      if (r != null) {
+        runnerName = r.name;
+      }
+      profile = a.profile ?? "";
+    }
+  }
+  const row = profileRows(st, now).find((p) => p.runner === runnerName && p.name === profile);
+  if (row == null) {
+    throw new CrewError(404, `${who} runs on no profile a runner offers${profile !== "" ? ` (profile ${profile})` : ""}: crew profiles lists them`);
+  }
+  return row;
+}
+
+// Asks every live runner (or just `on`) to probe its logged-in profiles' usage. Returns how many.
+export function probeUsage(st: Store, on: string | null, now: i64): i64 {
+  let n: i64 = 0;
+  for (const r of st.runners) {
+    if ((on != null && r.name !== on) || now - r.lastSeen >= RUNNER_LIVE_MS) {
+      continue;
+    }
+    for (const p of r.profileInfo ?? []) {
+      if (!p.loggedIn) {
+        continue;
+      }
+      const c = st.s.nextCommand ?? 1;
+      st.s.nextCommand = c + 1;
+      st.commands.push({
+        n: c, runner: r.name, session: "", kind: "probe", text: "", dir: "", mode: "", model: "",
+        resume: "", profile: p.name, agent: "", by: "",
+      });
+      n++;
+    }
+  }
+  return n;
+}
+
+function infoOf(r: Runner, name: string): ProfileInfo | null {
+  return (r.profileInfo ?? []).find((p) => p.name === name) ?? null;
+}
+
+function runningOn(st: Store, r: string, profile: string): i64 {
+  let n: i64 = 0;
+  for (const s of st.sessions) {
+    if (s.runner === r && (s.profile ?? "") === profile && !ended(s)) {
+      n++;
+    }
+  }
+  return n;
+}
+
+function stateOf(r: Runner, p: ProfileInfo, now: i64): string {
+  if (now - r.lastSeen >= RUNNER_LIVE_MS) {
+    return "runner down";
+  }
+  if (!p.loggedIn) {
+    return "logged out";
+  }
+  return p.limitedUntil > now ? "limited" : "ready";
+}
+
+export function profileRows(st: Store, now: i64): ProfileRow[] {
+  const out: ProfileRow[] = [];
+  for (const r of st.runners) {
+    for (const p of r.profileInfo ?? []) {
+      out.push({
+        runner: r.name, os: r.os, live: now - r.lastSeen < RUNNER_LIVE_MS, name: p.name, note: p.note,
+        account: p.account, state: stateOf(r, p, now), limitedUntil: p.limitedUntil, limit: p.limit,
+        running: runningOn(st, r.name, p.name), usage: p.usage ?? [], usageAt: p.usageAt ?? 0,
+        used: usedOf(p.usage ?? [], now), plan: p.plan ?? "", usageNote: p.usageNote ?? "",
+        room: roomOf(r, now),
+      });
+    }
+  }
+  return out;
+}
+
+function untilText(ms: i64): string {
+  return new Date(ms as f64).toISOString();
+}
+
+// How busy a profile is for `--profile any`: its fullest usage window (unknown counts as half
+// used), plus a little per session running on it now.
+function load(p: ProfileRow): f64 {
+  return (p.used >= 0.0 ? p.used : 0.5) + 0.05 * (p.running as f64);
+}
+
+// For `--profile any`: the ready profile with the most usage left (and fewest sessions), on the
+// runners that --on and --os allow.
+function pickAny(st: Store, on: string | null, os: string | null, now: i64, avoid: string = ""): ProfileRow {
+  const rows = profileRows(st, now).filter((p) => (on == null || p.runner === on) && (os == null || p.os === os) && `${p.runner}/${p.name}` !== avoid);
+  // Ready, on a machine with room (or not known to be full).
+  const ready = rows.filter((p) => p.state === "ready" && p.room !== 0);
+  if (ready.length === 0) {
+    const why = rows.length === 0 ? "no runner offers a profile" : rows.map((p) => `${p.runner}/${p.name} ${p.state === "ready" && p.room === 0 ? "machine full" : p.state}${p.state === "limited" ? ` until ${untilText(p.limitedUntil)}` : ""}`).join(", ");
+    throw new CrewError(409, `no profile is ready (${why})`);
+  }
+  let best = ready[0];
+  for (const p of ready) {
+    if (load(p) < load(best)) {
+      best = p;
+    }
+  }
+  return best;
+}
+
+function pickRunner(st: Store, on: string | null, os: string | null, now: i64, profile: string): Runner {
+  if (on != null) {
+    const r = runner(st, on);
+    if (r == null) {
+      throw new CrewError(404, `no runner ${on} (crew runners lists them)`);
+    }
+    return r;
+  }
+  const live = st.runners.filter((r) => now - r.lastSeen < RUNNER_LIVE_MS && (os == null || r.os === os) && (profile === "" || (r.profiles ?? []).includes(profile)));
+  if (live.length === 0) {
+    throw new CrewError(404, `no live runner${os != null ? ` on ${os}` : ""}${profile !== "" ? ` with profile ${profile}` : ""}: start \`crew runner\` on a machine`);
+  }
+  if (live.length > 1) {
+    throw new CrewError(409, `several runners (${live.map((r) => r.name).join(", ")}): pick one with --on`);
+  }
+  return live[0];
+}
+
+export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64, asked: string = "", force: bool = false): Session {
+  let profile = asked;
+  let target = on;
+  if (asked === "any") {
+    const pick = pickAny(st, on, os, now);
+    profile = pick.name;
+    target = pick.runner;
+  }
+  const r = pickRunner(st, target, os, now, profile);
+  if (!force && roomOf(r, now) === 0) {
+    const m = r.machine;
+    const mem = m != null && m.memTotal > 0 ? `, ${Math.round(((m.memTotal - m.memAvail) as f64) * 100.0 / (m.memTotal as f64))}% memory used` : "";
+    throw new CrewError(409, `${r.name} has no room for another session (${m != null ? m.sessions : 0} running${mem}); crew machines shows the others, or --force`);
+  }
+  // "" runs under the runner's default profile; it says which that is when the session starts.
+  const offered = r.profiles ?? [];
+  if (profile !== "" && !offered.includes(profile)) {
+    throw new CrewError(404, `runner ${r.name} has no profile ${profile} (it has ${offered.length > 0 ? offered.join(", ") : "only its default"})`);
+  }
+  const pi = profile !== "" ? infoOf(r, profile) : null;
+  if (pi != null && !pi.loggedIn) {
+    throw new CrewError(409, `profile ${profile} on ${r.name} is not logged in (on that machine: CLAUDE_CONFIG_DIR=<its dir> claude, then /login)`);
+  }
+  if (pi != null && pi.limitedUntil > now) {
+    throw new CrewError(409, `profile ${profile} on ${r.name} is at its usage limit until ${untilText(pi.limitedUntil)} (${pi.limit}); crew profiles lists others, or use --profile any`);
+  }
+  const m = mode === "" ? "auto" : mode;
+  if (!modes().includes(m)) {
+    throw new CrewError(400, `unknown mode ${m} (${modes().join(", ")})`);
+  }
+  if (m === "bypassPermissions" && !r.bypass) {
+    throw new CrewError(403, `runner ${r.name} doesn't allow bypassPermissions (start it with --allow-bypass)`);
+  }
+  const n = st.s.nextSession ?? 1;
+  st.s.nextSession = n + 1;
+  const id = `s${n}`;
+  const s: Session = {
+    id, runner: r.name, os: r.os, dir, by, title: title !== "" ? title : firstLine(prompt, 80),
+    mode: m, model, profile, agent: `${r.name}-${id}`, status: "queued", claudeId: "", cost: 0.0, turns: 0,
+    exit: "", created: now, updated: now, lines: [], nextLine: 1,
+  };
+  if (prompt.trim() !== "") {
+    addLine(s, now, "user", prompt);
+  }
+  st.sessions.push(s);
+  queue(st, s, "start", prompt, "");
+  st.emit(now, "session.new", by, null, 0, `${id} on ${r.name}${dir !== "" ? ` in ${dir}` : ""}: ${s.title}`);
+  prune(st);
+  return s;
+}
+
+function mayControl(s: Session, who: string): void {
+  if (who !== s.by && who !== OPERATOR && who !== s.agent) {
+    throw new CrewError(403, `only ${s.by} (who started it) or the operator controls ${s.id}`);
+  }
+}
+
+// Says `text` to a session: the next turn, or a resumed session when it had ended.
+export function say(st: Store, who: string, id: string, text: string, now: i64): Session {
+  const s = session(st, id);
+  mayControl(s, who);
+  if (text.trim() === "") {
+    throw new CrewError(400, "nothing to say");
+  }
+  if (ended(s)) {
+    if (s.claudeId === "") {
+      throw new CrewError(409, `${s.id} is ${s.status} and never started; spawn a new one`);
+    }
+    s.status = "queued";
+    s.exit = "";
+    queue(st, s, "start", text, s.claudeId);
+  } else {
+    queue(st, s, "say", text, "");
+    // Working from now: a `crew log --follow` right after waits for this turn, not the last.
+    if (s.status === "idle") {
+      s.status = "working";
+    }
+  }
+  addLine(s, now, "user", who === s.by ? text : `(${who}) ${text}`);
+  s.updated = now;
+  return s;
+}
+
+export function interrupt(st: Store, who: string, id: string, now: i64): Session {
+  const s = session(st, id);
+  mayControl(s, who);
+  if (!ended(s)) {
+    queue(st, s, "interrupt", "", "");
+    addLine(s, now, "system", `interrupted by ${who}`);
+  }
+  return s;
+}
+
+export function stop(st: Store, who: string, id: string, now: i64): Session {
+  const s = session(st, id);
+  mayControl(s, who);
+  if (ended(s)) {
+    return s;
+  }
+  if (s.status === "queued" && s.claudeId === "") {
+    // Never started: take its start back.
+    st.setCommands(st.commands.filter((c) => c.session !== s.id));
+    s.status = "exited";
+    s.exit = `stopped by ${who} before it started`;
+  } else {
+    queue(st, s, "stop", "", "");
+    s.status = "stopping";
+  }
+  s.updated = now;
+  addLine(s, now, "system", `stopped by ${who}`);
+  return s;
+}
+
+// Ends a session at once: its process tree is killed, its turn is lost (it can still be resumed).
+export function kill(st: Store, who: string, id: string, now: i64): Session {
+  const s = session(st, id);
+  mayControl(s, who);
+  if (ended(s)) {
+    return s;
+  }
+  if (s.status === "queued" && s.claudeId === "") {
+    st.setCommands(st.commands.filter((c) => c.session !== s.id));
+    s.status = "exited";
+    s.exit = `killed by ${who} before it started`;
+  } else {
+    queue(st, s, "kill", "", "");
+    s.status = "stopping";
+    s.exit = `killed by ${who}`;
+  }
+  s.updated = now;
+  addLine(s, now, "system", `killed by ${who}`);
+  return s;
+}
+
+// What a session is told when it should wind down and hand over (relieve, or its profile at 95%).
+export function windDownText(reason: string): string {
+  return `[crew] Wind down and hand over now: ${reason}. At the next safe point:\n` +
+    `1. Start nothing new. Finish the step you are in, or undo it, so the work builds.\n` +
+    `2. Commit work in progress to your branch (say WIP in the message) and push it.\n` +
+    `3. Write handoff notes to a file, for a successor that knows nothing else: the goal; what is done (commits, PRs, task ids); what is left, in order; decisions made and why; open questions; how to verify; the exact branch, paths and commands.\n` +
+    `4. Run: crew handoff --brief-file <that file> --profile any\n` +
+    `A fresh session on another subscription continues from your notes; your tasks, the sessions you started and whoever started you move to it, and you stop.`;
+}
+
+// Notes for a session that can't write its own (at its limit, stuck, gone): its last words and
+// what it was doing, so the successor can pick up from the transcript, the branch and the tasks.
+export function autoNotes(s: Session, why: string, held: Task[]): string {
+  const tail = s.lines.slice(s.lines.length > 40 ? s.lines.length - 40 : 0)
+    .filter((l) => l.kind !== "tool-result" && !(l.kind === "user" && (l.text.startsWith("[crew handoff]") || l.text.includes("[crew] Wind down"))))
+    .map((l) => `${l.kind}: ${l.text.length > 400 ? `${l.text.slice(0, 397)}...` : l.text}`);
+  const tasks = held.map((t) => `- #${t.id} ${t.title} (crew show ${t.id})`);
+  return `These notes were written by crew, not by ${s.agent}: it could not write its own (${why}).\n\n` +
+    `Its brief was: ${s.title}\n` +
+    `It worked in ${s.dir !== "" ? s.dir : "its runner's first root"}: check git status, git log and its branch there first; it may have left uncommitted work.\n` +
+    `${tasks.length > 0 ? `Tasks it held:\n${tasks.join("\n")}\n` : ""}\n` +
+    `The end of its transcript (crew log ${s.id} has all of it):\n${tail.join("\n")}\n`;
+}
+
+export type Handoff = { successor: Session; sessions: string[]; tasks: i64[]; stopping: bool; record: i64 };
+
+// Any crew member hands over to a fresh session on another subscription: the successor starts in
+// the same directory and mode with the notes and a summary of what it inherits; the tasks `who`
+// holds and posted, the sessions it started and whoever started it move to the successor (they
+// hear from it now). The notes are kept (crew handoffs). Unless `keep`, `who` is stopped when it
+// is a session crew started (a person's own session is left to the person).
+export function handoff(st: Store, who: string, brief: string, on: string | null, os: string | null, asked: string, dir: string, mode: string, model: string, keep: bool, now: i64, auto: string = ""): Handoff {
+  const me = st.sessions.find((x) => x.agent === who && !ended(x)) ?? st.sessions.find((x) => x.agent === who) ?? null;
+  let avoid = "";
+  if (me != null) {
+    avoid = `${me.runner}/${me.profile ?? ""}`;
+  } else {
+    try {
+      const own = ownProfile(st, who, now);
+      avoid = `${own.runner}/${own.name}`;
+    } catch (e) {
+      // on no known profile: any is fine
+    }
+  }
+  let target = on;
+  let profile = asked === "" ? "any" : asked;
+  if (profile === "any") {
+    const pick = pickAny(st, on, os, now, avoid);
+    profile = pick.name;
+    target = pick.runner;
+  }
+  const mine = st.sessions.filter((x) => x.by === who && !ended(x));
+  const posted = st.s.tasks.filter((t) => t.from === who && (t.status === "open" || t.status === "claimed"));
+  const held = st.s.tasks.filter((t) => t.status === "claimed" && t.claimedBy === who);
+  const lines: string[] = [];
+  for (const t of held) {
+    lines.push(`- task #${t.id} (yours now; finish it with crew done ${t.id}): ${t.title}`);
+  }
+  for (const t of posted) {
+    lines.push(`- task #${t.id} you posted, ${t.status}${t.claimedBy != null ? ` by ${t.claimedBy}` : ""}: ${t.title}`);
+  }
+  for (const x of mine) {
+    lines.push(`- session ${x.id} (${x.agent}) you started, on ${x.runner}/${x.profile ?? "default"}, ${x.status}: ${x.title}`);
+  }
+  const by = me != null && me.by !== who ? me.by : OPERATOR;
+  const role = me != null ? (me.title.startsWith("continues ") ? me.title : `continues ${me.id}: ${me.title}`) : `continues ${who}`;
+  const header = `[crew handoff] You continue the work of ${who}${me != null ? ` (${me.id})` : ""}, which handed over${auto !== "" ? ` (${auto})` : " because its subscription is running low"}. ${by} started that work and hears from you now; end each turn with a short report for them. ` +
+    `What you inherit (crew tasks, crew sessions, crew log <id>):\n${lines.length > 0 ? lines.join("\n") : "- no tasks or sessions"}\n\n` +
+    `First: start \`crew watch\` with the Monitor tool; then read the notes below and check the branch and working tree before you change anything. When your own profile runs low (USAGE LOW on your watch, or crew usage), wind down and hand over the same way. The notes:\n\n`;
+  const next = spawnSession(st, by, target, os, dir !== "" ? dir : (me != null ? me.dir : ""), `${header}${brief}`,
+    mode !== "" ? mode : (me != null ? me.mode : ""), model !== "" ? model : (me != null ? me.model : ""), role, now, profile);
+  next.continues = me != null ? me.id : who;
+  for (const x of mine) {
+    x.by = next.agent;
+  }
+  for (const t of posted) {
+    t.from = next.agent;
+  }
+  for (const t of held) {
+    t.claimedBy = next.agent;
+    t.updated = now;
+    t.notes.push({ at: now, by: who, text: `handed over to ${next.agent}` });
+  }
+  const hid = st.s.nextHandoff ?? 1;
+  st.s.nextHandoff = hid + 1;
+  const records = st.s.handoffs ?? [];
+  records.push({
+    id: hid, at: now, from: who, fromSession: me != null ? me.id : "", to: next.agent, toSession: next.id,
+    runner: next.runner, profile: next.profile ?? "", notes: brief.length > 20000 ? `${brief.slice(0, 20000)}\n[cut]` : brief,
+    sessions: mine.map((x) => x.id), tasks: held.map((t) => t.id).concat(posted.map((t) => t.id)), auto,
+  });
+  st.s.handoffs = records.length > 100 ? records.slice(records.length - 100) : records;
+  st.emit(now, "handoff", who, null, 0, `${who} handed over to ${next.agent} (${next.runner}/${next.profile ?? ""}${auto !== "" ? `, ${auto}` : ""}): ${held.length + posted.length} task(s), ${mine.length} session(s); crew handoffs show ${hid}`);
+  let stopping = false;
+  if (me != null && !ended(me) && !keep) {
+    if (auto !== "") {
+      kill(st, OPERATOR, me.id, now);
+    } else {
+      stop(st, me.agent, me.id, now);
+    }
+    me.exit = `handed over to ${next.agent}`;
+    stopping = true;
+  }
+  return { successor: summary(next), sessions: mine.map((x) => x.id), tasks: held.map((t) => t.id).concat(posted.map((t) => t.id)), stopping, record: hid };
+}
+
+// Asks session `id` to wind down and hand over (it writes the notes). With `now`, or when it
+// can't act (at its limit, ended, quiet for 20 minutes), crew hands over for it from its
+// transcript, and kills it.
+export function relieve(st: Store, who: string, id: string, reason: string, force: bool, asked: string, now: i64): Session {
+  const s = session(st, id);
+  if (who !== OPERATOR && who !== s.by && who !== s.agent) {
+    throw new CrewError(403, `only ${s.by} (who started it) or the operator relieves ${s.id}`);
+  }
+  const r = runner(st, s.runner);
+  const pi = r != null ? (r.profileInfo ?? []).find((p) => p.name === (s.profile ?? "")) ?? null : null;
+  const limited = pi != null && pi.limitedUntil > now;
+  const stuck = s.status === "working" && now - s.updated > 20 * 60000;
+  const why = reason !== "" ? reason : limited ? `profile ${s.profile ?? ""} hit its usage limit` : `asked by ${who}`;
+  if (!force && !limited && !ended(s) && !stuck) {
+    say(st, OPERATOR, s.id, windDownText(why), now);
+    s.relievedAt = now;
+    return s;
+  }
+  const held = st.s.tasks.filter((t) => t.status === "claimed" && t.claimedBy === s.agent);
+  const notes = autoNotes(s, limited ? "its profile hit the usage limit" : ended(s) ? `it ${s.status}` : stuck ? "it went quiet" : why, held);
+  const h = handoff(st, s.agent, notes, null, null, asked, "", "", "", false, now, `handed over by crew for ${who}: ${why}`);
+  return h.successor;
+}
+
+// What a runner reports: transcript lines, and the facts that changed ("" / -1 = unchanged).
+export function report(st: Store, runnerName: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, now: i64, profile: string = "", limitUntil: i64 = -1, usage: UsageWindow[] = []): Session {
+  runnerSeen(st, runnerName, now);
+  const s = session(st, id);
+  if (s.runner !== runnerName) {
+    throw new CrewError(403, `${s.id} runs on ${s.runner}, not ${runnerName}`);
+  }
+  let limit = "";
+  for (const l of lines) {
+    addLine(s, now, l.kind, l.text);
+    if (l.kind === "limit") {
+      limit = l.text;
+    }
+  }
+  if (profile !== "") {
+    s.profile = profile;
+  }
+  if (usage.length > 0 && (s.profile ?? "") !== "") {
+    applyUsage(st, runnerName, s.profile ?? "", usage, now);
+  }
+  if (limit !== "") {
+    // Mark the profile: no new sessions go to it until the limit resets (an hour, if unknown).
+    const rr = runner(st, runnerName);
+    const pname = s.profile ?? "";
+    if (rr != null && pname !== "") {
+      const pi = infoOf(rr, pname);
+      if (pi != null) {
+        pi.limitedUntil = limitUntil > 0 ? limitUntil : now + 3600000;
+        pi.limit = limit;
+      }
+    }
+    // The subscription behind this profile is spent: the spawner can start the work again on another.
+    const agent = s.agent.clone();
+    const by = s.by.clone();
+    st.emit(now, "session.limit", agent, by, 0, `${s.id} on profile ${(s.profile ?? "") !== "" ? (s.profile ?? "") : "default"}: ${limit} (crew spawn ... --profile <another>; crew runners lists them)`);
+  }
+  if (claudeId !== "") {
+    s.claudeId = claudeId;
+  }
+  if (cost >= 0.0) {
+    s.cost = cost;
+  }
+  // A session asked to stop or killed keeps that as its reason, whatever its process exited with.
+  if (exit !== "" && s.status !== "stopping") {
+    s.exit = exit;
+  }
+  if (dir !== "") {
+    s.dir = dir;
+  }
+  s.updated = now;
+  const before = s.status;
+  // A session asked to stop ends however its process exits.
+  let st2 = status;
+  if (before === "stopping" && endedStatus(status)) {
+    st2 = "exited";
+    if (!s.exit.startsWith("killed")) {
+      s.exit = "stopped";
+    }
+  }
+  status = st2;
+  if (status !== "" && status !== before && !(before === "stopping" && status !== "exited" && status !== "failed")) {
+    s.status = status;
+    if (status === "idle") {
+      s.turns++;
+      const said = lastSaid(s);
+      st.emit(now, "session.idle", s.agent, s.by, 0, `${s.id} waits for input (crew log ${s.id}; crew say ${s.id} ...): ${firstLine(said, 300)}`);
+    } else if (endedStatus(status)) {
+      st.emit(now, "session.exited", s.agent, s.by, 0, `${s.id} ${status}${s.exit !== "" ? `: ${s.exit}` : ""}`);
+    } else if (status === "working" && before === "queued") {
+      st.emit(now, "session.started", s.agent, s.by, 0, `${s.id} started on ${s.runner} as ${s.agent}`);
+    }
+  }
+  return s;
+}
+
+// A session without its transcript: what lists show.
+export function summary(s: Session): Session {
+  return {
+    id: s.id, runner: s.runner, os: s.os, dir: s.dir, by: s.by, title: s.title, mode: s.mode,
+    model: s.model, profile: s.profile, agent: s.agent, status: s.status, claudeId: s.claudeId, cost: s.cost,
+    turns: s.turns, exit: s.exit, created: s.created, updated: s.updated, lines: [], nextLine: s.nextLine,
+    continues: s.continues ?? "", relievedAt: s.relievedAt ?? 0,
+  };
+}
+
+// A session with the transcript lines after `since`.
+export function linesSince(s: Session, since: i64): Session {
+  const out = summary(s);
+  out.lines = s.lines.filter((l) => l.n > since);
+  return out;
+}
+
+// Keeps the newest sessions: ended ones go first.
+function prune(st: Store): void {
+  if (st.sessions.length <= MAX_SESSIONS) {
+    return;
+  }
+  const drop = st.sessions.length - MAX_SESSIONS;
+  const old = st.sessions.filter((s) => ended(s)).slice(0, drop).map((s) => s.id);
+  st.setSessions(st.sessions.filter((s) => !old.includes(s.id)));
+}

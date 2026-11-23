@@ -1,5 +1,5 @@
 import { defineApp, component, computed } from 'sigx';
-import { rpc, OPERATOR, type Agent, type Task, type CrewEvent, type Snapshot } from './api';
+import { rpc, OPERATOR, MODES, ended, type Agent, type Task, type CrewEvent, type Snapshot, type Runner, type Session, type Line, type ProfileRow, type UsageWindow, type Alert, type MachineStats, type HandoffRecord } from './api';
 import './style.css';
 
 // ---------- helpers ----------
@@ -42,7 +42,18 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         error: '',
         selected: 0, // task id shown in the detail pane
         filter: '' as string, // agent name filter
+        runners: [] as Runner[],
+        sessions: [] as Session[],
+        profiles: [] as ProfileRow[],
+        alerts: [] as Alert[],
+        handoffs: [] as HandoffRecord[],
+        notify: false, // browser notifications for new alerts
+        publicUrl: '',
+        session: '', // session id shown in the transcript pane
     });
+    const tr = signal({ id: '', lines: [] as Line[], last: 0 });
+    const sp = signal({ on: '', dir: '', mode: 'auto', model: '', profile: '', prompt: '' });
+    const talk = signal({ text: '' });
     const clock = signal({ now: Date.now() });
     const form = signal({ title: '', body: '', to: '', os: '', tags: '' });
     const msg = signal({ to: 'all', text: '' });
@@ -91,6 +102,12 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         st.events = s.events;
         st.repo = s.repo;
         st.skew = s.now - Date.now();
+        st.runners = s.runners ?? [];
+        st.sessions = s.sessions ?? [];
+        st.profiles = s.profiles ?? [];
+        st.alerts = s.alerts ?? [];
+        st.handoffs = s.handoffs ?? [];
+        st.publicUrl = s.publicUrl ?? '';
         return s.last;
     }
 
@@ -103,12 +120,42 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                 st.connected = true;
                 st.error = '';
                 const p = await rpc<{ events: CrewEvent[]; last: number }>('feed', { since: last, wait: 25 });
-                if (p.events.length > 0) last = await refresh();
+                if (p.events.length > 0) {
+                    notifyAlerts(p.events);
+                    last = await refresh();
+                }
             } catch (e) {
                 st.connected = false;
                 st.error = (e as Error).message;
                 await new Promise((r) => setTimeout(r, 3000));
             }
+        }
+    }
+
+    // New alerts as browser notifications, when turned on (the page has to be open somewhere).
+    function notifyAlerts(evs: CrewEvent[]) {
+        if (!st.notify || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+        for (const e of evs) {
+            if (e.kind !== 'alert' && e.kind !== 'alert.resolved') continue;
+            try {
+                new Notification('crew', { body: e.text, tag: `crew-${e.seq}` });
+            } catch {
+                // not allowed here
+            }
+        }
+    }
+
+    async function toggleNotify() {
+        if (st.notify) {
+            st.notify = false;
+        } else if (typeof Notification !== 'undefined') {
+            const p = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+            st.notify = p === 'granted';
+        }
+        try {
+            localStorage.setItem('crew.notify', st.notify ? '1' : '');
+        } catch {
+            // no storage
         }
     }
 
@@ -141,14 +188,139 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         msg.text = '';
     }
 
+    // The selected session's transcript: new lines every 1.5 s while it runs.
+    async function follow() {
+        const id = st.session;
+        if (!id) return;
+        if (tr.id !== id) tr.$set({ id, lines: [], last: 0 });
+        try {
+            const s = await rpc<Session>('session', { session: id, since: tr.last });
+            if (tr.id !== id) return;
+            if (s.lines.length > 0) {
+                tr.lines = [...tr.lines, ...s.lines].slice(-400);
+                tr.last = s.lines[s.lines.length - 1].n;
+            }
+        } catch (e) {
+            st.error = (e as Error).message;
+        }
+    }
+
+    function pickSession(id: string) {
+        st.session = st.session === id ? '' : id;
+        tr.$set({ id: '', lines: [], last: 0 });
+        follow();
+    }
+
+    async function checkUsage() {
+        await act('probe-usage', {});
+        // The runners answer within a few seconds each; the next snapshots show it.
+        for (let i = 0; i < 12; i++) {
+            await new Promise((r) => setTimeout(r, 2500));
+            await refresh();
+        }
+    }
+
+    // five_hour → 5h, seven_day → week, seven_day_opus → week opus, extra_usage → extra.
+    const windowLabel = (w: string) =>
+        w === 'five_hour' ? '5h' : w === 'extra_usage' ? 'extra' : w.startsWith('seven_day') ? `week${w.slice(9).replace(/_/g, ' ')}` : w.replace(/_/g, ' ');
+
+    const Usage = (w: UsageWindow) => {
+        const reset = w.resetsAt > 0 && w.resetsAt <= now.value;
+        const pct = reset ? 0 : Math.max(0, Math.round(w.utilization * 100));
+        return (
+            <div key={w.window} title={w.resetsAt ? `resets ${new Date(w.resetsAt).toLocaleString()}` : ''}>
+                <div class="usage">
+                    <span class="usage-label">{windowLabel(w.window)}</span>
+                    <span class="usage-bar">
+                        <span class={`usage-fill ${pct >= 90 ? 'hot' : pct >= 70 ? 'warm' : ''}`} style={`width:${pct}%`} />
+                    </span>
+                    <span class="usage-pct">{w.utilization < 0 && !reset ? '?' : `${pct}%`}</span>
+                </div>
+                {!reset && w.resetsAt > 0 && <div class="dim usage-reset">resets in {ago(now.value, w.resetsAt)}</div>}
+            </div>
+        );
+    };
+
+    const Bar = (label: string, frac: number, title = '') => {
+        const pct = Math.max(0, Math.min(100, Math.round(frac * 100)));
+        return (
+            <div class="usage" title={title}>
+                <span class="usage-label">{label}</span>
+                <span class="usage-bar">
+                    <span class={`usage-fill ${pct >= 90 ? 'hot' : pct >= 70 ? 'warm' : ''}`} style={`width:${pct}%`} />
+                </span>
+                <span class="usage-pct">{pct}%</span>
+            </div>
+        );
+    };
+
+    const gb = (b: number) => `${(b / 1073741824).toFixed(1)}G`;
+
+    const Machine = (name: string, m: MachineStats) => {
+        const stale = now.value - m.at > 120000;
+        const cpu = m.load1 >= 0 ? m.load1 / Math.max(1, m.cores) : m.cpu;
+        return (
+            <tr key={name} class={stale ? 'pr-runner-down' : m.room === 0 ? 'pr-limited' : 'pr-ready'}>
+                <td>
+                    <b>{name}</b>
+                    <div class="dim">{m.cores} cores</div>
+                    <span class="status">{stale ? 'stale' : m.room === 0 ? 'full' : m.room >= 0 ? `room ~${m.room}` : 'room ?'}</span>
+                </td>
+                <td class="usage-cell">
+                    {cpu >= 0 && Bar('cpu', cpu, m.load1 >= 0 ? `load ${m.load1.toFixed(1)}` : '')}
+                    {m.memTotal > 0 && Bar('mem', 1 - m.memAvail / m.memTotal, `${gb(m.memAvail)} free of ${gb(m.memTotal)}`)}
+                    {m.diskTotal > 0 && Bar('disk', 1 - m.diskAvail / m.diskTotal, `${gb(m.diskAvail)} free`)}
+                </td>
+                <td class="dim">
+                    {m.sessions} session(s)
+                    {m.sessionsRss > 0 && <div>{gb(m.sessionsRss)}</div>}
+                    {m.maxSessions > 0 && <div>max {m.maxSessions}</div>}
+                </td>
+            </tr>
+        );
+    };
+
+    async function spawnSession(ev: Event) {
+        ev.preventDefault();
+        if (!sp.prompt.trim()) return;
+        try {
+            const s = await rpc<Session>('spawn', { on: sp.on, dir: sp.dir, mode: sp.mode, model: sp.model, profile: sp.profile, text: sp.prompt });
+            sp.prompt = '';
+            st.error = '';
+            await refresh();
+            pickSession(s.id);
+        } catch (e) {
+            st.error = (e as Error).message;
+        }
+    }
+
+    async function sayToSession(ev: Event) {
+        ev.preventDefault();
+        if (!talk.text.trim() || !st.session) return;
+        await act('say', { session: st.session, text: talk.text });
+        talk.text = '';
+        follow();
+    }
+
     let tick: ReturnType<typeof setInterval> | undefined;
+    let tail: ReturnType<typeof setInterval> | undefined;
     onMounted(() => {
+        try {
+            st.notify = localStorage.getItem('crew.notify') === '1' && typeof Notification !== 'undefined' && Notification.permission === 'granted';
+        } catch {
+            // no storage
+        }
         loop();
         tick = setInterval(() => (clock.now = Date.now()), 5000);
+        tail = setInterval(() => {
+            const s = st.sessions.find((x) => x.id === st.session);
+            if (s && (!ended(s) || tr.id !== s.id)) follow();
+        }, 1500);
     });
     onUnmounted(() => {
         stopped = true;
         clearInterval(tick);
+        clearInterval(tail);
     });
 
     // ---------- pieces ----------
@@ -248,6 +420,198 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         );
     };
 
+    const activeAlerts = computed(() =>
+        st.alerts.filter((a) => a.resolvedAt === 0).sort((a, b) => (b.severity === 'critical' ? 2 : b.severity === 'warning' ? 1 : 0) - (a.severity === 'critical' ? 2 : a.severity === 'warning' ? 1 : 0)),
+    );
+    const liveRunners = computed(() => st.runners.filter((r) => now.value - r.lastSeen < 90000));
+    const shownSessions = computed(() =>
+        [...st.sessions].sort((a, b) => Number(ended(a)) - Number(ended(b)) || b.updated - a.updated).slice(0, 40),
+    );
+    const selectedSession = computed(() => st.sessions.find((s) => s.id === st.session) ?? null);
+    // The profiles the chosen runner offers (one per Claude subscription on that machine).
+    const spawnProfiles = computed(() => {
+        const r = sp.on ? st.runners.find((x) => x.name === sp.on) : liveRunners.value.length === 1 ? liveRunners.value[0] : undefined;
+        return st.profiles.filter((p) => !r || p.runner === r.name);
+    });
+
+    const Sessions = () => {
+        const cur = selectedSession.value;
+        return (
+            <section class="sessions">
+                <div class="sess-list">
+                    <h2>
+                        Sessions <span class="dim">{liveRunners.value.length} runners</span>
+                    </h2>
+                    {st.runners.length === 0 && <p class="dim">No runners. On a machine: crew runner --root ~/code</p>}
+                    {shownSessions.value.map((s) => (
+                        <button key={s.id} class={`task sess s-${s.status} ${st.session === s.id ? 'sel' : ''}`} onClick={() => pickSession(s.id)}>
+                            <div class="task-top">
+                                <span class="tid">{s.id}</span>
+                                <span class="ttitle">{s.title}</span>
+                            </div>
+                            <div class="task-meta">
+                                <span class={`status s-${s.status}`}>{s.status}</span>
+                                <span>{s.runner}</span>
+                                <span>by {s.by}</span>
+                                <span class="pill">{s.mode}</span>
+                                {s.profile && <span class="pill">{s.profile}</span>}
+                                {s.cost > 0 && <span>${s.cost.toFixed(2)}</span>}
+                                <span class="dim">{ago(s.updated, now.value)}</span>
+                            </div>
+                        </button>
+                    ))}
+                    {st.runners.some((r) => r.machine) && <h2>Machines</h2>}
+                    {st.runners.some((r) => r.machine) && (
+                        <table class="profiles">
+                            <tbody>
+                                {st.runners.filter((r) => r.machine).map((r) => Machine(r.name, r.machine as MachineStats))}
+                            </tbody>
+                        </table>
+                    )}
+                    {st.profiles.length > 0 && (
+                        <div class="row">
+                            <h2>Profiles</h2>
+                            <button class="btn right" onClick={checkUsage} title="One tiny Haiku request per profile">
+                                Check usage
+                            </button>
+                        </div>
+                    )}
+                    {st.profiles.length > 0 && (
+                        <table class="profiles">
+                            <tbody>
+                                {st.profiles.map((p) => (
+                                    <tr key={`${p.runner}/${p.name}`} class={`pr-${p.state.replace(' ', '-')}`}>
+                                        <td>
+                                            <b>{p.name}</b> <span class="dim">on {p.runner}</span>
+                                            {p.plan && <span class="pill">{p.plan}</span>}
+                                            {p.note && <div class="note">{p.note}</div>}
+                                        </td>
+                                        <td>
+                                            <span class="status">
+                                                {p.state === 'limited' ? `limited for ${ago(now.value, p.limitedUntil)}` : p.state}
+                                            </span>
+                                            <div class="dim">{p.account}</div>
+                                            <div class="dim">{p.running} running</div>
+                                        </td>
+                                        <td class="usage-cell">
+                                            {p.usage.length === 0 ? (
+                                                <span class="dim">{p.state === 'logged out' ? '' : p.usageNote || 'usage unknown'}</span>
+                                            ) : (
+                                                p.usage.map(Usage)
+                                            )}
+                                            {p.usageAt > 0 && <div class="dim">as of {ago(p.usageAt, now.value)} ago</div>}
+                                        </td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    )}
+                    <form class="compose" onSubmit={spawnSession}>
+                        <h2>Start a session</h2>
+                        <div class="row">
+                            <select model={() => sp.on}>
+                                <option value="">{liveRunners.value.length === 1 ? liveRunners.value[0].name : 'runner…'}</option>
+                                {st.runners.map((r) => (
+                                    <option key={r.name} value={r.name}>{r.name} ({OS_LABEL[r.os] ?? r.os})</option>
+                                ))}
+                            </select>
+                            <select model={() => sp.mode}>
+                                {MODES.map((m) => (
+                                    <option key={m} value={m}>{m}</option>
+                                ))}
+                            </select>
+                            <select model={() => sp.profile} title="Claude Code profile (subscription)">
+                                <option value="">runner's default profile</option>
+                                <option value="any">any ready profile (most usage left)</option>
+                                {spawnProfiles.value.map((p) => (
+                                    <option key={`${p.runner}/${p.name}`} value={p.name} disabled={p.state !== 'ready'}>
+                                        {p.name} ({p.state === 'ready' ? `${p.used >= 0 ? `${Math.round(p.used * 100)}% used, ` : ''}${p.running} running` : p.state})
+                                    </option>
+                                ))}
+                            </select>
+                        </div>
+                        <input placeholder="Directory (default: the runner's first root)" model={() => sp.dir} />
+                        <input placeholder="Model (optional)" model={() => sp.model} />
+                        <textarea rows={4} placeholder="What should the session do?" model={() => sp.prompt} />
+                        <button class="btn primary" type="submit">Start</button>
+                    </form>
+                </div>
+                <div class="sess-view">
+                    {!cur && <div class="detail empty">Select a session to follow it, talk to it, or stop it.</div>}
+                    {cur && (
+                        <div class="detail">
+                            <div class="detail-head">
+                                <h3>
+                                    {cur.id} {cur.title}
+                                </h3>
+                                <span class={`status s-${cur.status}`}>{cur.status}</span>
+                            </div>
+                            <div class="task-meta">
+                                <span>on {cur.runner}</span>
+                                <span>crew name {cur.agent}</span>
+                                <span>by {cur.by}</span>
+                                <span class="pill">{cur.mode}</span>
+                                {cur.profile && <span class="pill">profile {cur.profile}</span>}
+                                {cur.model && <span class="pill">{cur.model}</span>}
+                                <span class="dim">{cur.dir}</span>
+                                {cur.exit && <span class="err">{cur.exit}</span>}
+                                {cur.continues && (
+                                    <a href="#" onClick={(e: Event) => { e.preventDefault(); pickSession(cur.continues as string); }}>
+                                        continues {cur.continues}
+                                    </a>
+                                )}
+                                {(cur.relievedAt ?? 0) > 0 && !ended(cur) && <span class="pill">winding down</span>}
+                            </div>
+                            {st.handoffs.filter((h) => h.toSession === cur.id).map((h) => (
+                                <details key={h.id} class="handoff">
+                                    <summary>
+                                        Handoff #{h.id} from {h.from}{h.auto ? ` (${h.auto})` : ''}: {h.tasks.length} task(s), {h.sessions.length} session(s)
+                                    </summary>
+                                    <pre class="body">{h.notes}</pre>
+                                </details>
+                            ))}
+                            <ol class="transcript">
+                                {tr.lines.map((l) => (
+                                    <li key={l.n} class={`ln ln-${l.kind}`}>
+                                        <span class="ln-kind">{l.kind}</span>
+                                        <span class="ln-text">{l.text}</span>
+                                    </li>
+                                ))}
+                            </ol>
+                            <form class="row" onSubmit={sayToSession}>
+                                <input placeholder={ended(cur) ? 'Say something to resume it' : 'Next message'} model={() => talk.text} />
+                                <button class="btn" type="submit">Send</button>
+                            </form>
+                            <div class="controls">
+                                {!ended(cur) && (
+                                    <button class="btn" onClick={() => act('interrupt', { session: cur.id })}>
+                                        Interrupt
+                                    </button>
+                                )}
+                                {!ended(cur) && (
+                                    <button class="btn danger" onClick={() => confirm(`Stop ${cur.id}?`) && act('stop', { session: cur.id })}>
+                                        Stop
+                                    </button>
+                                )}
+                                <button class="btn" title="Ask it to wind down: commit, write notes, hand over to a fresh session on another subscription" onClick={() => act('relieve', { session: cur.id })}>
+                                    Relieve
+                                </button>
+                                <button class="btn" title="Hand over for it now, from its transcript (it is at its limit, stuck or gone)" onClick={() => confirm(`Hand ${cur.id} over now, from its transcript?`) && act('relieve', { session: cur.id, force: true }).then(refresh)}>
+                                    Hand over now
+                                </button>
+                                {!ended(cur) && (
+                                    <button class="btn danger" title="End it now, mid-step" onClick={() => confirm(`Kill ${cur.id} now?`) && act('kill', { session: cur.id })}>
+                                        Kill
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+                    )}
+                </div>
+            </section>
+        );
+    };
+
     // ---------- page ----------
 
     return () => (
@@ -261,8 +625,31 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                     {st.tasks.filter((t) => t.status === 'claimed').length} in progress
                 </span>
                 {st.repo && <span class="dim">{st.repo}</span>}
+                {st.publicUrl && (
+                    <a class="dim" href={st.publicUrl} target="_blank" rel="noreferrer" title="The hub through its Cloudflare tunnel">
+                        {st.publicUrl.replace('https://', '')}
+                    </a>
+                )}
                 {st.error && <span class="err">{st.error}</span>}
+                <button class="btn right" onClick={toggleNotify} title="Browser notifications for new alerts">
+                    {st.notify ? 'Notifications on' : 'Notify me'}
+                </button>
             </header>
+            {activeAlerts.value.length > 0 && (
+                <div class="alerts">
+                    {activeAlerts.value.map((a) => (
+                        <div key={a.id} class={`alert al-${a.severity} ${a.acked ? 'acked' : ''}`}>
+                            <b>{a.title}</b> <span>{a.text}</span>
+                            <span class="dim"> · {ago(a.firstAt, now.value)}</span>
+                            {!a.acked && (
+                                <button class="btn" onClick={() => act('alert-ack', { id: a.id }).then(refresh)} title="Quiet until it resolves or gets worse">
+                                    Ack
+                                </button>
+                            )}
+                        </div>
+                    ))}
+                </div>
+            )}
 
             <main class="grid">
                 <section class="agents">
@@ -278,6 +665,12 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                                 <span class="dot" />
                                 <b>{a.name}</b>
                                 <span class="pill">{OS_LABEL[a.os] ?? a.os}</span>
+                                {a.profile && a.profile !== 'default' && <span class="pill">{a.profile}</span>}
+                                {a.link && (
+                                    <a class="pill" href={a.link} target="_blank" rel="noreferrer" title="Open this cloud session on claude.ai" onClick={(e: Event) => e.stopPropagation()}>
+                                        cloud ↗
+                                    </a>
+                                )}
                                 <span class="dim right">{ago(a.lastSeen, now.value)}</span>
                             </div>
                             <div class="agent-status">{a.status || <span class="dim">idle</span>}</div>
@@ -378,6 +771,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                     </ol>
                 </section>
             </main>
+            <Sessions />
         </div>
     );
 });

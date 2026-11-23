@@ -1,0 +1,41 @@
+# Tests crew and builds the dashboard on every push and pull request.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Velt (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://github.com/velt-lang/velt/releases/latest/download/get-velt.sh | sh -s -- --version 0.6.0 --no-modify-path
+          echo "$HOME/.velt/bin" >> "$GITHUB_PATH"
+      - name: Install Velt (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:VELT_INSTALL_VERSION = "0.6.0"
+          irm https://github.com/velt-lang/velt/releases/latest/download/get-velt.ps1 | iex
+          "$env:LOCALAPPDATA\velt\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - run: velt test
+      - run: velt build --release
+
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - working-directory: web
+        run: npm ci --no-audit --no-fund && npm run build

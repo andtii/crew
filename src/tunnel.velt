@@ -1,0 +1,119 @@
+// `crew hub --tunnel`: puts the hub (dashboard, RPC for remote sessions and runners, GitHub
+// webhooks) on the internet through a Cloudflare Tunnel, by running `cloudflared` beside it and
+// starting it again when it stops.
+//   --tunnel quick    a throwaway https://<random>.trycloudflare.com address (no account)
+//   --tunnel token    a remotely managed tunnel: CREW_TUNNEL_TOKEN from the Cloudflare dashboard
+//                     (Zero Trust > Networks > Tunnels), its public hostname pointed at
+//                     http://127.0.0.1:<port>; --public-url says what that hostname is
+//   --tunnel <name>   a locally managed named tunnel (`cloudflared tunnel create <name>` and a DNS
+//                     route), run with --url to this hub
+
+import { spawn as spawnChild, ChildProcess } from "velt/process/child";
+import { delay } from "velt/time";
+import { say } from "./log";
+import { Store } from "./store";
+import { setting } from "./client";
+
+export function tunnelArgs(mode: string, port: number): string[] {
+  const url = `http://127.0.0.1:${port}`;
+  if (mode === "quick") {
+    return ["tunnel", "--no-autoupdate", "--url", url];
+  }
+  if (mode === "token") {
+    // The token goes in the environment (TUNNEL_TOKEN), not on a command line others can list.
+    return ["tunnel", "--no-autoupdate", "run"];
+  }
+  return ["tunnel", "--no-autoupdate", "run", "--url", url, mode];
+}
+
+// The https://….trycloudflare.com address in a line of cloudflared's log, or "".
+export function quickUrl(line: string): string {
+  const at = line.indexOf("https://");
+  if (at < 0) {
+    return "";
+  }
+  let end = at + 8;
+  while (end < line.length) {
+    const c = line.charAt(end);
+    if (!(c >= "a" && c <= "z") && !(c >= "0" && c <= "9") && c !== "-" && c !== ".") {
+      break;
+    }
+    end++;
+  }
+  const url = line.slice(at, end);
+  return url.endsWith(".trycloudflare.com") && url !== "https://api.trycloudflare.com" ? url : "";
+}
+
+function interesting(line: string): bool {
+  return line.includes("ERR") || line.includes("Registered tunnel connection") || line.includes("error") || line.includes("failed");
+}
+
+// `quick`: the address is the trycloudflare.com one cloudflared logs; otherwise it is --public-url.
+async function readLog(child: ChildProcess, store: shared<Mutex<Store>>, logPath: string, quick: bool): Promise<void> {
+  let rest = "";
+  while (true) {
+    let chunk = "";
+    try {
+      chunk = await child.readStderr();
+    } catch (e) {
+      return;
+    }
+    if (chunk === "") {
+      return;
+    }
+    const all = rest + chunk;
+    const cut = all.lastIndexOf("\n");
+    if (cut < 0) {
+      rest = all;
+      continue;
+    }
+    rest = all.slice(cut + 1);
+    for (const line of all.slice(0, cut).split("\n")) {
+      const url = quick ? quickUrl(line) : "";
+      if (url !== "") {
+        store.with((s) => {
+          s.publicUrl = url;
+        });
+        say(logPath, `tunnel up: ${url}/  (open it once as ${url}/?token=<CREW_TOKEN>; remote machines: CREW_HUB=${url})`);
+      } else if (interesting(line)) {
+        say(logPath, `cloudflared: ${line.trim()}`);
+      }
+    }
+  }
+}
+
+export async function runTunnel(mode: string, port: number, publicUrl: string, store: shared<Mutex<Store>>, logPath: string): Promise<void> {
+  const configured = setting("CREW_CLOUDFLARED");
+  const program = configured !== "" ? configured : "cloudflared";
+  if (publicUrl !== "") {
+    store.with((s) => {
+      s.publicUrl = publicUrl;
+    });
+  }
+  const env = new Map<string, string>();
+  if (mode === "token") {
+    env.set("TUNNEL_TOKEN", setting("CREW_TUNNEL_TOKEN"));
+  }
+  let backoff: i64 = 2000;
+  while (true) {
+    const started = Date.now() as i64;
+    try {
+      const child = spawnChild(program, tunnelArgs(mode, port), { env, stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+      say(logPath, `tunnel (${mode}): cloudflared started`);
+      await readLog(child, store.clone(), logPath, mode === "quick");
+      const code = await child.wait();
+      child.close();
+      say(logPath, `tunnel: cloudflared exited (${code}); starting it again`);
+    } catch (e) {
+      say(logPath, `tunnel: cannot run ${program}: ${e.message} (install cloudflared, or set CREW_CLOUDFLARED)`);
+    }
+    if (mode === "quick" && publicUrl === "") {
+      store.with((s) => {
+        s.publicUrl = "";
+      });
+    }
+    // A tunnel that ran a while starts again at once; one that keeps failing, less and less often.
+    backoff = (Date.now() as i64) - started > 60000 ? 2000 : (backoff * 2 > 60000 ? 60000 : backoff * 2);
+    await delay(backoff);
+  }
+}

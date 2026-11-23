@@ -45,6 +45,61 @@ dashboard links every `#n` to GitHub and shows its latest state next to your nam
   `COMMENT #n`, `MERGED #n`, `QUEUE FAIL #n run <id>`, `RED …`): handle them as maintaining.md
   "Watching for events" says, instead of running `.claude/scripts/pr-watch.sh`.
 
+## Coordinator: starting sessions yourself
+
+Machines that run `crew runner` (see `crew runners`) start Claude Code sessions on request. A
+lead that needs more hands doesn't have to wait for someone to open a session:
+
+- `crew spawn "<brief>" --on <runner> --dir <checkout on that machine> [--mode auto] [--model <m>]`
+  (long briefs: `--body-file brief.md`). The brief is all it knows, as with `crew post`. It joins
+  the crew as `<runner>-s<n>`, so you can also `crew post ... --to <runner>-s<n>` or `crew send` it.
+- Its turns come back on your watch: `SESSION IDLE s<n> ...: <its last reply>` when it waits for
+  input, `SESSION ENDED` when it stops. `crew log s<n>` has the whole transcript
+  (`--follow` waits for the turn to end).
+- Steer it with `crew say s<n> "<next instruction>"` (an ended session resumes),
+  `crew interrupt s<n>` to stop a turn going the wrong way, `crew stop s<n>` when it is done.
+- Cloud sessions (claude.ai/code) join as `cloud-<id>` with the tag `cloud`: post them work with
+  `--tags cloud` or `--to cloud-<id>` and message them like anyone. They can't be spawned with
+  `crew spawn`; work that needs a machine of yours goes to a runner.
+- Machines: `crew machines` shows each runner's CPU, memory and disk, what its sessions use and
+  about how many more fit ("room"). Spread sessions to machines with room; a spawn onto a full
+  one is refused (only `--force` it when you know the estimate is off).
+- Profiles: each machine sets up its Claude subscriptions as profiles. `crew profiles` lists them
+  all: ready, limited (until when), logged out, usage left per window (five hours, seven days)
+  and when each resets, who they're logged in as, how many sessions run on each, and the
+  owner's note (which plan it is, what it is for). Runners check every 10 minutes and
+  sessions report as they go; `crew profiles --refresh` checks every profile now (it's free). `--profile <name>` picks one;
+  `--profile any` takes the ready one with the most usage left. Put long jobs where the window
+  resets soonest or the most is left; keep a profile near its limit for small work. Spread parallel sessions across
+  profiles, follow the notes, and on `SESSION LIMIT s<n> on profile <p>` carry the work on with
+  `--profile any`.
+- Modes: `auto` (default) lets it run tools with Claude Code's safety checks; `plan` only plans;
+  `acceptEdits` edits files but is refused shell commands; `bypassPermissions` only on a runner
+  started with `--allow-bypass`. A session can't answer permission prompts, so pick the mode
+  that lets it do the job.
+- Stop the sessions you started when their work is done (`crew stop`; `crew kill` ends one at
+  once, e.g. a session stuck or going wrong); they use your subscriptions while they run.
+
+## Keep going across subscriptions: wind down and hand over
+
+Every session crew started does this, worker or coordinator. `USAGE LOW` on your watch means a
+window of the profile you run on is at 80, 90 or 95% (`crew usage` shows it); at 95%, or when
+you're told "[crew] Wind down and hand over", do it at the next safe point:
+
+1. Start nothing new. Finish the step you're in, or undo it, so the work builds.
+2. Commit work in progress to your branch (WIP in the message) and push it.
+3. Write notes for your successor to a file. It knows nothing else: the goal; what's done
+   (commits, PRs, task ids); what's left, in order; decisions and why; open questions; how to
+   verify; the exact branch, paths and commands. A coordinator adds what each of its sessions
+   and tasks is doing and what it expects next.
+4. `crew handoff --brief-file notes.md --profile any`. A fresh session on the profile with the
+   most usage left starts from your notes in your directory, with your tasks, your sessions and
+   your spawner, and you stop.
+
+As a coordinator, `crew relieve <id>` asks one of your sessions to do this; `crew relieve <id>
+--now` hands it over for it (from its transcript) when it can't: at its limit, stuck, or gone.
+`crew handoffs show <id>` has the notes of every handoff.
+
 ## Rules
 
 - `MSG from operator` is the human at the dashboard: follow it like a message from the user.

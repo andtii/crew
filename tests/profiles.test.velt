@@ -1,0 +1,41 @@
+import { findProfiles, loginOf, writeProfileFile, readProfileFile, pickDefault } from "../src/profiles";
+import { mkdirSync, writeFileSync } from "velt/fs";
+import { tmpdir } from "velt/os";
+
+// ~/.claude is "default", every ~/.claude-<name> directory is <name>; files and other dot
+// directories are not profiles. --profiles lists them instead.
+export function test_profiles_found_in_home() {
+  const home = `${tmpdir()}/crew-profiles-${Date.now()}`;
+  mkdirSync(`${home}/.claude`, { recursive: true });
+  mkdirSync(`${home}/.claude-work`, { recursive: true });
+  mkdirSync(`${home}/.claude-personal`, { recursive: true });
+  mkdirSync(`${home}/.config`, { recursive: true });
+  writeFileSync(`${home}/.claude.json`, "{}");
+  writeFileSync(`${home}/.claude-notes`, "a file");
+  const ps = findProfiles("", home);
+  assertEq(ps.map((p) => p.name).join(","), "default,personal,work");
+  assertEq(ps[0].dir, "");
+  assertEq(ps[2].dir, `${home}/.claude-work`);
+  const listed = findProfiles("a=~/.claude-a,default=/opt/c", home);
+  assertEq(listed.map((p) => `${p.name}:${p.dir}`).join(","), `default:/opt/c,a:${home}/.claude-a`);
+}
+
+// A profile is logged in when Claude Code wrote its account (or credentials) into its directory;
+// the list in ~/.crew/profiles.json is offered as it is, notes included.
+export function test_logins_and_the_profile_file() {
+  const home = `${tmpdir()}/crew-logins-${Date.now()}`;
+  mkdirSync(`${home}/.claude-work`, { recursive: true });
+  mkdirSync(`${home}/.claude-new`, { recursive: true });
+  writeFileSync(`${home}/.claude-work/.claude.json`, `{"oauthAccount":{"emailAddress":"a@b.c","organizationName":"Acme"}}`);
+  const work = loginOf({ name: "work", dir: `${home}/.claude-work`, note: "" }, home, "", false);
+  assert(work.loggedIn);
+  assertEq(work.account, "a@b.c (Acme)");
+  assert(!loginOf({ name: "new", dir: `${home}/.claude-new`, note: "" }, home, "", false).loggedIn);
+  assertEq(loginOf({ name: "default", dir: "", note: "" }, home, "", true).account, "API key");
+  const crew = `${home}/.crew`;
+  writeProfileFile(crew, { default: "work", profiles: [{ name: "work", dir: "~/.claude-work", note: "Max plan" }] });
+  const f = readProfileFile(crew);
+  const ps = findProfiles("", home, f);
+  assertEq(ps.map((p) => `${p.name}:${p.dir}:${p.note}`).join(","), `work:${home}/.claude-work:Max plan`);
+  assertEq(pickDefault(ps, "", f), "work");
+}

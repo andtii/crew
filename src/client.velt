@@ -7,6 +7,7 @@ import { cwd } from "velt/process";
 import { hostname, platform } from "velt/os";
 import { exec } from "velt/process/child";
 import { DISCOVERY_PORT, Rpc } from "./hub";
+import { extraCa, cloudSessionId } from "./cloud";
 
 // ---- HTTP, with a curl fallback for macOS's Local Network privacy, which blocks unsigned
 // binaries from reaching LAN addresses ("No route to host") until the terminal app is allowed,
@@ -15,6 +16,16 @@ import { DISCOVERY_PORT, Rpc } from "./hub";
 type HttpReply = { status: number; text: string };
 
 let viaCurl = false;
+
+// Extra certificates to trust (a cloud container's egress proxy), read once.
+let caText: string | null = null;
+
+function ca(): string {
+  if (caText == null) {
+    caText = extraCa();
+  }
+  return caText ?? "";
+}
 
 function blockedByMacOs(msg: string): bool {
   return platform() === "darwin" && (msg.includes("os error 65") || msg.includes("No route to host"));
@@ -41,13 +52,15 @@ export async function http(url: string, body: string | null, token: string, secs
       // A hub that stops answering fails the call after `secs`, as curl's -m does, instead of
       // holding the caller (a `crew watch`) forever.
       const signal = AbortSignal.timeout((secs * 1000) as i64);
+      const extra = url.startsWith("https:") ? ca() : "";
       const res = body == null
-        ? await fetch(url, { signal })
+        ? await fetch(url, { signal, ca: extra })
         : await fetch(url, {
           method: "POST",
           headers: { "content-type": "application/json", "x-crew-token": token },
           body,
           signal,
+          ca: extra,
         });
       return { status: res.status, text: await res.text() };
     } catch (e) {
@@ -104,16 +117,28 @@ export function setting(name: string): string {
 // Code session, else the session's own name (from CLAUDE_CODE_SESSION_ID), else the name
 // `crew join` stored for this directory ----
 
-function slug(s: string): string {
+export function slug(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 }
 
 // <host>-<first 4 of the session id>: the same in the hooks and in every command of the session,
 // from any directory, and again when the session is resumed.
 export function sessionName(sid: string): string {
-  const h = slug(hostname().split(".")[0]);
+  // Every cloud container is called "vm": a cloud session is cloud-<id>.
+  const h = cloudSessionId() !== "" ? "cloud" : slug(hostname().split(".")[0]);
   const base = h === "" ? "agent" : h;
   return sid !== "" ? `${base}-${slug(sid).slice(0, 4)}` : base;
+}
+
+// The Claude Code profile this session runs under: "default" for ~/.claude, <name> for
+// ~/.claude-<name>, else the config directory's own name.
+export function profileName(): string {
+  const dir = (process.env.CLAUDE_CONFIG_DIR ?? "").replace(/[\\/]+$/, "");
+  if (dir === "") {
+    return "default";
+  }
+  const base = dir.split(/[\\/]/).pop() ?? "";
+  return base === ".claude" ? "default" : base.startsWith(".claude-") ? base.slice(8) : base;
 }
 
 export function sessionId(): string {
@@ -195,7 +220,11 @@ export function whoAmI(flag: string | null): string {
 }
 
 export function tagsSetting(): string[] {
-  return setting("CREW_TAGS").split(",").map((t) => t.trim()).filter((t) => t !== "");
+  const tags = setting("CREW_TAGS").split(",").map((t) => t.trim()).filter((t) => t !== "");
+  if (cloudSessionId() !== "" && !tags.includes("cloud")) {
+    tags.push("cloud");
+  }
+  return tags;
 }
 
 export function defaultName(): string {

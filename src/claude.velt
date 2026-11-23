@@ -1,0 +1,333 @@
+// Claude Code's headless protocol: `claude -p --input-format stream-json --output-format
+// stream-json --verbose` reads one JSON message per line on stdin and writes one per line on
+// stdout. The same frames @sigx/ai-agent-claude-code maps to agent events; crew only needs a
+// readable transcript, the session id, the cost and when a turn ends.
+
+import { platform } from "velt/os";
+import { existsSync } from "velt/fs";
+import { UsageWindow } from "./store";
+
+// The arguments that start (or resume) a session.
+export function claudeArgs(mode: string, model: string, resume: string): string[] {
+  const a = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--permission-mode", mode];
+  if (model !== "") {
+    a.push("--model", model);
+  }
+  if (resume !== "") {
+    a.push("--resume", resume);
+  }
+  return a;
+}
+
+type UserContent = { role: string; content: string };
+type UserFrame = { type: string; message: UserContent };
+type InterruptRequest = { subtype: string };
+type ControlFrame = { type: string; request_id: string; request: InterruptRequest };
+
+// A user turn, as one stdin line.
+export function userFrame(text: string): string {
+  const f: UserFrame = { type: "user", message: { role: "user", content: text } };
+  return `${JSON.stringify(f)}\n`;
+}
+
+// Stops the running turn (the session stays, waiting for the next message), as the Agent SDK's
+// `interrupt()` does.
+export function interruptFrame(id: string): string {
+  const f: ControlFrame = { type: "control_request", request_id: id, request: { subtype: "interrupt" } };
+  return `${JSON.stringify(f)}\n`;
+}
+
+export type Out = { kind: string; text: string };
+
+// What one stdout line means for the transcript.
+export type Frame = {
+  lines: Out[];
+  claudeId: string; // from system/init
+  model: string;
+  turnEnded: bool; // a `result` frame: the session waits for input
+  cost: f64; // the session's cost so far, or -1
+  limitUntil: f64; // a usage limit was hit: when it resets (s since the epoch; 0 unknown), else -1
+  usage: UsageWindow[]; // the subscription's usage windows, when this frame reports them
+};
+
+function window(name: string, w: JsonValue | null): UsageWindow {
+  const util = w == null ? -1.0 : (w.get("utilization")?.asNumber() ?? -1.0);
+  const resets = w == null ? 0.0 : (w.get("resetsAt")?.asNumber() ?? 0.0);
+  return { window: name, utilization: util, resetsAt: (resets * 1000.0) as i64, status: str(w, "status") };
+}
+
+// The usage windows in a rate_limit_event: `unifiedWindows` when the CLI sends it, else the one
+// window the event is about.
+function windowsOf(info: JsonValue | null): UsageWindow[] {
+  const out: UsageWindow[] = [];
+  if (info == null) {
+    return out;
+  }
+  const uw = info.get("unifiedWindows");
+  if (uw != null && uw.isObject()) {
+    for (const k of uw.keys()) {
+      out.push(window(k, uw.get(k)));
+    }
+    return out;
+  }
+  const which = str(info, "rateLimitType");
+  if (which !== "") {
+    out.push(window(which, info));
+  }
+  return out;
+}
+
+// A usage check: Claude Code started headless and never prompted, asked `get_usage` over its
+// control channel (the Agent SDK's usage call, what /usage shows). No model call, nothing saved,
+// costs nothing; agentic reads its quota the same way.
+export function usageArgs(): string[] {
+  return ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"];
+}
+
+type UsageRequest = { subtype: string; skip_behaviors: bool };
+type UsageControl = { type: string; request_id: string; request: UsageRequest };
+
+export function usageRequestFrame(id: string): string {
+  const f: UsageControl = { type: "control_request", request_id: id, request: { subtype: "get_usage", skip_behaviors: true } };
+  return `${JSON.stringify(f)}\n`;
+}
+
+export type UsageAnswer = { windows: UsageWindow[]; plan: string; note: string };
+
+function percentWindow(name: string, w: JsonValue | null): UsageWindow | null {
+  if (w == null || w.isNull()) {
+    return null;
+  }
+  const pct = w.get("utilization")?.asNumber() ?? -1.0;
+  const util = pct < 0.0 ? -1.0 : (pct > 100.0 ? 1.0 : pct / 100.0);
+  const at = str(w, "resets_at");
+  const resets = at !== "" ? (Date.parse(at) as i64) : 0;
+  return { window: name, utilization: util, resetsAt: resets, status: util >= 1.0 ? "rejected" : util >= 0.8 ? "allowed_warning" : "allowed" };
+}
+
+// The answer to usageRequestFrame(id) in one stdout line, or null when the line is something else.
+export function parseUsageAnswer(line: string, id: string): UsageAnswer | null {
+  const t = line.trim();
+  if (!t.startsWith("{") || !t.includes("control_response")) {
+    return null;
+  }
+  let v = JsonValue.object();
+  try {
+    v = JsonValue.parse(t);
+  } catch (e) {
+    return null;
+  }
+  const resp = v.get("response");
+  if (str(v, "type") !== "control_response" || resp == null || str(resp, "request_id") !== id) {
+    return null;
+  }
+  if (str(resp, "subtype") !== "success") {
+    return { windows: [], plan: "", note: `usage not available: ${str(resp, "error")}` };
+  }
+  const u = resp.get("response");
+  const plan = str(u, "subscription_type");
+  const limits = u == null ? null : u.get("rate_limits");
+  const available = u != null && (u.get("rate_limits_available")?.asBool() ?? false);
+  if (!available || limits == null || limits.isNull()) {
+    return { windows: [], plan, note: "Claude Code reports no plan limits for this login (an API key, or not a subscription)" };
+  }
+  const out: UsageWindow[] = [];
+  for (const name of ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"]) {
+    const w = percentWindow(name, limits.get(name));
+    if (w != null) {
+      out.push(w);
+    }
+  }
+  const scoped = limits.get("model_scoped");
+  if (scoped != null && scoped.isArray()) {
+    for (let i: i64 = 0; i < scoped.len(); i++) {
+      const m = scoped.at(i);
+      const label = str(m, "display_name").toLowerCase().replace(/[^a-z0-9]+/g, "_");
+      const w = percentWindow(`seven_day_${label !== "" ? label : "model"}`, m);
+      if (w != null && out.find((x) => x.window === w.window) == null) {
+        out.push(w);
+      }
+    }
+  }
+  const extra = limits.get("extra_usage");
+  if (extra != null && !extra.isNull() && (extra.get("is_enabled")?.asBool() ?? false)) {
+    const w = percentWindow("extra_usage", extra);
+    if (w != null) {
+      out.push(w);
+    }
+  }
+  return { windows: out, plan, note: "" };
+}
+
+function clip(s: string, max: i64): string {
+  return s.length > max ? `${s.slice(0, max - 3)}...` : s;
+}
+
+function str(v: JsonValue | null, key: string): string {
+  if (v == null) {
+    return "";
+  }
+  const x = v.get(key);
+  if (x == null) {
+    return "";
+  }
+  return x.asString() ?? "";
+}
+
+// The one argument that says what a tool call does.
+function toolBrief(name: string, input: JsonValue | null): string {
+  for (const key of ["command", "file_path", "path", "pattern", "url", "description", "query", "prompt"]) {
+    const v = str(input, key);
+    if (v !== "") {
+      return `${name}: ${clip(v.split("\n")[0], 200)}`;
+    }
+  }
+  return input == null ? name : `${name} ${clip(input.stringify(), 200)}`;
+}
+
+function resultText(v: JsonValue | null): string {
+  if (v == null) {
+    return "";
+  }
+  if (v.isString()) {
+    return v.asString() ?? "";
+  }
+  if (v.isArray()) {
+    const parts: string[] = [];
+    for (let i: i64 = 0; i < v.len(); i++) {
+      const t = str(v.at(i), "text");
+      if (t !== "") {
+        parts.push(t);
+      }
+    }
+    return parts.join("\n");
+  }
+  return v.stringify();
+}
+
+export function parseFrame(line: string): Frame {
+  const f: Frame = { lines: [], claudeId: "", model: "", turnEnded: false, cost: -1.0, limitUntil: -1.0, usage: [] };
+  const t = line.trim();
+  if (t === "" || !t.startsWith("{")) {
+    if (t !== "") {
+      f.lines.push({ kind: "system", text: clip(t, 500) });
+    }
+    return f;
+  }
+  let v = JsonValue.object();
+  try {
+    v = JsonValue.parse(t);
+  } catch (e) {
+    f.lines.push({ kind: "system", text: clip(t, 500) });
+    return f;
+  }
+  const type = str(v, "type");
+  // Sub-agent frames carry the Task call they belong to.
+  const nested = str(v, "parent_tool_use_id") !== "";
+  const pre = nested ? "↳ " : "";
+  if (type === "system") {
+    if (str(v, "subtype") === "init") {
+      f.claudeId = str(v, "session_id");
+      f.model = str(v, "model");
+      f.lines.push({ kind: "system", text: `claude ${f.model} in ${str(v, "cwd")} (${str(v, "permissionMode")})` });
+    }
+    return f;
+  }
+  if (type === "assistant" || type === "user") {
+    const msg = v.get("message");
+    const content = msg == null ? null : msg.get("content");
+    if (content == null || !content.isArray()) {
+      return f;
+    }
+    for (let i: i64 = 0; i < content.len(); i++) {
+      const b = content.at(i);
+      const bt = str(b, "type");
+      if (bt === "text" && type === "assistant") {
+        const text = str(b, "text");
+        if (text.trim() !== "") {
+          f.lines.push({ kind: "assistant", text: `${pre}${text}` });
+        }
+      } else if (bt === "tool_use") {
+        f.lines.push({ kind: "tool", text: `${pre}${toolBrief(str(b, "name"), b == null ? null : b.get("input"))}` });
+      } else if (bt === "tool_result") {
+        const isErr = b != null && (b.get("is_error")?.asBool() ?? false);
+        const text = resultText(b == null ? null : b.get("content"));
+        f.lines.push({ kind: isErr ? "tool-error" : "tool-result", text: `${pre}${clip(text.trim(), 600)}` });
+      }
+    }
+    return f;
+  }
+  if (type === "rate_limit_event") {
+    // A subscription's usage window: "rejected" means this profile can't go on until it resets.
+    const info = v.get("rate_limit_info");
+    const status = str(info, "status");
+    f.usage = windowsOf(info);
+    if (status === "rejected" || status === "allowed_warning") {
+      const resets = info == null ? 0.0 : (info.get("resetsAt")?.asNumber() ?? 0.0);
+      const when = resets > 0.0 ? `, resets ${new Date(resets * 1000.0).toISOString()}` : "";
+      const which = str(info, "rateLimitType");
+      if (status === "rejected") {
+        f.limitUntil = resets;
+      }
+      f.lines.push(status === "rejected"
+        ? { kind: "limit", text: `usage limit reached (${which !== "" ? which : "subscription"}${when})` }
+        : { kind: "system", text: `close to the usage limit (${which}${when})` });
+    }
+    return f;
+  }
+  if (type === "result") {
+    f.turnEnded = true;
+    f.claudeId = str(v, "session_id");
+    f.cost = v.get("total_cost_usd")?.asNumber() ?? -1.0;
+    const sub = str(v, "subtype");
+    const turns = v.get("num_turns")?.asNumber() ?? 0.0;
+    const isErr = v.get("is_error")?.asBool() ?? false;
+    const what = sub === "success" && !isErr ? "turn done" : `turn ended: ${sub}${isErr ? " (error)" : ""}`;
+    const res = str(v, "result");
+    f.lines.push({ kind: isErr ? "error" : "result", text: `${what}, ${turns as i64} steps${f.cost >= 0.0 ? `, $${(Math.round(f.cost * 100.0) / 100.0)}` : ""}${isErr && res !== "" ? `: ${clip(res, 300)}` : ""}` });
+    return f;
+  }
+  return f;
+}
+
+// Splits what a pipe gave so far into whole lines; `rest` is the unfinished last one.
+export type Split = { lines: string[]; rest: string };
+
+export function splitLines(buf: string): Split {
+  const cut = buf.lastIndexOf("\n");
+  if (cut < 0) {
+    return { lines: [], rest: buf };
+  }
+  return { lines: buf.slice(0, cut).split("\n"), rest: buf.slice(cut + 1) };
+}
+
+// The program to start for `claude`. On Windows the npm install is a `claude.cmd` shim, which
+// only cmd.exe runs (as @sigx/ai-agent-node resolves executables through PATH and PATHEXT):
+// returns the program and the arguments that go before Claude's own.
+export type Exe = { program: string; pre: string[] };
+
+export function resolveClaude(configured: string): Exe {
+  if (configured !== "" && (configured.includes("/") || configured.includes("\\"))) {
+    if (platform() === "win32" && configured.toLowerCase().endsWith(".cmd")) {
+      return { program: "cmd", pre: ["/d", "/s", "/c", configured] };
+    }
+    return { program: configured, pre: [] };
+  }
+  const name = configured !== "" ? configured : "claude";
+  if (platform() !== "win32") {
+    return { program: name, pre: [] };
+  }
+  const path = process.env.PATH ?? process.env.Path ?? "";
+  for (const dir of path.split(";")) {
+    if (dir === "") {
+      continue;
+    }
+    if (existsSync(`${dir}\\${name}.exe`)) {
+      return { program: `${dir}\\${name}.exe`, pre: [] };
+    }
+    if (existsSync(`${dir}\\${name}.cmd`)) {
+      return { program: "cmd", pre: ["/d", "/s", "/c", `${dir}\\${name}.cmd`] };
+    }
+  }
+  return { program: name, pre: [] };
+}

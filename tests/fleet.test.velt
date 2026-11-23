@@ -1,0 +1,442 @@
+import { emptyState, Store, Session, ProfileInfo } from "../src/store";
+import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve } from "../src/fleet";
+import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, usageRequestFrame, parseUsageAnswer } from "../src/claude";
+import { readFileSync } from "velt/fs";
+import { quickUrl, tunnelArgs } from "../src/tunnel";
+
+function lastKind(st: Store): string {
+  return st.s.events[st.s.events.length - 1].kind;
+}
+
+// A runner joins, a lead spawns a session on it, the runner gets one start command with the
+// session's crew name, and the lead hears when the turn ends and when the session ends.
+export function test_spawn_report_and_events() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "mac.local", "darwin", ["/Users/a/code"], false, [], 1000);
+  const s = spawnSession(st, "lead", null, null, "/Users/a/code/x", "fix the build", "", "", "", 1000);
+  assertEq(s.id, "s1");
+  assertEq(s.agent, "mac-s1");
+  assertEq(s.mode, "auto");
+  assertEq(s.status, "queued");
+  const cmds = takeCommands(st, "mac");
+  assertEq(cmds.length, 1);
+  assertEq(cmds[0].kind, "start");
+  assertEq(cmds[0].agent, "mac-s1");
+  assertEq(takeCommands(st, "mac").length, 0);
+
+  report(st, "mac", "s1", [], "working", "", -1.0, "", "/Users/a/code/x", 1100);
+  assertEq(lastKind(st), "session.started");
+  report(st, "mac", "s1", [{ kind: "assistant", text: "Fixed it in #12." }], "idle", "abc", 0.5, "", "", 1200);
+  const ev = st.s.events[st.s.events.length - 1];
+  assertEq(ev.kind, "session.idle");
+  assertEq(ev.to ?? "", "lead");
+  assert(ev.text.includes("Fixed it in #12."));
+  // Addressed to the lead only: other agents don't hear it.
+  assertEq(st.eventsFor("lead", 0).filter((e) => e.kind === "session.idle").length, 1);
+  assertEq(st.eventsFor("other", 0).filter((e) => e.kind.startsWith("session.")).length, 0);
+  assertEq(st.sessions[0].claudeId, "abc");
+  assertEq(st.sessions[0].turns, 1);
+
+  say(st, "lead", "s1", "now add a test", 1300);
+  assertEq(takeCommands(st, "mac")[0].kind, "say");
+  interrupt(st, "operator", "mac-s1", 1350);
+  assertEq(takeCommands(st, "mac")[0].kind, "interrupt");
+  stop(st, "lead", "s1", 1400);
+  assertEq(st.sessions[0].status, "stopping");
+  // Lines while stopping don't make it look alive again.
+  report(st, "mac", "s1", [], "idle", "", -1.0, "", "", 1450);
+  assertEq(st.sessions[0].status, "stopping");
+  report(st, "mac", "s1", [], "exited", "", -1.0, "exited", "", 1500);
+  assertEq(st.sessions[0].status, "exited");
+  assertEq(lastKind(st), "session.exited");
+}
+
+export function test_only_spawner_or_operator_controls() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0);
+  spawnSession(st, "lead", "mac", null, "", "hi", "plan", "", "", 0);
+  let refused = false;
+  try {
+    say(st, "stranger", "s1", "hello", 1);
+  } catch (e) {
+    refused = e.status === 403;
+  }
+  assert(refused);
+  say(st, "operator", "s1", "hello", 1);
+}
+
+export function test_bypass_needs_a_runner_that_allows_it() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0);
+  let refused = false;
+  try {
+    spawnSession(st, "lead", "mac", null, "", "hi", "bypassPermissions", "", "", 0);
+  } catch (e) {
+    refused = e.status === 403;
+  }
+  assert(refused);
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  assertEq(spawnSession(st, "lead", "mac", null, "", "hi", "bypassPermissions", "", "", 0).mode, "bypassPermissions");
+}
+
+// Several runners: the spawner names one (or an OS that only one has).
+export function test_picking_a_runner() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0);
+  runnerJoin(st, "box", "h2", "linux", ["/y"], false, [], 0);
+  let ambiguous = false;
+  try {
+    spawnSession(st, "lead", null, null, "", "hi", "", "", "", 0);
+  } catch (e) {
+    ambiguous = e.status === 409;
+  }
+  assert(ambiguous);
+  assertEq(spawnSession(st, "lead", null, "linux", "", "hi", "", "", "", 0).runner, "box");
+}
+
+// A runner that comes back without a session lost it; saying something resumes it.
+export function test_runner_restart_loses_sessions_and_say_resumes() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0);
+  spawnSession(st, "lead", "mac", null, "", "hi", "", "", "", 0);
+  takeCommands(st, "mac");
+  report(st, "mac", "s1", [], "working", "cid-1", -1.0, "", "", 1);
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, ["s1"], 2);
+  assertEq(st.sessions[0].status, "working");
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 3);
+  assertEq(st.sessions[0].status, "lost");
+  say(st, "lead", "s1", "carry on", 4);
+  const c = takeCommands(st, "mac");
+  assertEq(c[0].kind, "start");
+  assertEq(c[0].resume, "cid-1");
+}
+
+// A state written before profiles existed still loads.
+export function test_state_from_before_profiles_loads() {
+  const st = new Store(JSON.parse(`{"agents":[],"tasks":[],"events":[],"nextTask":1,"nextSeq":1,"runners":[{"name":"mac","host":"h","os":"darwin","roots":["/x"],"bypass":false,"lastSeen":0}],"sessions":[{"id":"s1","runner":"mac","os":"darwin","dir":"","by":"lead","title":"t","mode":"auto","model":"","agent":"mac-s1","status":"idle","claudeId":"c","cost":0.0,"turns":1,"exit":"","created":0,"updated":0,"lines":[],"nextLine":1}],"commands":[],"nextSession":2,"nextCommand":1}`));
+  assertEq(st.sessions.length, 1);
+  say(st, "lead", "s1", "hi", 1);
+  assertEq(takeCommands(st, "mac")[0].kind, "say");
+}
+
+// An old state file has no sessions: it loads, and saving adds them.
+export function test_state_from_before_sessions_loads() {
+  const st = new Store(JSON.parse(`{"agents":[],"tasks":[],"events":[],"nextTask":1,"nextSeq":1}`));
+  assertEq(st.sessions.length, 0);
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0);
+  spawnSession(st, "lead", "mac", null, "", "hi", "", "", "", 0);
+  assert(JSON.stringify(st.s).includes(`"sessions":[{"id":"s1"`));
+}
+
+export function test_claude_frames() {
+  const init = parseFrame(`{"type":"system","subtype":"init","cwd":"/w","session_id":"sid","model":"m","permissionMode":"auto"}`);
+  assertEq(init.claudeId, "sid");
+  assertEq(init.lines[0].kind, "system");
+  const a = parseFrame(`{"type":"assistant","message":{"content":[{"type":"text","text":"hello"},{"type":"tool_use","name":"Bash","input":{"command":"ls -la\\npwd"}}]},"parent_tool_use_id":null}`);
+  assertEq(a.lines.length, 2);
+  assertEq(a.lines[0].text, "hello");
+  assertEq(a.lines[1].text, "Bash: ls -la");
+  const r = parseFrame(`{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":[{"type":"text","text":"denied"}]}]},"parent_tool_use_id":"t1"}`);
+  assertEq(r.lines[0].kind, "tool-error");
+  assertEq(r.lines[0].text, "↳ denied");
+  const done = parseFrame(`{"type":"result","subtype":"success","is_error":false,"num_turns":3,"total_cost_usd":0.1234,"session_id":"sid","result":"ok"}`);
+  assert(done.turnEnded);
+  assertEq(done.lines[0].kind, "result");
+  assert(done.cost > 0.12);
+  assertEq(parseFrame(`{"type":"stream_event","event":{}}`).lines.length, 0);
+  assertEq(parseFrame("not json").lines[0].kind, "system");
+}
+
+export function test_claude_input_and_args() {
+  assertEq(userFrame("hi \"x\""), `{"type":"user","message":{"role":"user","content":"hi \\"x\\""}}\n`);
+  assert(interruptFrame("crew-1").includes(`"subtype":"interrupt"`));
+  const a = claudeArgs("plan", "opus", "sid");
+  assert(a.includes("--resume") && a.includes("sid") && a.includes("plan") && a.includes("stream-json"));
+  const s = splitLines("a\nb\nc");
+  assertEq(s.lines.join(","), "a,b");
+  assertEq(s.rest, "c");
+}
+
+export function test_tunnel_url_and_args() {
+  assertEq(quickUrl("2026-11-23T10:00:00Z INF |  https://calm-river-12ab.trycloudflare.com                 |"), "https://calm-river-12ab.trycloudflare.com");
+  assertEq(quickUrl("INF Requesting new quick Tunnel on https://api.trycloudflare.com/x..."), "");
+  assertEq(quickUrl("nothing here"), "");
+  assert(tunnelArgs("quick", 4747).includes("http://127.0.0.1:4747"));
+  assertEq(tunnelArgs("crew", 4747)[tunnelArgs("crew", 4747).length - 1], "crew");
+}
+
+// Several subscriptions on one machine: a session runs under the profile asked for, a profile the
+// runner doesn't have is refused, and without --on the runner that has the profile is picked.
+export function test_profiles() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, ["default", "work", "personal"]);
+  runnerJoin(st, "box", "h2", "linux", ["/y"], false, [], 0, ["default"]);
+  const s = spawnSession(st, "lead", null, null, "", "hi", "", "", "", 0, "work");
+  assertEq(s.runner, "mac");
+  assertEq(s.profile ?? "", "work");
+  assertEq(takeCommands(st, "mac")[0].profile ?? "", "work");
+  let refused = false;
+  try {
+    spawnSession(st, "lead", "box", null, "", "hi", "", "", "", 0, "work");
+  } catch (e) {
+    refused = e.status === 404;
+  }
+  assert(refused);
+  // The runner says which profile a session without one ran under.
+  const d = spawnSession(st, "lead", "box", null, "", "hi", "", "", "", 0);
+  report(st, "box", d.id, [], "working", "", -1.0, "", "", 1, "default");
+  assertEq(st.sessions[1].profile ?? "", "default");
+  // A resume keeps the profile: its transcript lives in that profile's directory.
+  report(st, "mac", "s1", [], "working", "cid", -1.0, "", "", 1, "work");
+  report(st, "mac", "s1", [], "exited", "", -1.0, "", "", 2);
+  takeCommands(st, "mac");
+  say(st, "lead", "s1", "again", 3);
+  assertEq(takeCommands(st, "mac")[0].profile ?? "", "work");
+}
+
+// A spent subscription: the spawner hears SESSION LIMIT with the profile, to go on elsewhere.
+export function test_usage_limit_reaches_the_spawner() {
+  const f = parseFrame(`{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1795773600,"rateLimitType":"five_hour"}}`);
+  assertEq(f.lines[0].kind, "limit");
+  assert(f.lines[0].text.includes("five_hour"));
+  assertEq(parseFrame(`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}`).lines.length, 0);
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, ["default", "work"]);
+  spawnSession(st, "lead", "mac", null, "", "hi", "", "", "", 0, "work");
+  report(st, "mac", "s1", [{ kind: f.lines[0].kind, text: f.lines[0].text }], "", "", -1.0, "", "", 1);
+  const ev = st.s.events[st.s.events.length - 1];
+  assertEq(ev.kind, "session.limit");
+  assertEq(ev.to ?? "", "lead");
+  assert(ev.text.includes("profile work"));
+}
+
+function info(name: string, loggedIn: bool): ProfileInfo {
+  return { name, note: "", account: "", loggedIn, limitedUntil: 0, limit: "" };
+}
+
+// Profiles the machines set up: a coordinator lists them with their state, `--profile any` takes
+// the ready one with the fewest sessions, a usage limit takes a profile out until it resets (and
+// a runner restart doesn't bring it back early), a logged-out profile is never picked.
+export function test_profile_rows_any_and_limits() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("work", true), info("personal", true), info("old", false)]);
+  runnerJoin(st, "box", "h2", "linux", ["/y"], false, [], 0, [], [info("team", true)]);
+  assertEq(profileRows(st, 0).map((p) => `${p.runner}/${p.name}:${p.state}`).join(","), "mac/work:ready,mac/personal:ready,mac/old:logged out,box/team:ready");
+  const a = spawnSession(st, "lead", null, null, "", "one", "", "", "", 0, "any");
+  assertEq(`${a.runner}/${a.profile ?? ""}`, "mac/work");
+  const b = spawnSession(st, "lead", null, null, "", "two", "", "", "", 0, "any");
+  assertEq(`${b.runner}/${b.profile ?? ""}`, "mac/personal");
+  const c = spawnSession(st, "lead", null, "linux", "", "three", "", "", "", 0, "any");
+  assertEq(`${c.runner}/${c.profile ?? ""}`, "box/team");
+  let refused = false;
+  try {
+    spawnSession(st, "lead", "mac", null, "", "x", "", "", "", 0, "old");
+  } catch (e) {
+    refused = e.status === 409 && e.message.includes("not logged in");
+  }
+  assert(refused);
+
+  report(st, "mac", a.id, [{ kind: "limit", text: "usage limit reached (five_hour)" }], "", "", -1.0, "", "", 10, "", 5000);
+  const w = profileRows(st, 10).find((p) => p.name === "work");
+  assertEq(w?.state ?? "", "limited");
+  assertEq(w?.limitedUntil ?? 0, 5000);
+  refused = false;
+  try {
+    spawnSession(st, "lead", "mac", null, "", "x", "", "", "", 10, "work");
+  } catch (e) {
+    refused = e.status === 409 && e.message.includes("usage limit");
+  }
+  assert(refused);
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [a.id, b.id], 20, [], [info("work", true), info("personal", true), info("old", false)]);
+  assertEq(profileRows(st, 20).find((p) => p.name === "work")?.state ?? "", "limited");
+  // After the reset it is ready again.
+  assertEq(profileRows(st, 6000).find((p) => p.name === "work")?.state ?? "", "ready");
+}
+
+// Usage: what Claude Code reports with each request is kept per profile; `any` takes the one with
+// the most left; a refused window takes it out until that window resets.
+export function test_usage_per_profile() {
+  const f = parseFrame(`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1795773600,"rateLimitType":"seven_day","unifiedWindows":{"five_hour":{"utilization":0.42,"resetsAt":1795700000,"status":"allowed"},"seven_day":{"utilization":0.6,"resetsAt":1795773600,"status":"allowed"}}}}`);
+  assertEq(f.usage.length, 2);
+  assertEq(f.usage[0].window, "five_hour");
+  assertEq(f.usage[1].resetsAt, 1795773600000);
+  const one = parseFrame(`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","utilization":0.3,"resetsAt":10,"rateLimitType":"five_hour"}}`);
+  assertEq(one.usage[0].window, "five_hour");
+
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("work", true), info("spare", true)]);
+  applyUsage(st, "mac", "work", f.usage, 100);
+  applyUsage(st, "mac", "spare", [{ window: "five_hour", utilization: 0.1, resetsAt: 1795700000000, status: "allowed" }], 100);
+  const rows = profileRows(st, 200);
+  assert(rows[0].used > 0.59 && rows[0].used < 0.61);
+  assertEq(rows[0].usageAt, 100);
+  assertEq(spawnSession(st, "lead", null, null, "", "x", "", "", "", 200, "any").profile ?? "", "spare");
+  // A runner restart keeps what was learnt.
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, ["s1"], 300, [], [info("work", true), info("spare", true)]);
+  assertEq(profileRows(st, 300)[0].usage.length, 2);
+  // Refused: limited until that window resets.
+  applyUsage(st, "mac", "spare", [{ window: "five_hour", utilization: 1.0, resetsAt: 9000, status: "rejected" }], 400);
+  assertEq(profileRows(st, 500)[1].state, "limited");
+  assertEq(profileRows(st, 9001)[1].state, "ready");
+  // A probe is asked of each logged-in profile of a live runner.
+  assertEq(probeUsage(st, null, 500), 2);
+  assertEq(takeCommands(st, "mac").filter((c) => c.kind === "probe").length, 2);
+}
+
+function usageLine(file: string, id: string): string {
+  return `{"type":"control_response","response":{"subtype":"success","request_id":"${id}","response":${readFileSync(file)}}}`;
+}
+
+// get_usage on a Max account (recorded by agentic): the five-hour and weekly windows, the
+// per-model week, the plan; a signed-out profile says why there are no numbers.
+export function test_get_usage_answer() {
+  assert(usageRequestFrame("u1").includes(`"subtype":"get_usage"`));
+  const a = parseUsageAnswer(usageLine("tests/fixtures/usage-max.json", "u1"), "u1");
+  assert(a != null);
+  const max = a ?? { windows: [], plan: "", note: "" };
+  assertEq(max.plan, "max");
+  assertEq(max.windows.map((w) => `${w.window}:${Math.round(w.utilization * 100.0)}`).join(","), "five_hour:4,seven_day:4,seven_day_fable:0");
+  assertEq(max.windows[1].resetsAt, Date.parse("2026-09-25T10:00:00.224983+00:00") as i64);
+  assert(parseUsageAnswer(usageLine("tests/fixtures/usage-max.json", "u1"), "other") == null);
+  const out = parseUsageAnswer(usageLine("tests/fixtures/usage-signed-out.json", "u2"), "u2");
+  assertEq(out?.windows.length ?? -1, 0);
+  assert((out?.note ?? "").includes("no plan limits"));
+
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("work", true)]);
+  applyUsage(st, "mac", "work", max.windows, 10, max.plan, "");
+  // A session's stream then reports one window: the others stay.
+  applyUsage(st, "mac", "work", [{ window: "five_hour", utilization: 0.5, resetsAt: 1, status: "allowed" }], 20);
+  const row = profileRows(st, 0)[0];
+  assertEq(row.plan, "max");
+  assertEq(row.usage.length, 3);
+  assertEq(row.usage.find((w) => w.window === "five_hour")?.utilization ?? 0.0, 0.5);
+}
+
+// A self-driving coordinator: it hears when its profile fills up, and hands over to a successor
+// on another profile, which inherits its sessions and tasks; it stops itself.
+export function test_usage_alerts_and_handoff() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "mac.local", "darwin", ["/x"], false, [], 0, [], [info("work", true), info("spare", true)]);
+  runnerJoin(st, "box", "box", "linux", ["/y"], false, [], 0, [], [info("team", true)]);
+  // The operator starts coordinator c1 on mac/work; it spawns a worker and posts a task.
+  const c1 = spawnSession(st, "operator", "mac", null, "/x/repo", "coordinate", "auto", "", "", 0, "work");
+  report(st, "mac", c1.id, [], "working", "cid-c1", -1.0, "", "", 1, "work");
+  const w = spawnSession(st, c1.agent, "box", null, "/y", "work", "auto", "", "", 1, "team");
+  st.post(c1.agent, "a task", "", null, null, [], 1);
+  takeCommands(st, "mac");
+  takeCommands(st, "box");
+  assertEq(ownProfile(st, c1.agent, 2).name, "work");
+
+  // The weekly window crosses 90%: c1 hears it (once), the worker on another profile doesn't.
+  applyUsage(st, "mac", "work", [{ window: "seven_day", utilization: 0.85, resetsAt: 999999999, status: "allowed" }], 3);
+  applyUsage(st, "mac", "work", [{ window: "seven_day", utilization: 0.91, resetsAt: 999999999, status: "allowed" }], 4);
+  applyUsage(st, "mac", "work", [{ window: "seven_day", utilization: 0.92, resetsAt: 999999999, status: "allowed" }], 5);
+  const low = st.eventsFor(c1.agent, 0).filter((e) => e.kind === "usage.low");
+  assertEq(low.length, 2);
+  assert(low[1].text.includes("seven_day 91%"));
+  assertEq(st.eventsFor(w.agent, 0).filter((e) => e.kind === "usage.low").length, 0);
+
+  // Handoff: never onto its own profile; the most usage left wins.
+  applyUsage(st, "box", "team", [{ window: "seven_day", utilization: 0.5, resetsAt: 999999999, status: "allowed" }], 6);
+  applyUsage(st, "mac", "spare", [{ window: "seven_day", utilization: 0.1, resetsAt: 999999999, status: "allowed" }], 6);
+  const h = handoff(st, c1.agent, "notes: keep #12 moving", null, null, "any", "", "", "", false, 7);
+  const c2 = h.successor;
+  assertEq(`${c2.runner}/${c2.profile ?? ""}`, "mac/spare");
+  assertEq(c2.by, "operator");
+  assertEq(c2.dir, "/x/repo");
+  assertEq(h.sessions.join(","), w.id);
+  assertEq(st.sessions.find((x) => x.id === w.id)?.by ?? "", c2.agent);
+  assertEq(st.s.tasks[0].from, c2.agent);
+  assert(h.stopping);
+  assertEq(st.sessions.find((x) => x.id === c1.id)?.status ?? "", "stopping");
+  const start = takeCommands(st, "mac").find((c) => c.kind === "start");
+  assert((start?.text ?? "").includes("You continue the work of mac-s1"));
+  assert((start?.text ?? "").includes(`session ${w.id}`));
+  assert((start?.text ?? "").includes("notes: keep #12 moving"));
+  // The successor now controls the worker; the old coordinator's name no longer does.
+  say(st, c2.agent, w.id, "carry on", 8);
+}
+
+export function test_kill() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("work", true)]);
+  const s = spawnSession(st, "lead", "mac", null, "", "x", "", "", "", 0, "work");
+  takeCommands(st, "mac");
+  report(st, "mac", s.id, [], "working", "cid", -1.0, "", "", 1);
+  kill(st, "lead", s.id, 2);
+  assertEq(takeCommands(st, "mac")[0].kind, "kill");
+  report(st, "mac", s.id, [], "failed", "", -1.0, "exit code 143", "", 3);
+  assertEq(st.sessions[0].status, "exited");
+}
+
+export function test_killed_keeps_its_reason() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("work", true)]);
+  const s = spawnSession(st, "lead", "mac", null, "", "x", "", "", "", 0, "work");
+  report(st, "mac", s.id, [], "working", "cid", -1.0, "", "", 1);
+  kill(st, "operator", s.id, 2);
+  report(st, "mac", s.id, [], "failed", "", -1.0, "exit code 143", "", 3);
+  assertEq(st.sessions[0].exit, "killed by operator");
+}
+
+// A worker hands over too: its successor holds its task, answers to its spawner, keeps its
+// directory and mode, and the notes are kept.
+export function test_worker_handoff_and_relieve() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("work", true), info("spare", true)]);
+  const lead = "lead";
+  const w = spawnSession(st, lead, "mac", null, "/x/repo", "fix the flaky test", "acceptEdits", "", "", 0, "work");
+  report(st, "mac", w.id, [{ kind: "assistant", text: "found the race in pool.rs" }], "working", "cid", -1.0, "", "", 1, "work");
+  const t = st.post(lead, "flaky test", "", w.agent, null, [], 1);
+  st.claim(w.agent, t.id, 1);
+  takeCommands(st, "mac");
+
+  // Its profile reaches 95%: it is asked to wind down, once.
+  applyUsage(st, "mac", "work", [{ window: "five_hour", utilization: 0.96, resetsAt: 999999999, status: "allowed" }], 2);
+  const asked = takeCommands(st, "mac").filter((c) => c.kind === "say" && c.session === w.id);
+  assertEq(asked.length, 1);
+  assert(asked[0].text.includes("Wind down and hand over"));
+  applyUsage(st, "mac", "work", [{ window: "seven_day", utilization: 0.97, resetsAt: 999999999, status: "allowed" }], 3);
+  assertEq(takeCommands(st, "mac").filter((c) => c.kind === "say").length, 0);
+
+  // It hands over itself.
+  const h = handoff(st, w.agent, "notes: race in pool.rs, branch fix/flaky, WIP pushed", null, null, "any", "", "", "", false, 4);
+  const n = h.successor;
+  assertEq(n.profile ?? "", "spare");
+  assertEq(n.by, lead);
+  assertEq(n.dir, "/x/repo");
+  assertEq(n.mode, "acceptEdits");
+  assertEq(n.continues ?? "", w.id);
+  assertEq(st.task(t.id).claimedBy ?? "", n.agent);
+  assertEq(st.task(t.id).status, "claimed");
+  assertEq(h.tasks.join(","), `${t.id}`);
+  const rec = (st.s.handoffs ?? [])[0];
+  assertEq(rec.from, w.agent);
+  assertEq(rec.to, n.agent);
+  assert(rec.notes.includes("branch fix/flaky"));
+  assertEq(st.sessions.find((x) => x.id === w.id)?.exit ?? "", `handed over to ${n.agent}`);
+  // The lead hears about it.
+  assert(st.eventsFor(lead, 0).some((e) => e.kind === "handoff"));
+
+  // relieve: a live session is asked; one at its limit is handed over by crew from its transcript.
+  takeCommands(st, "mac");
+  report(st, "mac", n.id, [{ kind: "assistant", text: "rebased onto main" }], "working", "cid2", -1.0, "", "", 5, "spare");
+  relieve(st, lead, n.id, "", false, "", 6);
+  assert(takeCommands(st, "mac").some((c) => c.kind === "say" && c.session === n.id));
+  st.runners[0].profileInfo = [info("work", true), { name: "spare", note: "", account: "", loggedIn: true, limitedUntil: 999999, limit: "usage limit reached (five_hour)" }];
+  // work is at 97%: still ready; the successor lands there.
+  const m = relieve(st, lead, n.id, "", false, "", 7);
+  assertEq(m.continues ?? "", n.id);
+  const start = takeCommands(st, "mac").find((c) => c.kind === "start");
+  assert((start?.text ?? "").includes("written by crew"));
+  assert((start?.text ?? "").includes("rebased onto main"));
+  assertEq(st.task(t.id).claimedBy ?? "", m.agent);
+  let refused = false;
+  try {
+    relieve(st, "stranger", m.id, "", false, "", 8);
+  } catch (e) {
+    refused = e.status === 403;
+  }
+  assert(refused);
+}

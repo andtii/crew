@@ -1,0 +1,116 @@
+# Builds crew for every platform and publishes a GitHub release with the binaries and the
+# dashboard, on a version tag (git tag v0.2.0 && git push origin v0.2.0) or by hand (Actions >
+# release > Run workflow, which makes a prerelease named after the commit).
+#
+# Assets are named crew-<os>-<uname -m>, the names a hub serves at /dl/ and the cloud setup
+# script asks for: crew-linux-x86_64, crew-linux-aarch64, crew-darwin-arm64, crew-darwin-x86_64,
+# crew-win32-x86_64.exe; crew-web.tar.gz is the built dashboard; SHA256SUMS lists them all.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  VELT_VERSION: "0.6.0"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            asset: crew-linux-x86_64
+          - os: ubuntu-24.04-arm
+            asset: crew-linux-aarch64
+          - os: macos-15
+            asset: crew-darwin-arm64
+          - os: macos-15-intel
+            asset: crew-darwin-x86_64
+          - os: windows-2025
+            asset: crew-win32-x86_64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Velt (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://github.com/velt-lang/velt/releases/latest/download/get-velt.sh | sh -s -- --version "$VELT_VERSION" --no-modify-path
+          echo "$HOME/.velt/bin" >> "$GITHUB_PATH"
+
+      - name: Install Velt (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:VELT_INSTALL_VERSION = $env:VELT_VERSION
+          irm https://github.com/velt-lang/velt/releases/latest/download/get-velt.ps1 | iex
+          "$env:LOCALAPPDATA\velt\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - name: Test
+        run: velt test
+
+      - name: Build
+        run: velt build --release
+
+      - name: Name the binary
+        shell: bash
+        run: |
+          mkdir -p out
+          if [ "$RUNNER_OS" = Windows ]; then cp target/velt/crew.exe "out/${{ matrix.asset }}"; else cp target/velt/crew "out/${{ matrix.asset }}"; fi
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: out/${{ matrix.asset }}
+
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the dashboard
+        working-directory: web
+        run: npm ci --no-audit --no-fund && npm run build
+      - name: Pack it
+        run: |
+          mkdir -p out
+          tar -czf out/crew-web.tar.gz -C web dist
+          cp claude/commands/crew.md out/crew.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crew-web
+          path: out/*
+
+  release:
+    needs: [build, web]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            tag="${GITHUB_REF_NAME}"
+            gh release create "$tag" dist/* --title "crew $tag" --generate-notes --target "$GITHUB_SHA"
+          else
+            tag="build-${GITHUB_SHA::7}"
+            gh release create "$tag" dist/* --title "crew ${GITHUB_SHA::7}" --notes "Built from ${GITHUB_SHA} by hand." --prerelease --target "$GITHUB_SHA"
+          fi
+          echo "published $tag"

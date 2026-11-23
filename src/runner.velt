@@ -1,0 +1,538 @@
+// `crew runner`: starts and drives Claude Code sessions on this machine for the crew. It
+// long-polls the hub for commands (start, say, interrupt, stop), runs each session as
+// `claude -p` over stream-json, and reports what the session says, line by line.
+
+import { spawn as spawnChild, exec, ChildProcess } from "velt/process/child";
+import { platform, hostname } from "velt/os";
+import { realpathSync, statSync, existsSync } from "velt/fs";
+import { delay } from "velt/time";
+import { call, hubUrl, slug } from "./client";
+import { Command, ProfileInfo, UsageWindow } from "./store";
+import { sample, CpuTicks } from "./machine";
+import { timeout } from "velt/task";
+import { Profile, ProfileFile, readProfileFile, findProfiles, pickDefault, profileFor, describe } from "./profiles";
+import { say } from "./log";
+import { LineIn } from "./fleet";
+import { claudeArgs, userFrame, interruptFrame, parseFrame, splitLines, resolveClaude, usageArgs, usageRequestFrame, parseUsageAnswer, UsageAnswer } from "./claude";
+
+// The machine's profiles are read again on every poll, so `crew profile add` on this machine, or a
+// /login, reaches the crew without restarting the runner.
+export type RunnerOptions = {
+  name: string;
+  roots: string[];
+  bypass: bool;
+  claude: string;
+  log: string;
+  profileSpec: string; // --profiles / CREW_PROFILES; "" = ~/.crew/profiles.json or discovery
+  defaultProfile: string; // --default-profile / CREW_DEFAULT_PROFILE; "" = the file's or "default"
+  home: string;
+  crewHome: string;
+  maxSessions: i64; // 0 = no cap
+};
+
+type Offer = { profiles: Profile[]; dflt: string; info: ProfileInfo[] };
+
+function offer(o: RunnerOptions): Offer {
+  let file: ProfileFile | null = null;
+  try {
+    file = readProfileFile(o.crewHome);
+  } catch (e) {
+    // a broken file: discovery until it is fixed
+  }
+  const profiles = findProfiles(o.profileSpec, o.home, file);
+  const own = process.env.CLAUDE_CONFIG_DIR ?? "";
+  const key = (process.env.ANTHROPIC_API_KEY ?? "") !== "";
+  return { profiles, dflt: pickDefault(profiles, o.defaultProfile, file), info: describe(profiles, o.home, own, key) };
+}
+
+type Procs = shared<Mutex<Map<string, ChildProcess>>>;
+
+export function defaultRunnerName(): string {
+  const h = slug(hostname().split(".")[0]);
+  return h === "" ? "runner" : h;
+}
+
+function expand(p: string): string {
+  const home = process.env.HOME ?? process.env.USERPROFILE ?? "";
+  return p === "~" ? home : p.startsWith("~/") ? `${home}${p.slice(1)}` : p;
+}
+
+// Where a session may start: `dir` (default: the first root) when it is a directory inside one
+// of the roots, after symlinks are resolved.
+export function placeDir(roots: string[], dir: string): string {
+  if (roots.length === 0) {
+    throw new Error("this runner has no --root");
+  }
+  const want = expand(dir === "" ? roots[0] : dir);
+  let real = "";
+  try {
+    real = realpathSync(want);
+  } catch (e) {
+    throw new Error(`no directory ${want} on this machine`);
+  }
+  if (!statSync(real).isDirectory()) {
+    throw new Error(`${want} is not a directory`);
+  }
+  const sep = platform() === "win32" ? "\\" : "/";
+  for (const root of roots) {
+    let r = "";
+    try {
+      r = realpathSync(expand(root));
+    } catch (e) {
+      continue;
+    }
+    const base = r.endsWith(sep) ? r : `${r}${sep}`;
+    if (real === r || real.startsWith(base)) {
+      return real;
+    }
+  }
+  throw new Error(`${want} is outside this runner's roots (${roots.join(", ")})`);
+}
+
+function clip(s: string, max: i64): string {
+  return s.length > max ? `${s.slice(0, max - 3)}...` : s;
+}
+
+// Reports to the hub, trying again a few times while it is away; a report it never takes is
+// dropped (the session goes on).
+async function report(me: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, profile: string = "", limitUntil: i64 = -1, usage: UsageWindow[] = []): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      await call({ op: "session-out", as: me, session: id, lines, status, claudeId, cost, exit, dir, profile, limitUntil, usage });
+      return;
+    } catch (e) {
+      if (e.message.includes("no session")) {
+        return;
+      }
+      await delay(2000);
+    }
+  }
+}
+
+// The runner's log: stdout, or the file `--log` names (a scheduled task has no console).
+function tell(log: string, msg: string): void {
+  if (log === "") {
+    console.log(msg);
+  } else {
+    say(log, msg);
+  }
+}
+
+// Sends `signal` to the session's process and the processes it started (its Bash commands), as
+// @sigx/ai-agent-node kills a process tree: taskkill /T on Windows, the children first elsewhere.
+async function killTree(child: ChildProcess, signal: string): Promise<void> {
+  try {
+    if (platform() === "win32") {
+      await exec("taskkill", ["/T", "/F", "/PID", `${child.pid}`]);
+      return;
+    }
+    await exec("pkill", [signal === "SIGKILL" ? "-KILL" : "-TERM", "-P", `${child.pid}`]);
+  } catch (e) {
+    // no pkill: the session's own process still goes
+  }
+  try {
+    child.kill(signal);
+  } catch (e) {
+    // already gone
+  }
+}
+
+// Reads the session's stdout to its end, turning each stream-json line into transcript lines.
+async function pump(me: string, log: string, id: string, child: ChildProcess, procs: Procs, stderrTail: shared<Mutex<string[]>>): Promise<void> {
+  let rest = "";
+  while (true) {
+    let chunk = "";
+    try {
+      chunk = await child.readStdout();
+    } catch (e) {
+      break;
+    }
+    if (chunk === "") {
+      break;
+    }
+    const sp = splitLines(rest + chunk);
+    rest = sp.rest;
+    const out: LineIn[] = [];
+    let status = "";
+    let claudeId = "";
+    let cost = -1.0;
+    let limitUntil: i64 = -1;
+    let usage: UsageWindow[] = [];
+    for (const l of sp.lines) {
+      const f = parseFrame(l);
+      for (const o of f.lines) {
+        out.push({ kind: o.kind, text: o.text });
+      }
+      if (f.claudeId !== "") {
+        claudeId = f.claudeId;
+      }
+      if (f.cost >= 0.0) {
+        cost = f.cost;
+      }
+      if (f.usage.length > 0) {
+        usage = f.usage;
+      }
+      if (f.limitUntil >= 0.0) {
+        limitUntil = f.limitUntil > 0.0 ? (f.limitUntil * 1000.0) as i64 : 0;
+      }
+      if (f.turnEnded) {
+        status = "idle";
+      }
+    }
+    if (out.length > 0 || status !== "" || claudeId !== "" || usage.length > 0) {
+      await report(me, id, out, status, claudeId, cost, "", "", "", limitUntil, usage);
+    }
+  }
+  let code: i64 = -1;
+  try {
+    code = await child.wait();
+  } catch (e) {
+    // the handle is gone; the process is too
+  }
+  procs.with((m) => {
+    m.delete(id);
+  });
+  try {
+    child.close();
+  } catch (e) {
+    // closed already
+  }
+  await delay(200); // the last of stderr
+  const tail: string = stderrTail.with((t) => t.join("\n"));
+  const exit = code === 0 ? "exited" : `exit code ${code}${tail !== "" ? `: ${clip(tail, 400)}` : ""}`;
+  tell(log, `crew runner ${me}: ${id} ${exit}`);
+  await report(me, id, [], code === 0 ? "exited" : "failed", "", -1.0, exit, "");
+}
+
+// Keeps the last lines Claude wrote to stderr (why it failed to start, mostly).
+async function pumpErr(child: ChildProcess, tail: shared<Mutex<string[]>>): Promise<void> {
+  while (true) {
+    let chunk = "";
+    try {
+      chunk = await child.readStderr();
+    } catch (e) {
+      return;
+    }
+    if (chunk === "") {
+      return;
+    }
+    tail.with((t) => {
+      for (const l of chunk.split("\n")) {
+        if (l.trim() !== "") {
+          t.push(l.trim());
+        }
+      }
+      while (t.length > 8) {
+        t.shift();
+      }
+    });
+  }
+}
+
+async function finisher(child: ChildProcess): Promise<void> {
+  await delay(2000);
+  if (child.exitCode == null) {
+    await killTree(child, "SIGKILL");
+  }
+}
+
+// After a stop: the session gets 10 seconds to end its turn and exit, then it is killed.
+async function reaper(child: ChildProcess): Promise<void> {
+  await delay(10000);
+  if (child.exitCode == null) {
+    await killTree(child, "SIGTERM");
+    await delay(5000);
+    if (child.exitCode == null) {
+      await killTree(child, "SIGKILL");
+    }
+  }
+}
+
+function intro(c: Command, runnerName: string): string {
+  return `[crew] crew started you on ${runnerName} for ${c.by}. Your crew name is ${c.agent}: every crew command in your shell acts as you. ${c.by} reads your replies, so end each turn with a short report of what you did and found (with PR and issue numbers). \`crew help\` lists how to delegate to and message other sessions.\n\n`;
+}
+
+async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer): Promise<void> {
+  const held: bool = procs.with((m) => m.has(c.session));
+  if (held) {
+    return;
+  }
+  let dir = "";
+  try {
+    dir = placeDir(o.roots, c.dir);
+  } catch (e) {
+    await report(o.name, c.session, [{ kind: "error", text: e.message }], "failed", "", -1.0, e.message, "");
+    return;
+  }
+  const asked = c.profile ?? "";
+  const profileName = asked !== "" ? asked : now.dflt;
+  const profile = profileFor(now.profiles, profileName);
+  if (profile == null) {
+    const why = `no profile ${profileName} on this runner (${now.profiles.map((p) => p.name).join(", ")})`;
+    await report(o.name, c.session, [{ kind: "error", text: why }], "failed", "", -1.0, why, dir);
+    return;
+  }
+  if (profile.dir !== "" && !existsSync(profile.dir)) {
+    const why = `profile ${profile.name}: no directory ${profile.dir}`;
+    await report(o.name, c.session, [{ kind: "error", text: why }], "failed", "", -1.0, why, dir);
+    return;
+  }
+  const exe = resolveClaude(o.claude);
+  const args: string[] = [];
+  for (const a of exe.pre) {
+    args.push(a);
+  }
+  for (const a of claudeArgs(c.mode, c.model, c.resume)) {
+    args.push(a);
+  }
+  const env = new Map<string, string>();
+  env.set("CREW_NAME", c.agent);
+  env.set("CREW_AS", c.agent);
+  env.set("CREW_SESSION", c.session);
+  env.set("CREW_SPAWNED_BY", c.by);
+  env.set("CREW_HUB", hub);
+  // The profile: its config directory holds its login, so the session bills that subscription.
+  // A resumed session runs under the profile it started with (its transcript lives there).
+  if (profile.dir !== "") {
+    env.set("CLAUDE_CONFIG_DIR", profile.dir);
+  }
+  let child: ChildProcess | null = null;
+  try {
+    child = spawnChild(exe.program, args, { cwd: dir, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  } catch (e) {
+    const why = `cannot start ${exe.program}: ${e.message} (crew runner --claude <path>)`;
+    await report(o.name, c.session, [{ kind: "error", text: why }], "failed", "", -1.0, why, dir);
+    return;
+  }
+  if (child == null) {
+    return;
+  }
+  const ch = child;
+  procs.with((m) => {
+    m.set(c.session, ch);
+  });
+  tell(o.log, `crew runner ${o.name}: ${c.session} started ${c.resume !== "" ? `(resuming ${c.resume}) ` : ""}in ${dir} as ${c.agent}, mode ${c.mode}, profile ${profile.name}`);
+  const tail = shared(new Mutex<string[]>([]));
+  spawn(pumpErr(ch, tail.clone()));
+  spawn(pump(o.name, o.log, c.session, ch, procs.clone(), tail.clone()));
+  const text = c.resume === "" ? `${intro(c, o.name)}${c.text}` : c.text;
+  if (c.text.trim() !== "") {
+    try {
+      await ch.write(userFrame(text));
+    } catch (e) {
+      // it died at once; pump reports how
+    }
+  }
+  await report(o.name, c.session, [], c.text.trim() !== "" ? "working" : "idle", "", -1.0, "", dir, profile.name);
+}
+
+// Asks Claude Code, under one profile, for its usage (`get_usage` on the control channel, as
+// /usage shows it): no model call, nothing saved, and the process doesn't join the crew
+// (CREW_DISABLE). It is stopped as soon as it has answered.
+async function readUsage(child: ChildProcess, id: string): Promise<UsageAnswer | null> {
+  let rest = "";
+  while (true) {
+    const chunk = await child.readStdout();
+    if (chunk === "") {
+      return null;
+    }
+    const sp = splitLines(rest + chunk);
+    rest = sp.rest;
+    for (const l of sp.lines) {
+      const a = parseUsageAnswer(l, id);
+      if (a != null) {
+        return a;
+      }
+    }
+  }
+}
+
+async function probe(o: RunnerOptions, name: string, now: Offer): Promise<void> {
+  const p = profileFor(now.profiles, name);
+  if (p == null) {
+    return;
+  }
+  const exe = resolveClaude(o.claude);
+  const args: string[] = [];
+  for (const a of exe.pre) {
+    args.push(a);
+  }
+  for (const a of usageArgs()) {
+    args.push(a);
+  }
+  const env = new Map<string, string>();
+  env.set("CREW_DISABLE", "1");
+  if (p.dir !== "") {
+    env.set("CLAUDE_CONFIG_DIR", p.dir);
+  }
+  let child: ChildProcess | null = null;
+  try {
+    child = spawnChild(exe.program, args, { cwd: o.home, env, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+  } catch (e) {
+    tell(o.log, `crew runner ${o.name}: usage of ${name}: cannot start ${exe.program}: ${e.message}`);
+    return;
+  }
+  if (child == null) {
+    return;
+  }
+  const ch = child;
+  const id = `usage-${Date.now()}`;
+  let answer: UsageAnswer | null = null;
+  try {
+    await ch.write(usageRequestFrame(id));
+    answer = await timeout(readUsage(ch, id), 20000);
+  } catch (e) {
+    tell(o.log, `crew runner ${o.name}: usage of ${name}: ${e.message}`);
+  }
+  try {
+    await ch.closeStdin();
+  } catch (e) {
+    // gone already
+  }
+  await delay(300);
+  if (ch.exitCode == null) {
+    await killTree(ch, "SIGTERM");
+  }
+  try {
+    ch.close();
+  } catch (e) {
+    // closed
+  }
+  if (answer == null) {
+    return;
+  }
+  const a = answer;
+  tell(o.log, `crew runner ${o.name}: usage of ${name}${a.plan !== "" ? ` (${a.plan})` : ""}: ${a.windows.length > 0 ? a.windows.map((w) => `${w.window} ${Math.round(w.utilization * 100.0)}%`).join(", ") : a.note}`);
+  try {
+    await call({ op: "profile-usage", as: o.name, profile: name, usage: a.windows, plan: a.plan, text: a.note });
+  } catch (e) {
+    // the next check tells the hub
+  }
+}
+
+// Every 30 s: the machine's CPU, memory and disk, and what its sessions use, to the hub.
+async function machineLoop(o: RunnerOptions, procs: Procs): Promise<void> {
+  let ticks: CpuTicks = { total: 0, idle: 0 };
+  const dir = o.roots.length > 0 ? o.roots[0].replace(/^~/, o.home) : o.home;
+  while (true) {
+    const pids: i64[] = procs.with((m) => {
+      const out: i64[] = [];
+      for (const c of m.values()) {
+        out.push(c.pid as i64);
+      }
+      return out;
+    });
+    try {
+      const s = await sample(pids, dir, o.maxSessions, ticks);
+      ticks = s.ticks;
+      await call({ op: "runner-stats", as: o.name, machine: s.stats });
+    } catch (e) {
+      // the hub is away; the next sample goes
+    }
+    await delay(30000);
+  }
+}
+
+// How often the runner checks its profiles' usage by itself (it costs nothing).
+const USAGE_EVERY_MS: i64 = 600000;
+
+async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer): Promise<void> {
+  if (c.kind === "probe") {
+    spawn(probe(o, c.profile ?? "", now));
+    return;
+  }
+  if (c.kind === "start") {
+    await start(o, c, procs, hub, now);
+    return;
+  }
+  const found: ChildProcess | null = procs.with((m) => m.get(c.session) ?? null);
+  if (found == null) {
+    await report(o.name, c.session, [], "lost", "", -1.0, "this runner no longer holds it", "");
+    return;
+  }
+  const child = found;
+  try {
+    if (c.kind === "say") {
+      await child.write(userFrame(c.text));
+      await report(o.name, c.session, [], "working", "", -1.0, "", "");
+    } else if (c.kind === "interrupt") {
+      await child.write(interruptFrame(`crew-${c.n}`));
+    } else if (c.kind === "stop") {
+      try {
+        await child.write(interruptFrame(`crew-${c.n}`));
+      } catch (e) {
+        // not listening any more
+      }
+      await child.closeStdin();
+      spawn(reaper(child));
+    } else if (c.kind === "kill") {
+      // At once: the tree now, SIGKILL if it lingers.
+      await killTree(child, "SIGTERM");
+      spawn(finisher(child));
+    }
+  } catch (e) {
+    await report(o.name, c.session, [{ kind: "error", text: `${c.kind}: ${e.message}` }], "", "", -1.0, "", "");
+  }
+}
+
+export async function runRunner(o: RunnerOptions): Promise<void> {
+  const procs: Procs = shared(new Mutex<Map<string, ChildProcess>>(new Map<string, ChildProcess>()));
+  let joined = false;
+  let failures = 0;
+  let offered = "";
+  let checked: i64 = 0;
+  spawn(machineLoop(o, procs.clone()));
+  tell(o.log, `crew runner ${o.name}: sessions may start in ${o.roots.join(", ")}${o.bypass ? " (bypassPermissions allowed)" : ""}`);
+  while (true) {
+    try {
+      const hub = await hubUrl(failures > 0);
+      const now = offer(o);
+      // Profiles changed on this machine (added, logged in, out): tell the hub.
+      const key = JSON.stringify(now.info);
+      if (key !== offered) {
+        joined = false;
+        tell(o.log, `crew runner ${o.name}: profiles ${now.info.map((p) => `${p.name}${p.loggedIn ? "" : " (not logged in)"}`).join(", ")}; default ${now.dflt}`);
+      }
+      if (!joined) {
+        const live: string[] = procs.with((m) => {
+          const ids: string[] = [];
+          for (const k of m.keys()) {
+            ids.push(k);
+          }
+          return ids;
+        });
+        await call({ op: "runner-join", as: o.name, host: hostname(), os: platform(), roots: o.roots, bypass: o.bypass, ids: live, profileInfo: now.info });
+        joined = true;
+        offered = key;
+        tell(o.log, `crew runner ${o.name}: on the hub at ${hub}`);
+      }
+      // Usage of every logged-in profile, now and then: coordinators choose by it.
+      const t = Date.now() as i64;
+      if (t - checked >= USAGE_EVERY_MS) {
+        checked = t;
+        for (const p of now.info) {
+          if (p.loggedIn) {
+            spawn(probe(o, p.name, now));
+          }
+        }
+      }
+      const cmds = JSON.parse<Command[]>(await call({ op: "runner-poll", as: o.name, wait: 25 }));
+      if (failures > 0) {
+        tell(o.log, `crew runner ${o.name}: hub back`);
+      }
+      failures = 0;
+      for (const c of cmds) {
+        tell(o.log, `crew runner ${o.name}: ${c.session} ${c.kind}`);
+        await act(o, c, procs.clone(), hub, offer(o));
+      }
+    } catch (e) {
+      failures++;
+      // Join again once the hub is back: it may have restarted without us.
+      joined = false;
+      if (failures === 1) {
+        tell(o.log, `crew runner ${o.name}: hub unreachable (${e.message}); retrying`);
+      }
+      await delay(5000);
+    }
+  }
+}

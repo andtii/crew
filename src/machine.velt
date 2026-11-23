@@ -1,0 +1,268 @@
+// How much room a runner's machine has: CPU, memory, disk, what its sessions use, and an
+// estimate of how many more sessions fit. Linux reads /proc; macOS asks sysctl, memory_pressure
+// and ps; Windows asks CIM through PowerShell. Every reading may be missing (-1): the estimate
+// uses what there is.
+
+import { exec } from "velt/process/child";
+import { platform, availableParallelism } from "velt/os";
+import { readFileSync, existsSync } from "velt/fs";
+import { MachineStats } from "./store";
+
+// CPU time counters from /proc/stat, kept between samples for a CPU percentage on Linux.
+export type CpuTicks = { total: i64; idle: i64 };
+
+export type Sample = { stats: MachineStats; ticks: CpuTicks };
+
+const MB: i64 = 1048576;
+
+function num(s: string): i64 {
+  const n = parseInt(s.trim(), 10);
+  return isNaN(n) ? -1 : (n as i64);
+}
+
+function fnum(s: string): f64 {
+  const n = parseFloat(s.trim());
+  return isNaN(n) ? -1.0 : n;
+}
+
+// /proc/meminfo: "MemTotal:  16318412 kB" -> bytes.
+export function meminfo(text: string, key: string): i64 {
+  for (const line of text.split("\n")) {
+    if (line.startsWith(`${key}:`)) {
+      const kb = num(line.slice(key.length + 1).replace("kB", ""));
+      return kb < 0 ? -1 : kb * 1024;
+    }
+  }
+  return -1;
+}
+
+export function cpuTicks(stat: string): CpuTicks {
+  const first = stat.split("\n")[0];
+  const f = first.trim().split(/\s+/).slice(1).map((x) => num(x));
+  let total: i64 = 0;
+  for (const x of f) {
+    if (x > 0) {
+      total += x;
+    }
+  }
+  const idle = (f.length > 3 ? f[3] : 0) + (f.length > 4 && f[4] > 0 ? f[4] : 0);
+  return { total, idle };
+}
+
+// `df -Pk <dir>`: total and available bytes of its filesystem.
+export function dfBytes(out: string): i64[] {
+  const lines = out.trim().split("\n");
+  if (lines.length < 2) {
+    return [-1, -1];
+  }
+  const f = lines[lines.length - 1].trim().split(/\s+/);
+  if (f.length < 4) {
+    return [-1, -1];
+  }
+  const total = num(f[1]);
+  const avail = num(f[3]);
+  return [total < 0 ? -1 : total * 1024, avail < 0 ? -1 : avail * 1024];
+}
+
+// `ps -A -o pid=,ppid=,rss=`: the resident memory (bytes) of each root's whole process tree.
+export function treeRss(ps: string, roots: i64[]): i64[] {
+  const pids: i64[] = [];
+  const parents: i64[] = [];
+  const rss: i64[] = [];
+  for (const line of ps.split("\n")) {
+    const f = line.trim().split(/\s+/);
+    if (f.length >= 3) {
+      pids.push(num(f[0]));
+      parents.push(num(f[1]));
+      rss.push(num(f[2]));
+    }
+  }
+  return roots.map((root) => {
+    let sum: i64 = 0;
+    const todo: i64[] = [root];
+    let guard = 0;
+    while (todo.length > 0 && guard < 10000) {
+      guard++;
+      const p = todo.pop() ?? -1;
+      for (let i = 0; i < pids.length; i++) {
+        if (pids[i] === p && rss[i] > 0) {
+          sum += rss[i] * 1024;
+        }
+        if (parents[i] === p) {
+          todo.push(pids[i]);
+        }
+      }
+    }
+    return sum;
+  });
+}
+
+// How many more sessions fit: memory left after a reserve (10% of it, at least 1 GiB) over what a
+// session takes here (measured, else 700 MiB), and half a core each of what the CPU has free.
+// A --max-sessions cap applies on top.
+export function roomFor(m: MachineStats, running: i64, maxSessions: i64): i64 {
+  const per = running > 0 && m.sessionsRss > 0 ? m.sessionsRss / running : 700 * MB;
+  let room: i64 = 1000;
+  if (m.memTotal > 0 && m.memAvail >= 0) {
+    const reserve = m.memTotal / 10 > 1024 * MB ? m.memTotal / 10 : 1024 * MB;
+    const spare = m.memAvail - reserve;
+    room = spare > 0 ? spare / (per > 0 ? per : 700 * MB) : 0;
+  }
+  const cores = m.cores > 0 ? (m.cores as f64) : 1.0;
+  let busy = -1.0;
+  if (m.load1 >= 0.0) {
+    busy = m.load1;
+  } else if (m.cpu >= 0.0) {
+    busy = m.cpu * cores;
+  }
+  if (busy >= 0.0) {
+    const free = cores - busy;
+    const cpuRoom = free > 0.0 ? Math.floor(free / 0.5) as i64 : 0;
+    if (cpuRoom < room) {
+      room = cpuRoom;
+    }
+  }
+  if (maxSessions > 0) {
+    const capRoom = maxSessions - running > 0 ? maxSessions - running : 0;
+    if (capRoom < room) {
+      room = capRoom;
+    }
+  }
+  return room;
+}
+
+function blank(): MachineStats {
+  return {
+    at: Date.now() as i64, cores: availableParallelism(), load1: -1.0, cpu: -1.0, memTotal: -1, memAvail: -1,
+    diskTotal: -1, diskAvail: -1, sessions: 0, sessionsRss: -1, room: -1, maxSessions: 0,
+  };
+}
+
+async function unixTrees(pids: i64[]): Promise<i64> {
+  if (pids.length === 0) {
+    return 0;
+  }
+  try {
+    const r = await exec("ps", ["-A", "-o", "pid=,ppid=,rss="]);
+    let sum: i64 = 0;
+    for (const x of treeRss(r.stdout, pids)) {
+      sum += x;
+    }
+    return sum;
+  } catch (e) {
+    return -1;
+  }
+}
+
+async function unixDisk(m: MachineStats, dir: string): Promise<void> {
+  try {
+    const d = dfBytes((await exec("df", ["-Pk", dir])).stdout);
+    m.diskTotal = d[0];
+    m.diskAvail = d[1];
+  } catch (e) {
+    // no df
+  }
+}
+
+async function linux(m: MachineStats, prev: CpuTicks): Promise<CpuTicks> {
+  let ticks: CpuTicks = { total: 0, idle: 0 };
+  try {
+    const mem = readFileSync("/proc/meminfo");
+    m.memTotal = meminfo(mem, "MemTotal");
+    m.memAvail = meminfo(mem, "MemAvailable");
+    m.load1 = fnum(readFileSync("/proc/loadavg").split(" ")[0]);
+    ticks = cpuTicks(readFileSync("/proc/stat"));
+    const dt = ticks.total - prev.total;
+    if (prev.total > 0 && dt > 0) {
+      m.cpu = 1.0 - ((ticks.idle - prev.idle) as f64) / (dt as f64);
+    }
+  } catch (e) {
+    // no /proc (a container without it)
+  }
+  return ticks;
+}
+
+async function macos(m: MachineStats): Promise<void> {
+  try {
+    const s = (await exec("sysctl", ["-n", "hw.memsize", "vm.loadavg"])).stdout.split("\n");
+    m.memTotal = num(s[0]);
+    // "{ 1.83 1.95 2.10 }"
+    m.load1 = s.length > 1 ? fnum(s[1].replace("{", "").trim().split(" ")[0]) : -1.0;
+  } catch (e) {
+    // no sysctl
+  }
+  try {
+    // "System-wide memory free percentage: 41%": what macOS itself counts as available.
+    const out = (await exec("memory_pressure", [])).stdout;
+    const at = out.indexOf("free percentage:");
+    if (at >= 0 && m.memTotal > 0) {
+      const pct = fnum(out.slice(at + 16).split("%")[0]);
+      if (pct >= 0.0) {
+        m.memAvail = ((m.memTotal as f64) * pct / 100.0) as i64;
+      }
+    }
+  } catch (e) {
+    // no memory_pressure
+  }
+  try {
+    let sum = 0.0;
+    for (const l of (await exec("ps", ["-A", "-o", "%cpu="])).stdout.split("\n")) {
+      const x = fnum(l);
+      if (x > 0.0) {
+        sum += x;
+      }
+    }
+    m.cpu = sum / 100.0 / (m.cores > 0 ? (m.cores as f64) : 1.0);
+  } catch (e) {
+    // no ps
+  }
+}
+
+const WIN_QUERY = "$o=Get-CimInstance Win32_OperatingSystem; $c=(Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average; $d=Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='$($env:SystemDrive)'\"; \"$($o.TotalVisibleMemorySize) $($o.FreePhysicalMemory) $c $($d.Size) $($d.FreeSpace)\"; Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $([math]::Round($_.WorkingSetSize/1024))\" }";
+
+async function windows(m: MachineStats, pids: i64[]): Promise<void> {
+  try {
+    const out = (await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", WIN_QUERY])).stdout.split("\n");
+    const f = out[0].trim().split(/\s+/);
+    if (f.length >= 5) {
+      m.memTotal = num(f[0]) * 1024;
+      m.memAvail = num(f[1]) * 1024;
+      m.cpu = fnum(f[2]) / 100.0;
+      m.diskTotal = num(f[3]);
+      m.diskAvail = num(f[4]);
+    }
+    if (pids.length > 0) {
+      let sum: i64 = 0;
+      for (const x of treeRss(out.slice(1).join("\n"), pids)) {
+        sum += x;
+      }
+      m.sessionsRss = sum;
+    }
+  } catch (e) {
+    // no PowerShell
+  }
+}
+
+// One sample. `pids` are the runner's sessions; `prev` the last CPU counters (Linux).
+export async function sample(pids: i64[], dir: string, maxSessions: i64, prev: CpuTicks): Promise<Sample> {
+  const m = blank();
+  m.sessions = pids.length as i64;
+  m.maxSessions = maxSessions;
+  let ticks = prev;
+  const os = platform();
+  if (os === "linux") {
+    ticks = await linux(m, prev);
+  } else if (os === "darwin") {
+    await macos(m);
+  }
+  if (os === "win32") {
+    await windows(m, pids);
+  } else {
+    m.sessionsRss = await unixTrees(pids);
+    if (existsSync(dir)) {
+      await unixDisk(m, dir);
+    }
+  }
+  m.room = roomFor(m, m.sessions, maxSessions);
+  return { stats: m, ticks };
+}

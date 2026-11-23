@@ -3,11 +3,20 @@
 
 import { serve, serveFile, resolveUnder, HttpServer } from "http-server";
 import { bindUdp } from "velt/net/udp";
-import { existsSync, readFileSync, writeFile, rename, mkdirSync, removeSync, appendFileSync } from "velt/fs";
+import { existsSync, readFileSync, writeFile, rename, mkdirSync, removeSync } from "velt/fs";
 import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe } from "./github";
-import { Store, State, CrewError, emptyState, Event, OPERATOR } from "./store";
+import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow, MachineStats } from "./store";
+import { LineIn, runner, profileRows, applyUsage, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session } from "./fleet";
+import { say } from "./log";
+import { runTunnel } from "./tunnel";
+import { cloudScript, extraCa } from "./cloud";
+import { platform, arch } from "velt/os";
+import { evaluate, worthPushing, push, ack, Notice } from "./alerts";
+import { setting } from "./client";
+
+export { say } from "./log";
 
 export const DISCOVERY_PORT = 47470;
 
@@ -27,6 +36,28 @@ export type Rpc = {
   since?: i64;
   wait?: i64;
   all?: bool;
+  // sessions and runners
+  session?: string;
+  on?: string;
+  mode?: string;
+  model?: string;
+  roots?: string[];
+  bypass?: bool;
+  ids?: string[];
+  lines?: LineIn[];
+  claudeId?: string;
+  cost?: f64;
+  exit?: string;
+  profile?: string;
+  profiles?: string[];
+  profileInfo?: ProfileInfo[];
+  limitUntil?: i64;
+  usage?: UsageWindow[];
+  plan?: string;
+  keep?: bool;
+  machine?: MachineStats;
+  force?: bool;
+  link?: string;
 };
 
 type Reply = { status: number; body: string };
@@ -61,12 +92,14 @@ function orNull(v: string | undefined): string | null {
 // Applies one RPC. Returns the reply and whether the state changed.
 function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
   const me = r.as ?? "";
-  if (me !== "" && me !== OPERATOR && r.op !== "leave") {
+  // A runner is not an agent: its requests don't put it on the crew.
+  const byRunner = r.op.startsWith("runner-") || r.op === "session-out" || r.op === "profile-usage";
+  if (me !== "" && me !== OPERATOR && r.op !== "leave" && !byRunner) {
     st.touch(me, now);
   }
   switch (r.op) {
     case "join":
-      return ok(st.join(need(r.as, "name"), r.host ?? "", r.os ?? "", r.tags ?? [], r.dir ?? "", now));
+      return ok(st.join(need(r.as, "name"), r.host ?? "", r.os ?? "", r.tags ?? [], r.dir ?? "", now, r.profile ?? "", r.link ?? ""));
     case "leave":
       return ok({ released: st.leave(need(r.as, "name"), now) });
     case "status": {
@@ -107,8 +140,81 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
         polls: st.polls,
         repo,
         now,
+        runners: st.runners,
+        sessions: st.sessions.map((x) => summary(x)),
+        profiles: profileRows(st, now),
+        alerts: (st.s.alerts ?? []).filter((x) => x.resolvedAt === 0 || now - x.resolvedAt < 3600000),
+        handoffs: (st.s.handoffs ?? []).slice((st.s.handoffs ?? []).length > 20 ? (st.s.handoffs ?? []).length - 20 : 0),
+        publicUrl: st.publicUrl,
       });
     }
+    case "runners":
+      return ok(st.runners);
+    case "profiles":
+      return ok(profileRows(st, now));
+    case "runner-stats": {
+      const rn = runner(st, need(r.as, "runner name"));
+      if (rn != null && r.machine != null) {
+        rn.machine = r.machine;
+        rn.lastSeen = now;
+      }
+      return ok({ ok: true });
+    }
+    case "alerts": {
+      const all = r.all ?? false;
+      return ok((st.s.alerts ?? []).filter((x) => all || x.resolvedAt === 0));
+    }
+    case "alert-ack": {
+      const a = ack(st, needId(r));
+      if (a == null) {
+        throw new CrewError(404, `no alert ${r.id ?? 0} (crew alerts lists them)`);
+      }
+      return ok(a);
+    }
+    case "relieve":
+      return ok(summary(relieve(st, need(r.as, "name"), need(r.session, "session"), r.text ?? "", r.force ?? false, r.profile ?? "", now)));
+    case "handoffs": {
+      const id = r.id ?? 0;
+      const list = st.s.handoffs ?? [];
+      if (id > 0) {
+        const h = list.find((x) => x.id === id);
+        if (h == null) {
+          throw new CrewError(404, `no handoff ${id} (crew handoffs lists them)`);
+        }
+        return ok([h]);
+      }
+      return ok(list.slice(list.length > 30 ? list.length - 30 : 0));
+    }
+    case "usage":
+      return ok(ownProfile(st, need(r.as, "name"), now));
+    case "kill":
+      return ok(summary(kill(st, need(r.as, "name"), need(r.session, "session"), now)));
+    case "handoff":
+      return ok(handoff(st, need(r.as, "name"), r.text ?? "", orNull(r.on), orNull(r.os), r.profile ?? "", r.dir ?? "", r.mode ?? "", r.model ?? "", r.keep ?? false, now));
+    case "probe-usage":
+      return ok({ asked: probeUsage(st, orNull(r.on), now) });
+    case "profile-usage": {
+      applyUsage(st, need(r.as, "runner name"), need(r.profile, "profile"), r.usage ?? [], now, r.plan ?? "", r.text ?? "");
+      return ok({ ok: true });
+    }
+    case "runner-join":
+      return ok(runnerJoin(st, need(r.as, "runner name"), r.host ?? "", r.os ?? "", r.roots ?? [], r.bypass ?? false, r.ids ?? [], now, r.profiles ?? [], r.profileInfo ?? []));
+    case "spawn":
+      return ok(summary(spawnSession(st, need(r.as, "name"), orNull(r.on), orNull(r.os), r.dir ?? "", r.text ?? "", r.mode ?? "", r.model ?? "", r.title ?? "", now, r.profile ?? "", r.force ?? false)));
+    case "sessions": {
+      const all = r.all ?? false;
+      return ok(st.sessions.filter((x) => all || !["exited", "failed", "lost"].includes(x.status)).map((x) => summary(x)));
+    }
+    case "session":
+      return ok(linesSince(session(st, need(r.session, "session")), r.since ?? 0));
+    case "say":
+      return ok(summary(sayTo(st, need(r.as, "name"), need(r.session, "session"), r.text ?? "", now)));
+    case "interrupt":
+      return ok(summary(interrupt(st, need(r.as, "name"), need(r.session, "session"), now)));
+    case "stop":
+      return ok(summary(stop(st, need(r.as, "name"), need(r.session, "session"), now)));
+    case "session-out":
+      return ok(summary(report(st, need(r.as, "runner name"), need(r.session, "session"), r.lines ?? [], r.status ?? "", r.claudeId ?? "", r.cost ?? -1.0, r.exit ?? "", r.dir ?? "", now, r.profile ?? "", r.limitUntil ?? -1, r.usage ?? [])));
     case "send": {
       st.send(need(r.as, "name"), need(r.to, "recipient"), need(r.text, "text"), now);
       return ok({ ok: true });
@@ -123,20 +229,6 @@ function handle(st: Store, r: Rpc, now: i64, repo: string): Reply {
     return apply(st, r, now, repo);
   } catch (e) {
     return { status: e.status, body: JSON.stringify({ error: e.message }) };
-  }
-}
-
-// One line of the hub's log: to `logPath` (`crew hub --log <file>`), else to stderr. Logging
-// never fails the hub: a log it can't write is dropped.
-export function say(logPath: string, msg: string): void {
-  try {
-    if (logPath === "") {
-      console.error(`crew hub: ${msg}`);
-    } else {
-      appendFileSync(logPath, `${new Date().toISOString()} ${msg}\n`);
-    }
-  } catch (e) {
-    // nowhere to say it
   }
 }
 
@@ -210,7 +302,7 @@ async function saver(store: shared<Mutex<Store>>, path: string, logPath: string)
 }
 
 // The RPCs that only read: they don't make the saver write the state.
-const READS = ["who", "tasks", "show", "snapshot"];
+const READS = ["who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts", "handoffs"];
 
 // The longest a long poll waits: a client asking for more gets an empty answer after this.
 const MAX_WAIT_S: i64 = 60;
@@ -223,15 +315,78 @@ function jsonResponse(body: string, status: number): Response {
 
 type Poll = { events: Event[]; last: i64 };
 
-export async function startHub(port: number, dataPath: string, token: string, ghSecret: string, repo: string, webRoot: string, logPath: string): Promise<HttpServer> {
+export type TunnelOptions = { mode: string; publicUrl: string };
+
+// What the hub hands out for installs: its own binary, binaries built for other machines (a
+// directory of crew-<os>-<uname -m> files), and the /crew command text.
+export type ServeOptions = { self: string; dist: string; commandFile: string };
+
+// The hub's address as a client should use it: the tunnel's, else what the request came to.
+function publicBase(store: shared<Mutex<Store>>, req: Request): string {
+  const pub: string = store.with((s) => s.publicUrl);
+  if (pub !== "") {
+    return pub;
+  }
+  const host = req.headers.get("host") ?? "";
+  const proto = req.headers.get("x-forwarded-proto") ?? (req.headers.get("cf-visitor") != null ? "https" : "http");
+  return `${proto}://${host}`;
+}
+
+// /dl/crew-<os>-<machine>: from the dist directory, else this hub's own binary when it is that one.
+async function download(req: Request, name: string, serve: ServeOptions): Promise<Response> {
+  if (!/^crew-(linux|darwin|win32)-[a-z0-9_]+(\.exe)?$/.test(name)) {
+    return new Response("not found\n", { status: 404 });
+  }
+  if (serve.dist !== "") {
+    const file = await resolveUnder(serve.dist, `/${name}`);
+    if (file != null) {
+      return await serveFile(req, file);
+    }
+  }
+  const machine = arch() === "x64" ? "x86_64" : arch() === "arm64" ? (platform() === "darwin" ? "arm64" : "aarch64") : arch();
+  if (serve.self !== "" && name === `crew-${platform()}-${machine}${platform() === "win32" ? ".exe" : ""}`) {
+    const res = await serveFile(req, serve.self);
+    res.headers.set("content-type", "application/octet-stream");
+    return res;
+  }
+  return new Response(`no ${name} on this hub: build it (velt build --release --target <triple>) into its --dist directory\n`, { status: 404 });
+}
+
+export async function startHub(port: number, dataPath: string, token: string, ghSecret: string, repo: string, webRoot: string, logPath: string, tunnel: TunnelOptions = { mode: "", publicUrl: "" }, files: ServeOptions = { self: "", dist: "", commandFile: "" }): Promise<HttpServer> {
+  if (tunnel.mode !== "" && token === "") {
+    throw new CrewError(400, "--tunnel puts the hub on the internet: set CREW_TOKEN first (crew can then start sessions on your machines)");
+  }
   mkdirSync(dirname(dataPath), { recursive: true });
-  const store = shared(new Mutex<Store>(new Store(load(dataPath, logPath))));
+  const initial = new Store(load(dataPath, logPath));
+  initial.noAutoHandoff = setting("CREW_AUTO_HANDOFF") === "0";
+  const store = shared(new Mutex<Store>(initial));
   const server = await serve({ port, host: "0.0.0.0" }, async (req: Request): Promise<Response> => {
     const path = new URL(req.url).pathname;
     if (path === "/health") {
       return new Response("crew ok\n");
     }
+    // Installs for cloud sessions (and any machine): the script, the binary, the /crew command.
+    // None of it is secret; the RPCs still need the token.
+    if (req.method === "GET" && path === "/install/cloud.sh") {
+      const res = new Response(cloudScript(publicBase(store, req), setting("CREW_RELEASE_REPO")));
+      res.headers.set("content-type", "text/x-shellscript");
+      return res;
+    }
+    if (req.method === "GET" && path === "/install/crew.md") {
+      const fromDist = files.dist !== "" ? await resolveUnder(files.dist, "/crew.md") : null;
+      const f = files.commandFile !== "" ? files.commandFile : (fromDist ?? "");
+      if (f !== "") {
+        return await serveFile(req, f);
+      }
+    }
+    if (req.method === "GET" && path.startsWith("/dl/")) {
+      return await download(req, path.slice(4), files);
+    }
     if (path === "/hook/github" && req.method === "POST") {
+      // Through a tunnel anyone could post here: only GitHub's signed deliveries count then.
+      if (ghSecret === "" && req.headers.get("cf-connecting-ip") != null) {
+        return new Response("set CREW_GITHUB_SECRET to take webhooks through the tunnel\n", { status: 403 });
+      }
       const body = await req.text();
       if (!verify(ghSecret, body, req.headers.get("x-hub-signature-256"))) {
         return new Response("bad signature\n", { status: 401 });
@@ -264,11 +419,60 @@ export async function startHub(port: number, dataPath: string, token: string, gh
     if (token !== "" && req.headers.get("x-crew-token") !== token) {
       return new Response(`{"error":"bad or missing CREW_TOKEN"}`, { status: 401 });
     }
+    // Through a Cloudflare tunnel someone else set up, a hub without a token would be open to
+    // the internet: it answers only its own network then.
+    if (token === "" && req.headers.get("cf-connecting-ip") != null) {
+      return new Response(`{"error":"this hub has no CREW_TOKEN, so it only answers its own network"}`, { status: 403 });
+    }
     let r: Rpc = { op: "" };
     try {
       r = JSON.parse<Rpc>(await req.text());
     } catch (e) {
       return new Response(JSON.stringify({ error: `bad request: ${e.message}` }), { status: 400 });
+    }
+    if (r.op === "alert-test") {
+      // A test message through the configured webhooks, to see that they arrive.
+      const urls = setting("CREW_ALERT_WEBHOOK").split(",").map((u) => u.trim()).filter((u) => u !== "");
+      if (urls.length === 0) {
+        return jsonResponse(`{"error":"no CREW_ALERT_WEBHOOK set on the hub"}`, 400);
+      }
+      const n: Notice = {
+        kind: "new",
+        alert: { id: 0, key: "test", severity: "warning", title: "test alert", text: "crew alerts reach you here.", firstAt: nowMs(), lastAt: nowMs(), resolvedAt: 0, acked: false, count: 1 },
+      };
+      const link: string = store.with((s) => s.publicUrl);
+      const errors = await push(urls, [n], link);
+      return jsonResponse(JSON.stringify({ sent: urls.length - errors.length, errors }), errors.length > 0 ? 502 : 200);
+    }
+    if (r.op === "runner-poll") {
+      // A runner's long poll: its commands as soon as there are any, or [] after `wait` seconds.
+      const me = r.as ?? "";
+      const wait = r.wait ?? 0;
+      const until = nowMs() + (wait > MAX_WAIT_S ? MAX_WAIT_S : wait) * 1000;
+      const gone = req.signal;
+      while (true) {
+        const cmds: Command[] = store.with((s) => {
+          runnerSeen(s, me, nowMs());
+          const c = takeCommands(s, me);
+          if (c.length > 0) {
+            s.dirty = true;
+          }
+          return c;
+        });
+        if (cmds.length > 0 || nowMs() >= until || gone.aborted) {
+          if (cmds.length > 0 && gone.aborted) {
+            // Nobody to give them to: they wait for the next poll.
+            store.with((s) => {
+              for (const c of cmds) {
+                s.commands.push(c);
+              }
+            });
+            return jsonResponse("[]", 200);
+          }
+          return jsonResponse(JSON.stringify(cmds), 200);
+        }
+        await delay(300);
+      }
     }
     if (r.op === "events" || r.op === "feed") {
       const all = r.op === "feed";
@@ -312,8 +516,38 @@ export async function startHub(port: number, dataPath: string, token: string, gh
     return jsonResponse(reply.body, reply.status);
   });
   spawn(saver(store.clone(), dataPath, logPath));
+  spawn(watchdog(store.clone(), logPath));
+  if (tunnel.mode !== "") {
+    spawn(runTunnel(tunnel.mode, server.port, tunnel.publicUrl, store.clone(), logPath));
+  }
   spawn(answerDiscovery(server.port, logPath));
   return server;
+}
+
+// Every 30 s: the alerts (alerts.velt). What is worth a person's attention goes to the webhooks
+// in CREW_ALERT_WEBHOOK (Slack, Discord, ntfy or any JSON endpoint; comma-separated), from
+// CREW_ALERT_MIN severity up (default warning), as one message per look. The dashboard and
+// `crew watch --as operator` get every alert as an event.
+async function watchdog(store: shared<Mutex<Store>>, logPath: string): Promise<void> {
+  await delay(20000); // runners report in first
+  while (true) {
+    const urls = setting("CREW_ALERT_WEBHOOK").split(",").map((u) => u.trim()).filter((u) => u !== "");
+    const minSetting = setting("CREW_ALERT_MIN");
+    const min = minSetting !== "" ? minSetting : "warning";
+    const out: Notice[] = store.with((s) => evaluate(s, nowMs()));
+    const link: string = store.with((s) => s.publicUrl);
+    const send = out.filter((n) => worthPushing(n, min));
+    for (const n of out) {
+      say(logPath, `alert ${n.kind}: [${n.alert.severity}] ${n.alert.title}`);
+    }
+    if (send.length > 0 && urls.length > 0) {
+      const errors = await push(urls, send, link);
+      for (const e of errors) {
+        say(logPath, `alert webhook failed: ${e}`);
+      }
+    }
+    await delay(30000);
+  }
 }
 
 // Replies "crew <port>" to every "crew?" datagram, so clients find the hub without configuration.

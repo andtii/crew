@@ -8,6 +8,8 @@ export type Agent = {
     dir: string;
     status: string;
     lastSeen: number;
+    profile?: string;
+    link?: string;
 };
 
 export type Note = { at: number; by: string; text: string };
@@ -38,6 +40,112 @@ export type CrewEvent = {
     text: string;
 };
 
+export type MachineStats = {
+    at: number;
+    cores: number;
+    load1: number;
+    cpu: number;
+    memTotal: number;
+    memAvail: number;
+    diskTotal: number;
+    diskAvail: number;
+    sessions: number;
+    sessionsRss: number;
+    room: number;
+    maxSessions: number;
+};
+
+export type Alert = {
+    id: number;
+    key: string;
+    severity: 'info' | 'warning' | 'critical';
+    title: string;
+    text: string;
+    firstAt: number;
+    lastAt: number;
+    resolvedAt: number;
+    acked: boolean;
+    count: number;
+};
+
+export type HandoffRecord = {
+    id: number;
+    at: number;
+    from: string;
+    fromSession: string;
+    to: string;
+    toSession: string;
+    runner: string;
+    profile: string;
+    notes: string;
+    sessions: string[];
+    tasks: number[];
+    auto: string;
+};
+
+export type Runner = {
+    name: string;
+    host: string;
+    os: string;
+    roots: string[];
+    bypass: boolean;
+    profiles?: string[];
+    machine?: MachineStats;
+    lastSeen: number;
+};
+
+export type UsageWindow = { window: string; utilization: number; resetsAt: number; status: string };
+
+export type ProfileRow = {
+    runner: string;
+    os: string;
+    live: boolean;
+    name: string;
+    note: string;
+    account: string;
+    state: 'ready' | 'limited' | 'logged out' | 'runner down';
+    limitedUntil: number;
+    limit: string;
+    running: number;
+    usage: UsageWindow[];
+    usageAt: number;
+    used: number;
+    plan: string;
+    usageNote: string;
+};
+
+export type Line = { n: number; at: number; kind: string; text: string };
+
+export type Session = {
+    id: string;
+    runner: string;
+    os: string;
+    dir: string;
+    by: string;
+    title: string;
+    mode: string;
+    model: string;
+    profile?: string;
+    agent: string;
+    status: 'queued' | 'starting' | 'working' | 'idle' | 'stopping' | 'exited' | 'failed' | 'lost';
+    claudeId: string;
+    cost: number;
+    turns: number;
+    exit: string;
+    created: number;
+    updated: number;
+    lines: Line[];
+    nextLine: number;
+    continues?: string;
+    relievedAt?: number;
+};
+
+export const MODES = ['auto', 'acceptEdits', 'plan', 'default', 'dontAsk', 'bypassPermissions'];
+
+export function ended(s: Session): boolean {
+    return s.status === 'exited' || s.status === 'failed' || s.status === 'lost';
+}
+
 export type Snapshot = {
     agents: Agent[];
     tasks: Task[];
@@ -45,6 +153,12 @@ export type Snapshot = {
     last: number;
     repo: string;
     now: number;
+    runners: Runner[];
+    sessions: Session[];
+    profiles: ProfileRow[];
+    alerts: Alert[];
+    handoffs: HandoffRecord[];
+    publicUrl: string;
 };
 
 export const OPERATOR = 'operator';

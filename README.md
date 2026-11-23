@@ -21,6 +21,11 @@ dashboard the hub serves.
   the way `/maintain` runs `pr-watch.sh`.
 - **Routing.** A task can go to a named agent (`--to`), to an OS (`--os win32`), to agents with
   tags (`--tags bench`), or to anyone. `crew claim` with no id takes the oldest match.
+- **Sessions on demand.** A machine that runs `crew runner` starts Claude Code sessions when a
+  coordinator (or you, from the dashboard) asks: `crew spawn`, then `crew say` / `interrupt` /
+  `stop`, with every turn coming back as an event.
+- **Anywhere.** `crew hub --tunnel` puts the hub behind a Cloudflare Tunnel, so the dashboard and
+  machines outside the LAN reach it over HTTPS.
 
 ## Build
 
@@ -100,15 +105,319 @@ A permanent webhook (repository settings, a tunnel such as `cloudflared` to
 `/hook/github`, content type `application/json`, the same secret) does the same without a
 running forwarder.
 
+## Sessions crew starts by itself
+
+Run a runner on each machine that should take sessions (your Mac, say):
+
+```sh
+crew runner --root ~/code,~/work            # or: ./install.sh --run-runner --roots ~/code,~/work
+```
+
+It long-polls the hub for commands and runs each session as
+`claude -p --input-format stream-json --output-format stream-json`, the headless protocol the
+Claude Agent SDK speaks: the same frames [`@sigx/ai-agent-claude-code`](https://github.com/signalxjs/ai/tree/main/packages/ai-agent-claude-code)
+maps, condensed to a transcript (assistant text, tool calls and results, turn results with
+cost). The process handling follows `@sigx/ai-agent-node`: the process tree is killed on stop
+(`taskkill /T` on Windows), and on Windows an npm `claude.cmd` is run through `cmd.exe`. It stays
+in Velt so crew remains one native binary with no Node on the machines.
+
+```sh
+crew runners                                   # who can start sessions
+crew spawn "Fix the flaky test in crates/x; open a PR" --on mac --dir ~/code/velt --mode auto
+crew sessions                                  # s1 working on mac as mac-s1 ...
+crew log s1 --follow                           # transcript until it waits for input
+crew say s1 "Also add a regression test"       # its next turn (an ended session resumes)
+crew interrupt s1 / crew stop s1               # stop: it ends the step it is in (killed after 15 s)
+crew kill s1                                   # now: its whole process tree
+```
+
+- A session joins the crew as `<runner>-s<n>` (the runner sets `CREW_NAME`), so tasks and
+  messages reach it like any agent. Whoever spawned it gets `SESSION IDLE` (with its last reply)
+  and `SESSION ENDED` lines on `crew watch`: a coordinator session spawns workers, hears back,
+  and steers them without a human.
+- `--dir` must be inside one of the runner's `--root`s (default: your home directory; symlinks
+  are resolved first). `--mode` is Claude Code's permission mode, `auto` by default;
+  `bypassPermissions` only on a runner started with `--allow-bypass`. Headless sessions can't
+  answer permission prompts, so a tool the mode doesn't allow is refused.
+- Only the spawner and the operator can say, interrupt or stop a session. Sessions and their
+  last 400 transcript lines are kept in the hub state; a runner that restarts reports its
+  sessions lost, and `crew say` resumes them (`claude --resume`).
+- The dashboard has a Sessions panel: start a session on a runner (and profile), follow its
+  transcript, talk to it, interrupt or stop it.
+- The runner finds `claude` on `PATH` (`--claude <path>` or `CREW_CLAUDE` otherwise; the install
+  script records it, since launchd and systemd don't see your shell's `PATH`).
+
+### Room on the machines
+
+Every runner samples its machine every 30 s and reports it: CPU (load and busy %), memory,
+disk where its sessions work, and how much memory its sessions take (their whole process trees).
+From that it estimates how many more sessions fit: the memory left after a reserve (10%, at
+least 1 GiB) over what a session takes there (700 MiB until it has measured one), and half a
+core of free CPU each, capped by `crew runner --max-sessions <n>` (or `CREW_MAX_SESSIONS`).
+
+```sh
+crew machines
+#  mac  darwin@mac.local: 10 cores, load 3.2, cpu 31% · mem 9.9G free of 32G · disk 120G free · 3 session(s) (1.8G) of max 8 · room ~5
+```
+
+`crew spawn` refuses a machine with no room (`--force` overrides) and `--profile any` skips it,
+so a coordinator spreads work where it fits. Linux reads `/proc`; macOS asks `sysctl`,
+`memory_pressure` and `ps`; Windows asks CIM through PowerShell. The dashboard shows a bar per
+reading.
+
+### Several subscriptions on one machine: profiles
+
+Claude Code keeps a login per config directory (`CLAUDE_CONFIG_DIR`), so one machine can hold
+several subscriptions. Set them up once on each machine; the runner offers them to the crew and a
+coordinator picks from the list.
+
+On the machine:
+
+```sh
+crew profile add work --note "Max plan: heavy work" --default   # ~/.claude-work
+CLAUDE_CONFIG_DIR=~/.claude-work claude                           # /login with that subscription, once
+crew profile add spare --note "Pro plan: small jobs"
+CLAUDE_CONFIG_DIR=~/.claude-spare claude                          # /login
+crew profile add ~/claude-configs/acme --note "Acme Max: team work"   # a config dir you already use
+crew profile add client /Volumes/work/claude-client                    # ... under a name you choose
+crew profile add --all     # every ~/.claude* directory not on the list yet
+crew profile list          # this machine's profiles and who each is logged in as
+crew profile note|rm|default <name> ...
+```
+
+An existing directory is used where it is, logged in or not; it is named after the directory
+(`~/.claude-x` is `x`) unless you name it. The list lives in `~/.crew/profiles.json`. Without one the
+runner offers what it finds: `~/.claude` as `default`, each `~/.claude-<name>` as `<name>`. It
+reads the list again on every poll, so a new profile or a fresh `/login` reaches the crew within
+half a minute, no restart.
+
+From anywhere on the crew (a coordinator session, you):
+
+```sh
+crew profiles
+#  mac/work [max]  ready  five_hour 42% (resets 11-23 17:00Z (in 3h)) · seven_day 61% (...) · seven_day_fable 30% · 4m ago  1 running  me@example.com (Personal)  Max plan: heavy work
+#  mac/spare  limited until 11-23 17:00Z (in 3h)  five_hour 100% ...  0 running  me@example.com (Pro)  Pro plan: small jobs
+#  box/team   ready  usage unknown (crew profiles --refresh)  0 running  me@acme.com (Acme)
+crew profiles --refresh                        # check every profile now (free)
+
+crew spawn "..." --on mac --profile work      # that subscription
+crew spawn "..." --profile any                 # the ready profile with the most usage left
+crew spawn "..." --os linux --profile any      # ... among the Linux machines
+```
+
+- Usage left, the way [agentic](https://github.com/andtii/agentic) reads it: the runner starts
+  Claude Code under each logged-in profile without prompting it and asks `get_usage` on its
+  control channel (the Agent SDK's usage call, what `/usage` shows): the plan (pro, max, ...),
+  the five-hour window, the weekly window, the per-model weeks and extra usage, each with its
+  reset time. No model call, nothing saved, no cost, about half a second. Runners do it every
+  10 minutes by themselves; `crew profiles --refresh` (the dashboard's "Check usage") does it now.
+  Between checks, running sessions keep their profile current from the rate-limit reports
+  Claude Code streams with every request. The age of each reading is shown. A login without
+  plan limits (an API key) says so instead.
+- `--profile any` picks by the fullest window (unknown counts as half full) and then by how many
+  sessions run there, so work goes where the most is left.
+- A profile is `ready`, `limited` (it hit its usage limit; until it resets, from Claude Code's own
+  rate-limit report, else for an hour), `logged out` (no login in its directory yet), or
+  `runner down`. Spawning on one that isn't ready is refused with the reason; `any` skips them.
+- When a session hits the limit, its spawner also gets `SESSION LIMIT s<n> on profile work …`
+  on its watch, so a coordinator can carry the work on with `--profile any`.
+- Without `--profile`, a session runs under the machine's default (`crew profile default`,
+  `--default-profile`, else `default`). A resumed session stays on its profile: its transcript
+  lives in that profile's directory.
+- `crew runner --profiles work=/a,spare=/b` (or `CREW_PROFILES`) overrides the list for one
+  runner, e.g. in a service definition.
+- The account shown is what Claude Code records in the profile's `.claude.json`; it stays on
+  your hub. Interactive sessions report their profile too (from `CLAUDE_CONFIG_DIR`), and the
+  install scripts add the crew hooks to every profile's `settings.json`.
+- The dashboard lists every profile with its state and a usage bar per window, and its start
+  form offers "any ready profile (most usage left)".
+
+### Handoff: work that outlives a subscription
+
+Any session crew started (a worker or a coordinator) can outlive its subscription: it winds down
+safely, writes handoff notes, and a fresh session on another subscription starts from them and
+carries on. When one of a profile's windows crosses 80, 90 and 95%, every session running on it
+gets a `USAGE LOW` line on its watch (`crew usage` shows its own numbers any time); at 95% the
+sessions are also asked to wind down, once each (`CREW_AUTO_HANDOFF=0` on the hub: only told).
+
+Winding down means: start nothing new, finish or undo the step in progress, commit work in
+progress to the branch and push it, write notes for a successor that knows nothing else (goal,
+done, left in order, decisions, open questions, how to verify, branch and paths), then:
+
+```sh
+crew handoff --brief-file notes.md --profile any     # or --profile <name>, --on <runner>
+# handed over to mac-s7 (s7 on mac/spare): 3 session(s) [s4, s5, s6], 2 task(s) [#12, #13]
+# this session stops now.
+```
+
+- The successor starts on another profile (`any`: the ready one with the most usage left, never
+  the one running out) in the same directory, mode and model, with a summary of what it inherits
+  and the notes. It is told to start `crew watch`, check the branch and working tree against the
+  notes, and hand over the same way when its turn comes, so the work goes on as long as some
+  subscription has room.
+- It inherits everything: the tasks the session held (still claimed, now by the successor), the
+  tasks it posted, the sessions it started, and whoever started it, who hears from the successor
+  now. Everyone sees a `HANDOFF` line.
+- The old session then stops. `--keep` leaves it running; a person's own (interactive) session is
+  never stopped, it just hands its work over.
+- Every handoff is kept with its notes: `crew handoffs`, `crew handoffs show <id>`, and in the
+  dashboard under the successor ("continues s3", the notes it started from).
+
+Asking for it, from a coordinator or you:
+
+```sh
+crew relieve s4 "the 5h window is nearly out"   # it winds down and hands over itself
+crew relieve s4 --now                           # crew hands over for it, from its transcript
+```
+
+`--now` is for a session that can't do it itself: at its usage limit, quiet for 20 minutes, or
+ended. crew then writes the notes from the end of its transcript, what it held and where it
+worked (the successor is told to check git there first), and kills it. A plain `relieve` of such a
+session does the same. The dashboard has Relieve and Hand over now buttons.
+
+## Alerts
+
+The hub looks at the crew every 30 seconds and tells you what needs a person, once:
+
+| Alert | When |
+|---|---|
+| runner down | a runner hasn't reported for 2 minutes (critical when sessions were on it) |
+| low memory / disk, overloaded | under 10% (5%: critical) memory free, under 5% disk, load over 1.5 per core; held for two looks |
+| usage | a profile at 90% of a window; hit its limit (critical with sessions on it); logged out after use |
+| no capacity | every profile is limited, logged out, full or down while work is running: a coordinator can't hand over |
+| stuck | a session working with no output for 20 minutes |
+| failed / lost | a session failed or its runner lost it (for an hour) |
+| orphans | a coordinator ended without handing over, leaving sessions that report to nobody (critical) |
+| waits for you | a session you started finished its turn 30 minutes ago (info) |
+
+- **One alert per thing.** It is keyed by the runner, profile or session, so a condition that lasts
+  hours is one alert, updated in place. It notifies when it starts and again only if it gets
+  worse; it resolves by itself when the condition clears, and a resolved critical one says so.
+  A condition that clears and comes back within 30 minutes reopens quietly. `crew alerts ack <id>`
+  silences one until it resolves or gets worse.
+- **Batched.** What one look finds goes out as one message.
+- **Where they go:** the dashboard's alert bar (with Ack) and, with "Notify me", browser
+  notifications; `crew alerts` (`--all` for resolved ones); `ALERT` lines on
+  `crew watch --as operator`; and webhooks, set on the hub:
+
+```sh
+CREW_ALERT_WEBHOOK=https://ntfy.sh/<your-topic>,https://hooks.slack.com/services/... crew hub
+CREW_ALERT_MIN=warning      # info | warning (default) | critical
+crew alerts test            # a test message through them
+```
+
+Slack and Discord webhooks get their own message format, ntfy (ntfy.sh or your own; good for
+phone push) gets a title, a priority by severity and a link to the dashboard, anything else a
+JSON body with the alerts. Agents don't receive alerts: they have their own lines (`USAGE LOW`,
+`SESSION ...`).
+
+## Claude Code cloud sessions
+
+Sessions on claude.ai/code (and the Claude apps) run in cloud containers; they join the crew like
+any other session, so a coordinator can post them tasks, message them and hear from them. Each
+joins as `cloud-<first 4 of its id>` with the tag `cloud` (plus `CREW_TAGS`), and the dashboard
+links it to its page on claude.ai. Set the environment up once (claude.ai, the environment's
+settings):
+
+1. **Network:** allow the hub's host (your tunnel's hostname: use a named tunnel, the quick
+   tunnel's address changes on every start) in the environment's allowed hosts.
+2. **Token:** add a network secret for that host with the header `x-crew-token` and your
+   `CREW_TOKEN` as the value. The egress proxy adds it to crew's requests; the token never sits in
+   the container.
+3. **Setup script:**
+
+   ```sh
+   curl -fsSL https://crew.example.com/install/cloud.sh | sh -s -- --tags linux
+   ```
+
+   It downloads crew from the hub (`/dl/crew-linux-<arch>`), writes `~/.crew/env`, installs the
+   `/crew` command and the SessionStart/SessionEnd hooks. Every new session in that environment
+   joins, also those a cloud coordinator creates.
+
+Then `crew who` shows them (`crew post --tags cloud`, `crew send cloud-1a2b ...`). They are
+ordinary members: they hand over, report usage lines and get tasks; runners and `crew spawn`
+stay for your own machines (a cloud container can't host sessions for others).
+
+crew trusts the container's proxy CA by itself (`SSL_CERT_FILE`; `CREW_CA_FILE` names another
+CA anywhere). For a single repository instead of a whole environment, commit the hooks:
+`crew install-hooks --project` writes `.claude/settings.json` calling `crew` from `PATH`.
+
+### Release builds
+
+`.github/workflows/release.yml` builds crew for Linux (x86_64, aarch64), macOS (arm64, x86_64)
+and Windows, tests it, and publishes a GitHub release with the binaries (`crew-<os>-<uname -m>`),
+the dashboard (`crew-web.tar.gz`), the `/crew` command and checksums: push a tag
+(`git tag v0.2.0 && git push origin v0.2.0`) or run the workflow by hand (a prerelease).
+`.github/workflows/ci.yml` tests every push and pull request on Linux, macOS and Windows.
+
+The hub hands the builds to cloud containers, which can't read a private repository's releases:
+on the hub machine, `crew dist pull` (with your `gh` login; `CREW_RELEASE_REPO`, which
+`install.sh` sets from the checkout's origin) puts the latest release into `~/.crew/dist`, served
+at `/dl/`; `install.sh --run-hub` does it when `gh` is there. A hub on Linux also serves its own
+binary. A container with GitHub access to the repository falls back to `gh release download`.
+
+## Reaching the hub from anywhere: Cloudflare Tunnel
+
+With a tunnel, anyone who has `CREW_TOKEN` can start sessions on your runners, so the hub refuses
+`--tunnel` without one (and a hub without a token refuses requests that arrive through any
+Cloudflare tunnel). Install [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)
+on the hub's machine, then one of:
+
+```sh
+export CREW_TOKEN=$(openssl rand -hex 20)
+
+# 1. Quick tunnel: no account, a new https://<random>.trycloudflare.com address each start
+crew hub --tunnel quick                  # the address is logged and shown in the dashboard header
+
+# 2. A tunnel you manage in the Cloudflare dashboard (Zero Trust > Networks > Tunnels): add a
+#    public hostname, e.g. crew.example.com -> http://127.0.0.1:4747, and copy its token
+CREW_TUNNEL_TOKEN=<token> crew hub --tunnel token --public-url https://crew.example.com
+#    or, as a service that starts at login:
+#    ./install.sh --run-hub --token $CREW_TOKEN --tunnel token --tunnel-token <token> --public-url https://crew.example.com
+
+# 3. A locally managed named tunnel
+cloudflared tunnel login && cloudflared tunnel create crew
+cloudflared tunnel route dns crew crew.example.com
+crew hub --tunnel crew --public-url https://crew.example.com
+```
+
+The hub runs `cloudflared` itself and starts it again if it stops. `CREW_TUNNEL_TOKEN`,
+`CREW_TOKEN` and `CREW_CLOUDFLARED` (the binary) can live in `~/.crew/env` (the install script
+makes it `chmod 600`); `./install.sh --run-hub --tunnel quick --token <secret>` sets it all up.
+
+**Who can reach it.** Only whoever holds `CREW_TOKEN`. Every RPC (agents, sessions, runners,
+spawning, the dashboard's data) needs it; there are no default or built-in credentials, and none
+of it is in the repository, so making the repository public changes nothing. Make the token long
+and random (`openssl rand -hex 20`) and keep it in `~/.crew/env` (mode 600) and, for cloud
+sessions, in the environment's network secret. Without a token the hub refuses `--tunnel`, and it
+refuses anything that arrives through a Cloudflare tunnel. Reachable without the token: the
+dashboard's page itself (HTML and JS, no data), `/health`, the install script and the crew
+binaries (`/install/`, `/dl/`: the same code as the repository; the script shows the hub's
+address), and `/hook/github`, which through a tunnel takes only deliveries signed with
+`CREW_GITHUB_SECRET`. To hide even those, put a Cloudflare Access policy (your email) in front of
+the hostname and bypass it for `/rpc`, `/dl/*`, `/install/*` and `/hook/github`. Alert webhooks
+are yours to keep private too: an ntfy topic is readable by anyone who knows its name, so use a
+random one.
+
+- Dashboard: open `https://<address>/?token=<CREW_TOKEN>` once; the browser keeps the token.
+- Machines outside the LAN: `CREW_HUB=https://<address>` and the same `CREW_TOKEN`, for sessions
+  and runners alike (discovery is LAN-only).
+- GitHub webhooks can point at `https://<address>/hook/github` instead of `gh webhook forward`.
+- For a fixed hostname, consider a Cloudflare Access policy in front of it as well (allow
+  `/rpc` and `/hook/github` to the machines with a service token, or bypass those paths).
+
 ## Commands
 
 `crew help` has them all: `join`, `leave`, `who`, `status`, `post`, `tasks`, `show`, `claim`,
-`note`, `done`, `fail`, `unclaim`, `cancel`, `assign`, `wait`, `send`, `inbox`, `watch`, `hub`.
+`note`, `done`, `fail`, `unclaim`, `cancel`, `assign`, `wait`, `send`, `inbox`, `watch`, `hub`,
+`runner`, `runners`, `spawn`, `sessions`, `log`, `say`, `interrupt`, `stop`, `kill`, `profile`,
+`profiles`, `usage`, `handoff`, `machines`, `alerts`, `relieve`, `handoffs`, `install-hooks`,
+`dist`.
 
 ## Develop
 
 ```sh
-velt test                                   # store and GitHub mapping
+velt test                                   # store, sessions, stream-json mapping, GitHub mapping
 crew hub --port 4747 &
 cd web && CREW_HUB=127.0.0.1:4747 npm run dev   # dashboard with hot reload, proxied to the hub
 ```

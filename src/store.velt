@@ -9,6 +9,8 @@ export type Agent = {
   dir: string;
   status: string;
   lastSeen: i64;
+  profile?: string; // the Claude Code profile (CLAUDE_CONFIG_DIR) the session runs under
+  link?: string; // a cloud session's page on claude.ai
 };
 
 export type Note = { at: i64; by: string; text: string };
@@ -40,12 +42,153 @@ export type Event = {
   text: string;
 };
 
+// One of a subscription's usage windows (five_hour, seven_day, ...), as Claude Code reports it
+// with every request: how much of it is used, and when it resets.
+export type UsageWindow = {
+  window: string;
+  utilization: f64; // 0..1, or -1 when not reported
+  resetsAt: i64; // ms
+  status: string; // allowed | allowed_warning | rejected
+};
+
+// Something a person should know (alerts.velt): one per key while it lasts.
+export type Alert = {
+  id: i64;
+  key: string; // what it is about: runner:mac, mem:mac, limit:mac/work, stuck:s3, ...
+  severity: string; // info | warning | critical
+  title: string;
+  text: string;
+  firstAt: i64;
+  lastAt: i64;
+  resolvedAt: i64; // 0 = still on
+  acked: bool;
+  count: i64; // looks it held for
+};
+
+// A runner's machine, as last sampled (every 30 s). -1 = not known on this OS.
+export type MachineStats = {
+  at: i64;
+  cores: i64;
+  load1: f64; // 1-minute load average (not on Windows)
+  cpu: f64; // 0..1 busy
+  memTotal: i64; // bytes
+  memAvail: i64;
+  diskTotal: i64; // the filesystem of the runner's first root
+  diskAvail: i64;
+  sessions: i64; // running here now
+  sessionsRss: i64; // what they use, their process trees included
+  room: i64; // about how many more sessions fit (memory, CPU, --max-sessions)
+  maxSessions: i64; // 0 = no cap
+};
+
+// A Claude Code profile on a runner's machine: one login, so one subscription. The runner says
+// what it knows (note, account, logged in); the hub adds what it learns (a usage limit).
+export type ProfileInfo = {
+  name: string;
+  note: string; // what the machine's owner wrote about it ("Max plan, heavy work")
+  account: string; // who it is logged in as, when Claude Code says
+  loggedIn: bool;
+  limitedUntil: i64; // ms; past = usable
+  limit: string; // the last usage limit it hit
+  usage?: UsageWindow[]; // its usage windows, as last reported
+  usageAt?: i64; // when (ms); 0 = never
+  plan?: string; // the subscription type Claude Code reports (pro, max, team, ...)
+  usageNote?: string; // why there are no numbers (an API key, not signed in), when so
+};
+
+// A machine that runs Claude Code sessions for the crew (`crew runner`): the hub hands it
+// commands, it reports what the sessions say.
+export type Runner = {
+  name: string;
+  host: string;
+  os: string;
+  roots: string[]; // the directories sessions may start in
+  bypass: bool; // started with --allow-bypass: may run sessions in bypassPermissions mode
+  profileInfo?: ProfileInfo[]; // the same, with what is known about each
+  machine?: MachineStats;
+  profiles?: string[]; // the Claude Code profiles (subscriptions) it can start sessions under
+  lastSeen: i64;
+};
+
+// One line of a session's transcript, as the runner condensed it from Claude's stream-json.
+// kind: user | assistant | tool | tool-result | tool-error | result | system | error
+export type Line = { n: i64; at: i64; kind: string; text: string };
+
+// What a runner should do next: start (or resume) a session, say something to it, interrupt
+// its turn, or stop it.
+export type Command = {
+  n: i64;
+  runner: string;
+  session: string;
+  kind: string; // start | say | interrupt | stop
+  text: string;
+  dir: string;
+  mode: string;
+  model: string;
+  resume: string; // Claude's session id, to resume
+  profile?: string; // the Claude Code profile to run under ("" = the runner's default)
+  agent: string; // the crew name the session joins as
+  by: string; // who spawned it
+};
+
+// A Claude Code session a runner started for the crew.
+export type Session = {
+  id: string; // s<n>
+  runner: string;
+  os: string;
+  dir: string;
+  by: string; // the agent (or operator) that spawned it, and hears from it
+  title: string;
+  mode: string; // Claude Code permission mode
+  model: string;
+  profile?: string; // the Claude Code profile (subscription) it runs under
+  agent: string; // its crew name: <runner>-s<n>
+  status: string; // queued | starting | working | idle | stopping | exited | failed | lost
+  claudeId: string; // Claude Code's session id, once it said
+  cost: f64;
+  turns: i64;
+  exit: string; // why it ended
+  created: i64;
+  updated: i64;
+  lines: Line[];
+  nextLine: i64;
+  continues?: string; // the session (or agent) it took over from
+  relievedAt?: i64; // when it was asked to wind down and hand over
+};
+
+// A handoff: who passed what to whom, with the notes (crew handoffs).
+export type HandoffRecord = {
+  id: i64;
+  at: i64;
+  from: string;
+  fromSession: string;
+  to: string;
+  toSession: string;
+  runner: string;
+  profile: string;
+  notes: string;
+  sessions: string[];
+  tasks: i64[];
+  auto: string; // why crew did it for the session, "" when the session did it itself
+};
+
 export type State = {
   agents: Agent[];
   tasks: Task[];
   events: Event[];
   nextTask: i64;
   nextSeq: i64;
+  // Added with sessions; optional so a state file from before still loads (and so are the
+  // fields added to them since: profiles).
+  runners?: Runner[];
+  sessions?: Session[];
+  commands?: Command[];
+  nextSession?: i64;
+  nextCommand?: i64;
+  alerts?: Alert[];
+  nextAlert?: i64;
+  handoffs?: HandoffRecord[];
+  nextHandoff?: i64;
 };
 
 export class CrewError extends Error {
@@ -102,6 +245,16 @@ export function seen(since: i64, events: Event[], last: i64): Seen {
 
 export class Store {
   s: State;
+  /// The same arrays as s.runners, s.sessions, s.commands (filled in when a state lacks them).
+  runners: Runner[];
+  sessions: Session[];
+  commands: Command[];
+  /// The public address of the dashboard through a tunnel, once cloudflared said it.
+  publicUrl: string = "";
+  /// The alert keys that held at the last look (a machine reading must hold for two).
+  sustained: string[] = [];
+  /// CREW_AUTO_HANDOFF=0 on the hub: sessions at 95% are told, not asked to wind down.
+  noAutoHandoff: bool = false;
   /// Why the last save failed, or "": the hub logs the first failure and the recovery, not each.
   saveError: string = "";
   /// Long polls being answered now (the snapshot shows it).
@@ -112,6 +265,34 @@ export class Store {
   constructor(s: State) {
     this.s = s;
     repair(s);
+    if (s.runners == null) {
+      s.runners = [];
+    }
+    if (s.sessions == null) {
+      s.sessions = [];
+    }
+    if (s.commands == null) {
+      s.commands = [];
+    }
+    if (s.nextSession == null) {
+      s.nextSession = 1;
+    }
+    if (s.nextCommand == null) {
+      s.nextCommand = 1;
+    }
+    this.runners = s.runners ?? [];
+    this.sessions = s.sessions ?? [];
+    this.commands = s.commands ?? [];
+  }
+
+  setSessions(xs: Session[]): void {
+    this.sessions = xs;
+    this.s.sessions = xs;
+  }
+
+  setCommands(xs: Command[]): void {
+    this.commands = xs;
+    this.s.commands = xs;
   }
 
   agent(name: string): Agent | null {
@@ -149,13 +330,15 @@ export class Store {
     return a;
   }
 
-  join(name: string, host: string, os: string, tags: string[], dir: string, now: i64): Agent {
+  join(name: string, host: string, os: string, tags: string[], dir: string, now: i64, profile: string = "", link: string = ""): Agent {
     const isNew = this.agent(name) == null;
     const a = this.touch(name, now);
     a.host = host;
     a.os = os;
     a.tags = tags;
     a.dir = dir;
+    a.profile = profile;
+    a.link = link;
     if (isNew) {
       this.emit(now, "join", name, null, 0, `${name} joined (${os} on ${host})`);
     }
@@ -354,6 +537,9 @@ export class Store {
       }
       if (e.to != null) {
         return e.to === name;
+      }
+      if (e.kind.startsWith("session.")) {
+        return false;
       }
       if (e.kind === "gh") {
         return a != null && a.tags.includes("github");
