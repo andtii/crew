@@ -83,6 +83,7 @@ export function runnerJoin(st: Store, name: string, host: string, os: string, ro
       name: p.name, note: p.note, account: p.account, loggedIn: p.loggedIn,
       limitedUntil: was != null ? was.limitedUntil : 0, limit: was != null ? was.limit : "",
       usage: was != null ? (was.usage ?? []) : [], usageAt: was != null ? (was.usageAt ?? 0) : 0,
+      plan: was != null ? (was.plan ?? "") : "", usageNote: was != null ? (was.usageNote ?? "") : "",
     });
   }
   // A runner from before profile info: its names, taken as ready.
@@ -154,6 +155,8 @@ export type ProfileRow = {
   usage: UsageWindow[];
   usageAt: i64; // when the usage was reported (0 = never)
   used: f64; // its fullest window, 0..1 (-1 unknown)
+  plan: string; // pro, max, team, ... when Claude Code says
+  usageNote: string; // why there are no numbers, when so
 };
 
 // The fullest of a profile's windows that haven't reset yet, or -1.
@@ -170,16 +173,32 @@ export function usedOf(usage: UsageWindow[], now: i64): f64 {
 
 // Records what Claude Code said about a profile's usage. A window it refused takes the profile
 // out until that window resets.
-export function applyUsage(st: Store, runnerName: string, profile: string, usage: UsageWindow[], now: i64): void {
+export function applyUsage(st: Store, runnerName: string, profile: string, usage: UsageWindow[], now: i64, plan: string = "", note: string = ""): void {
   const r = runner(st, runnerName);
-  if (r == null || usage.length === 0) {
+  if (r == null || (usage.length === 0 && note === "")) {
     return;
   }
   const pi = (r.profileInfo ?? []).find((p) => p.name === profile);
   if (pi == null) {
     return;
   }
-  pi.usage = usage;
+  if (usage.length > 0) {
+    // A session's stream reports one window at a time: keep the others from the last full answer.
+    const merged: UsageWindow[] = [];
+    for (const w of pi.usage ?? []) {
+      if (usage.find((x) => x.window === w.window) == null) {
+        merged.push(w);
+      }
+    }
+    for (const w of usage) {
+      merged.push(w);
+    }
+    pi.usage = merged;
+  }
+  if (plan !== "") {
+    pi.plan = plan;
+  }
+  pi.usageNote = note;
   pi.usageAt = now;
   for (const w of usage) {
     if (w.status === "rejected" && w.resetsAt > pi.limitedUntil) {
@@ -244,7 +263,7 @@ export function profileRows(st: Store, now: i64): ProfileRow[] {
         runner: r.name, os: r.os, live: now - r.lastSeen < RUNNER_LIVE_MS, name: p.name, note: p.note,
         account: p.account, state: stateOf(r, p, now), limitedUntil: p.limitedUntil, limit: p.limit,
         running: runningOn(st, r.name, p.name), usage: p.usage ?? [], usageAt: p.usageAt ?? 0,
-        used: usedOf(p.usage ?? [], now),
+        used: usedOf(p.usage ?? [], now), plan: p.plan ?? "", usageNote: p.usageNote ?? "",
       });
     }
   }

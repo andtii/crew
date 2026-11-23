@@ -185,7 +185,9 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         }
     }
 
-    const windowLabel = (w: string) => w.replace('five_hour', '5h').replace('seven_day', '7d').replace(/_/g, ' ');
+    // five_hour → 5h, seven_day → week, seven_day_opus → week opus, extra_usage → extra.
+    const windowLabel = (w: string) =>
+        w === 'five_hour' ? '5h' : w === 'extra_usage' ? 'extra' : w.startsWith('seven_day') ? `week${w.slice(9).replace(/_/g, ' ')}` : w.replace(/_/g, ' ');
 
     const Usage = (w: UsageWindow) => {
         const reset = w.resetsAt > 0 && w.resetsAt <= now.value;
@@ -391,6 +393,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                                     <tr key={`${p.runner}/${p.name}`} class={`pr-${p.state.replace(' ', '-')}`}>
                                         <td>
                                             <b>{p.name}</b> <span class="dim">on {p.runner}</span>
+                                            {p.plan && <span class="pill">{p.plan}</span>}
                                             {p.note && <div class="note">{p.note}</div>}
                                         </td>
                                         <td>
@@ -402,7 +405,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                                         </td>
                                         <td class="usage-cell">
                                             {p.usage.length === 0 ? (
-                                                <span class="dim">{p.state === 'logged out' ? '' : 'usage unknown'}</span>
+                                                <span class="dim">{p.state === 'logged out' ? '' : p.usageNote || 'usage unknown'}</span>
                                             ) : (
                                                 p.usage.map(Usage)
                                             )}

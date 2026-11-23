@@ -64,9 +64,10 @@ Sessions crew starts by itself (a runner on the machine starts Claude Code; see 
   crew runners                    the machines that can start sessions
   crew profiles [--refresh] [--on <runner>]
                                   every machine's profiles: ready, limited (until when) or logged out,
-                                  usage left per window (five_hour, seven_day: from the sessions'
-                                  own reports; --refresh asks each profile now with one tiny
-                                  Haiku request), sessions running, the account, the owner's note
+                                  the plan and usage per window (five_hour, seven_day, per model),
+                                  as Claude Code's /usage reports it: runners check every 10 min
+                                  and sessions report as they go; --refresh checks now (free),
+                                  sessions running, the account, the owner's note
 
 Profiles on this machine (one per Claude subscription; the runner here offers them):
   crew profile [list]             this machine's profiles and their logins
@@ -232,7 +233,7 @@ function hhmm(ms: i64): string {
 // "five_hour 42% (resets 11-23 17:00Z) · seven_day 61% · 3m ago", or why there is nothing yet.
 function usageText(p: ProfileRow, now: i64): string {
   if (p.usage.length === 0) {
-    return p.state === "logged out" ? "-" : "usage unknown (crew profiles --refresh)";
+    return p.state === "logged out" ? "-" : p.usageNote !== "" ? p.usageNote : "usage unknown (crew profiles --refresh)";
   }
   const parts = p.usage.map((w) => {
     const reset = w.resetsAt > 0 && w.resetsAt <= now;
@@ -479,7 +480,7 @@ async function run(argv: string[]): Promise<void> {
       if (a.flag("refresh")) {
         // Each runner asks Claude Code once per logged-in profile; wait for the answers.
         const r = JSON.parse<{ asked: i64 }>(await call({ op: "probe-usage", as: asFlag ?? "", on: a.get("on") ?? "" }));
-        console.log(`asking ${r.asked} profile(s) for their usage...`);
+        console.log(`asking ${r.asked} profile(s) for their usage (free: no model call)...`);
         const until = started + 75000;
         while ((Date.now() as i64) < until) {
           await delay(2000);
@@ -492,7 +493,7 @@ async function run(argv: string[]): Promise<void> {
       const now = Date.now() as i64;
       for (const p of rows) {
         const state = p.state === "limited" ? `limited until ${hhmm(p.limitedUntil)}` : p.state;
-        console.log(`${p.runner}/${p.name}  ${state}  ${usageText(p, now)}  ${p.running} running  ${p.account !== "" ? p.account : "-"}${p.note !== "" ? `  ${p.note}` : ""}`);
+        console.log(`${p.runner}/${p.name}${p.plan !== "" ? ` [${p.plan}]` : ""}  ${state}  ${usageText(p, now)}  ${p.running} running  ${p.account !== "" ? p.account : "-"}${p.note !== "" ? `  ${p.note}` : ""}`);
       }
       console.log("spawn on one: crew spawn ... --on <runner> --profile <name>, or --profile any (most usage left)");
       return;

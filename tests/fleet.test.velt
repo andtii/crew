@@ -1,6 +1,7 @@
 import { emptyState, Store, Session, ProfileInfo } from "../src/store";
 import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage } from "../src/fleet";
-import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs } from "../src/claude";
+import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, usageRequestFrame, parseUsageAnswer } from "../src/claude";
+import { readFileSync } from "velt/fs";
 import { quickUrl, tunnelArgs } from "../src/tunnel";
 
 function lastKind(st: Store): string {
@@ -280,4 +281,34 @@ export function test_usage_per_profile() {
   // A probe is asked of each logged-in profile of a live runner.
   assertEq(probeUsage(st, null, 500), 2);
   assertEq(takeCommands(st, "mac").filter((c) => c.kind === "probe").length, 2);
+}
+
+function usageLine(file: string, id: string): string {
+  return `{"type":"control_response","response":{"subtype":"success","request_id":"${id}","response":${readFileSync(file)}}}`;
+}
+
+// get_usage on a Max account (recorded by agentic): the five-hour and weekly windows, the
+// per-model week, the plan; a signed-out profile says why there are no numbers.
+export function test_get_usage_answer() {
+  assert(usageRequestFrame("u1").includes(`"subtype":"get_usage"`));
+  const a = parseUsageAnswer(usageLine("tests/fixtures/usage-max.json", "u1"), "u1");
+  assert(a != null);
+  const max = a ?? { windows: [], plan: "", note: "" };
+  assertEq(max.plan, "max");
+  assertEq(max.windows.map((w) => `${w.window}:${Math.round(w.utilization * 100.0)}`).join(","), "five_hour:4,seven_day:4,seven_day_fable:0");
+  assertEq(max.windows[1].resetsAt, Date.parse("2026-09-25T10:00:00.224983+00:00") as i64);
+  assert(parseUsageAnswer(usageLine("tests/fixtures/usage-max.json", "u1"), "other") == null);
+  const out = parseUsageAnswer(usageLine("tests/fixtures/usage-signed-out.json", "u2"), "u2");
+  assertEq(out?.windows.length ?? -1, 0);
+  assert((out?.note ?? "").includes("no plan limits"));
+
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("work", true)]);
+  applyUsage(st, "mac", "work", max.windows, 10, max.plan, "");
+  // A session's stream then reports one window: the others stay.
+  applyUsage(st, "mac", "work", [{ window: "five_hour", utilization: 0.5, resetsAt: 1, status: "allowed" }], 20);
+  const row = profileRows(st, 0)[0];
+  assertEq(row.plan, "max");
+  assertEq(row.usage.length, 3);
+  assertEq(row.usage.find((w) => w.window === "five_hour")?.utilization ?? 0.0, 0.5);
 }

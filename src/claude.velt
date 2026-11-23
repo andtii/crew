@@ -77,10 +77,86 @@ function windowsOf(info: JsonValue | null): UsageWindow[] {
   return out;
 }
 
-// A probe of a profile's usage: one tiny request on the smallest model, nothing saved. Costs a
-// little of the subscription; the rate_limit_event it brings back says how much is left.
-export function probeArgs(): string[] {
-  return ["-p", "--output-format", "stream-json", "--verbose", "--model", "haiku", "--no-session-persistence", "Reply with just: ok"];
+// A usage check: Claude Code started headless and never prompted, asked `get_usage` over its
+// control channel (the Agent SDK's usage call, what /usage shows). No model call, nothing saved,
+// costs nothing; agentic reads its quota the same way.
+export function usageArgs(): string[] {
+  return ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"];
+}
+
+type UsageRequest = { subtype: string; skip_behaviors: bool };
+type UsageControl = { type: string; request_id: string; request: UsageRequest };
+
+export function usageRequestFrame(id: string): string {
+  const f: UsageControl = { type: "control_request", request_id: id, request: { subtype: "get_usage", skip_behaviors: true } };
+  return `${JSON.stringify(f)}\n`;
+}
+
+export type UsageAnswer = { windows: UsageWindow[]; plan: string; note: string };
+
+function percentWindow(name: string, w: JsonValue | null): UsageWindow | null {
+  if (w == null || w.isNull()) {
+    return null;
+  }
+  const pct = w.get("utilization")?.asNumber() ?? -1.0;
+  const util = pct < 0.0 ? -1.0 : (pct > 100.0 ? 1.0 : pct / 100.0);
+  const at = str(w, "resets_at");
+  const resets = at !== "" ? (Date.parse(at) as i64) : 0;
+  return { window: name, utilization: util, resetsAt: resets, status: util >= 1.0 ? "rejected" : util >= 0.8 ? "allowed_warning" : "allowed" };
+}
+
+// The answer to usageRequestFrame(id) in one stdout line, or null when the line is something else.
+export function parseUsageAnswer(line: string, id: string): UsageAnswer | null {
+  const t = line.trim();
+  if (!t.startsWith("{") || !t.includes("control_response")) {
+    return null;
+  }
+  let v = JsonValue.object();
+  try {
+    v = JsonValue.parse(t);
+  } catch (e) {
+    return null;
+  }
+  const resp = v.get("response");
+  if (str(v, "type") !== "control_response" || resp == null || str(resp, "request_id") !== id) {
+    return null;
+  }
+  if (str(resp, "subtype") !== "success") {
+    return { windows: [], plan: "", note: `usage not available: ${str(resp, "error")}` };
+  }
+  const u = resp.get("response");
+  const plan = str(u, "subscription_type");
+  const limits = u == null ? null : u.get("rate_limits");
+  const available = u != null && (u.get("rate_limits_available")?.asBool() ?? false);
+  if (!available || limits == null || limits.isNull()) {
+    return { windows: [], plan, note: "Claude Code reports no plan limits for this login (an API key, or not a subscription)" };
+  }
+  const out: UsageWindow[] = [];
+  for (const name of ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"]) {
+    const w = percentWindow(name, limits.get(name));
+    if (w != null) {
+      out.push(w);
+    }
+  }
+  const scoped = limits.get("model_scoped");
+  if (scoped != null && scoped.isArray()) {
+    for (let i: i64 = 0; i < scoped.len(); i++) {
+      const m = scoped.at(i);
+      const label = str(m, "display_name").toLowerCase().replace(/[^a-z0-9]+/g, "_");
+      const w = percentWindow(`seven_day_${label !== "" ? label : "model"}`, m);
+      if (w != null && out.find((x) => x.window === w.window) == null) {
+        out.push(w);
+      }
+    }
+  }
+  const extra = limits.get("extra_usage");
+  if (extra != null && !extra.isNull() && (extra.get("is_enabled")?.asBool() ?? false)) {
+    const w = percentWindow("extra_usage", extra);
+    if (w != null) {
+      out.push(w);
+    }
+  }
+  return { windows: out, plan, note: "" };
 }
 
 function clip(s: string, max: i64): string {

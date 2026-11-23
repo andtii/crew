@@ -49,6 +49,7 @@ export type Rpc = {
   profileInfo?: ProfileInfo[];
   limitUntil?: i64;
   usage?: UsageWindow[];
+  plan?: string;
 };
 
 type Reply = { status: number; body: string };
@@ -144,7 +145,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
     case "probe-usage":
       return ok({ asked: probeUsage(st, orNull(r.on), now) });
     case "profile-usage": {
-      applyUsage(st, need(r.as, "runner name"), need(r.profile, "profile"), r.usage ?? [], now);
+      applyUsage(st, need(r.as, "runner name"), need(r.profile, "profile"), r.usage ?? [], now, r.plan ?? "", r.text ?? "");
       return ok({ ok: true });
     }
     case "runner-join":

@@ -91,8 +91,8 @@ textarea { resize: vertical; }
 .profiles td { padding: 5px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
 .pr-ready .status { color: var(--ok); } .pr-limited .status { color: var(--warn); }
 .pr-logged-out .status, .pr-runner-down .status { color: var(--bad); }
-.usage { display: grid; grid-template-columns: 20px minmax(40px, 1fr) 32px; gap: 6px; align-items: center; font-size: 11px; }
-.usage-reset { font-size: 10px; margin: 0 0 4px 26px; }
+.usage { display: grid; grid-template-columns: minmax(30px, auto) minmax(40px, 1fr) 32px; gap: 6px; align-items: center; font-size: 11px; }
+.usage-reset { font-size: 10px; margin: 0 0 4px; text-align: right; }
 .usage-bar { height: 6px; background: var(--chip); border-radius: 3px; overflow: hidden; }
 .usage-fill { display: block; height: 100%; background: var(--ok); }
 .usage-fill.warm { background: var(--warn); } .usage-fill.hot { background: var(--bad); }

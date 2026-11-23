@@ -61,6 +61,8 @@ export type ProfileInfo = {
   limit: string; // the last usage limit it hit
   usage?: UsageWindow[]; // its usage windows, as last reported
   usageAt?: i64; // when (ms); 0 = never
+  plan?: string; // the subscription type Claude Code reports (pro, max, team, ...)
+  usageNote?: string; // why there are no numbers (an API key, not signed in), when so
 };
 
 // A machine that runs Claude Code sessions for the crew (`crew runner`): the hub hands it

@@ -12,7 +12,7 @@ import { timeout } from "velt/task";
 import { Profile, ProfileFile, readProfileFile, findProfiles, pickDefault, profileFor, describe } from "./profiles";
 import { say } from "./log";
 import { LineIn } from "./fleet";
-import { claudeArgs, userFrame, interruptFrame, parseFrame, splitLines, resolveClaude, probeArgs } from "./claude";
+import { claudeArgs, userFrame, interruptFrame, parseFrame, splitLines, resolveClaude, usageArgs, usageRequestFrame, parseUsageAnswer, UsageAnswer } from "./claude";
 
 // The machine's profiles are read again on every poll, so `crew profile add` on this machine, or a
 // /login, reaches the crew without restarting the runner.
@@ -317,9 +317,27 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, no
   await report(o.name, c.session, [], c.text.trim() !== "" ? "working" : "idle", "", -1.0, "", dir, profile.name);
 }
 
-// Asks Claude Code, under one profile, for one tiny answer: the rate-limit report that comes with
-// it says how much of that subscription is used. Nothing is saved, and the session doesn't join
-// the crew (CREW_DISABLE).
+// Asks Claude Code, under one profile, for its usage (`get_usage` on the control channel, as
+// /usage shows it): no model call, nothing saved, and the process doesn't join the crew
+// (CREW_DISABLE). It is stopped as soon as it has answered.
+async function readUsage(child: ChildProcess, id: string): Promise<UsageAnswer | null> {
+  let rest = "";
+  while (true) {
+    const chunk = await child.readStdout();
+    if (chunk === "") {
+      return null;
+    }
+    const sp = splitLines(rest + chunk);
+    rest = sp.rest;
+    for (const l of sp.lines) {
+      const a = parseUsageAnswer(l, id);
+      if (a != null) {
+        return a;
+      }
+    }
+  }
+}
+
 async function probe(o: RunnerOptions, name: string, now: Offer): Promise<void> {
   const p = profileFor(now.profiles, name);
   if (p == null) {
@@ -330,7 +348,7 @@ async function probe(o: RunnerOptions, name: string, now: Offer): Promise<void> 
   for (const a of exe.pre) {
     args.push(a);
   }
-  for (const a of probeArgs()) {
+  for (const a of usageArgs()) {
     args.push(a);
   }
   const env = new Map<string, string>();
@@ -338,23 +356,53 @@ async function probe(o: RunnerOptions, name: string, now: Offer): Promise<void> 
   if (p.dir !== "") {
     env.set("CLAUDE_CONFIG_DIR", p.dir);
   }
+  let child: ChildProcess | null = null;
   try {
-    const r = await timeout(exec(exe.program, args, { cwd: o.home, env }), 90000);
-    let usage: UsageWindow[] = [];
-    for (const line of r.stdout.split("\n")) {
-      const f = parseFrame(line);
-      if (f.usage.length > 0) {
-        usage = f.usage;
-      }
-    }
-    tell(o.log, `crew runner ${o.name}: usage of ${name}: ${usage.length > 0 ? usage.map((w) => `${w.window} ${Math.round(w.utilization * 100.0)}%`).join(", ") : `not reported${r.ok ? "" : ` (exit ${r.code}: ${r.stderr.trim().split("\n")[0]})`}`}`);
-    if (usage.length > 0) {
-      await call({ op: "profile-usage", as: o.name, profile: name, usage });
-    }
+    child = spawnChild(exe.program, args, { cwd: o.home, env, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+  } catch (e) {
+    tell(o.log, `crew runner ${o.name}: usage of ${name}: cannot start ${exe.program}: ${e.message}`);
+    return;
+  }
+  if (child == null) {
+    return;
+  }
+  const ch = child;
+  const id = `usage-${Date.now()}`;
+  let answer: UsageAnswer | null = null;
+  try {
+    await ch.write(usageRequestFrame(id));
+    answer = await timeout(readUsage(ch, id), 20000);
   } catch (e) {
     tell(o.log, `crew runner ${o.name}: usage of ${name}: ${e.message}`);
   }
+  try {
+    await ch.closeStdin();
+  } catch (e) {
+    // gone already
+  }
+  await delay(300);
+  if (ch.exitCode == null) {
+    await killTree(ch, "SIGTERM");
+  }
+  try {
+    ch.close();
+  } catch (e) {
+    // closed
+  }
+  if (answer == null) {
+    return;
+  }
+  const a = answer;
+  tell(o.log, `crew runner ${o.name}: usage of ${name}${a.plan !== "" ? ` (${a.plan})` : ""}: ${a.windows.length > 0 ? a.windows.map((w) => `${w.window} ${Math.round(w.utilization * 100.0)}%`).join(", ") : a.note}`);
+  try {
+    await call({ op: "profile-usage", as: o.name, profile: name, usage: a.windows, plan: a.plan, text: a.note });
+  } catch (e) {
+    // the next check tells the hub
+  }
 }
+
+// How often the runner checks its profiles' usage by itself (it costs nothing).
+const USAGE_EVERY_MS: i64 = 600000;
 
 async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer): Promise<void> {
   if (c.kind === "probe") {
@@ -396,6 +444,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
   let joined = false;
   let failures = 0;
   let offered = "";
+  let checked: i64 = 0;
   tell(o.log, `crew runner ${o.name}: sessions may start in ${o.roots.join(", ")}${o.bypass ? " (bypassPermissions allowed)" : ""}`);
   while (true) {
     try {
@@ -419,6 +468,16 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
         joined = true;
         offered = key;
         tell(o.log, `crew runner ${o.name}: on the hub at ${hub}`);
+      }
+      // Usage of every logged-in profile, now and then: coordinators choose by it.
+      const t = Date.now() as i64;
+      if (t - checked >= USAGE_EVERY_MS) {
+        checked = t;
+        for (const p of now.info) {
+          if (p.loggedIn) {
+            spawn(probe(o, p.name, now));
+          }
+        }
       }
       const cmds = JSON.parse<Command[]>(await call({ op: "runner-poll", as: o.name, wait: 25 }));
       if (failures > 0) {

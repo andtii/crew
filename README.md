@@ -176,22 +176,25 @@ From anywhere on the crew (a coordinator session, you):
 
 ```sh
 crew profiles
-#  mac/work   ready  five_hour 42% (resets 11-23 17:00Z (in 3h)) · seven_day 61% (...) · 4m ago  1 running  me@example.com (Personal)  Max plan: heavy work
+#  mac/work [max]  ready  five_hour 42% (resets 11-23 17:00Z (in 3h)) · seven_day 61% (...) · seven_day_fable 30% · 4m ago  1 running  me@example.com (Personal)  Max plan: heavy work
 #  mac/spare  limited until 11-23 17:00Z (in 3h)  five_hour 100% ...  0 running  me@example.com (Pro)  Pro plan: small jobs
 #  box/team   ready  usage unknown (crew profiles --refresh)  0 running  me@acme.com (Acme)
-crew profiles --refresh                        # ask every profile now
+crew profiles --refresh                        # check every profile now (free)
 
 crew spawn "..." --on mac --profile work      # that subscription
 crew spawn "..." --profile any                 # the ready profile with the most usage left
 crew spawn "..." --os linux --profile any      # ... among the Linux machines
 ```
 
-- Usage left: Claude Code reports, with every request, how full each of the subscription's
-  windows is (five hours, seven days, ...) and when it resets. The runner passes that on from
-  every session, so profiles in use stay current on their own. `crew profiles --refresh` (the
-  dashboard's "Check usage") asks each logged-in profile now with one tiny Haiku request (it
-  saves nothing and doesn't join the crew); it costs a sliver of each subscription, so it is on
-  demand only. The age of each reading is shown.
+- Usage left, the way [agentic](https://github.com/andtii/agentic) reads it: the runner starts
+  Claude Code under each logged-in profile without prompting it and asks `get_usage` on its
+  control channel (the Agent SDK's usage call, what `/usage` shows): the plan (pro, max, ...),
+  the five-hour window, the weekly window, the per-model weeks and extra usage, each with its
+  reset time. No model call, nothing saved, no cost, about half a second. Runners do it every
+  10 minutes by themselves; `crew profiles --refresh` (the dashboard's "Check usage") does it now.
+  Between checks, running sessions keep their profile current from the rate-limit reports
+  Claude Code streams with every request. The age of each reading is shown. A login without
+  plan limits (an API key) says so instead.
 - `--profile any` picks by the fullest window (unknown counts as half full) and then by how many
   sessions run there, so work goes where the most is left.
 - A profile is `ready`, `limited` (it hit its usage limit; until it resets, from Claude Code's own

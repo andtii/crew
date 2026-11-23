@@ -61,8 +61,8 @@ lead that needs more hands doesn't have to wait for someone to open a session:
 - Profiles: each machine sets up its Claude subscriptions as profiles. `crew profiles` lists them
   all: ready, limited (until when), logged out, usage left per window (five hours, seven days)
   and when each resets, who they're logged in as, how many sessions run on each, and the
-  owner's note (which plan it is, what it is for). Readings come from running sessions; before a
-  big batch, `crew profiles --refresh` asks every profile now. `--profile <name>` picks one;
+  owner's note (which plan it is, what it is for). Runners check every 10 minutes and
+  sessions report as they go; `crew profiles --refresh` checks every profile now (it's free). `--profile <name>` picks one;
   `--profile any` takes the ready one with the most usage left. Put long jobs where the window
   resets soonest or the most is left; keep a profile near its limit for small work. Spread parallel sessions across
   profiles, follow the notes, and on `SESSION LIMIT s<n> on profile <p>` carry the work on with

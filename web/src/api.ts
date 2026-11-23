@@ -65,6 +65,8 @@ export type ProfileRow = {
     usage: UsageWindow[];
     usageAt: number;
     used: number;
+    plan: string;
+    usageNote: string;
 };
 
 export type Line = { n: number; at: number; kind: string; text: string };
