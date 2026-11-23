@@ -41,6 +41,17 @@ export type Event = {
   text: string;
 };
 
+// A Claude Code profile on a runner's machine: one login, so one subscription. The runner says
+// what it knows (note, account, logged in); the hub adds what it learns (a usage limit).
+export type ProfileInfo = {
+  name: string;
+  note: string; // what the machine's owner wrote about it ("Max plan, heavy work")
+  account: string; // who it is logged in as, when Claude Code says
+  loggedIn: bool;
+  limitedUntil: i64; // ms; past = usable
+  limit: string; // the last usage limit it hit
+};
+
 // A machine that runs Claude Code sessions for the crew (`crew runner`): the hub hands it
 // commands, it reports what the sessions say.
 export type Runner = {
@@ -49,6 +60,7 @@ export type Runner = {
   os: string;
   roots: string[]; // the directories sessions may start in
   bypass: bool; // started with --allow-bypass: may run sessions in bypassPermissions mode
+  profileInfo?: ProfileInfo[]; // the same, with what is known about each
   profiles?: string[]; // the Claude Code profiles (subscriptions) it can start sessions under
   lastSeen: i64;
 };

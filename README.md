@@ -149,32 +149,53 @@ crew interrupt s1 / crew stop s1
 ### Several subscriptions on one machine: profiles
 
 Claude Code keeps a login per config directory (`CLAUDE_CONFIG_DIR`), so one machine can hold
-several subscriptions. Make one profile per subscription and log in to each once:
+several subscriptions. Set them up once on each machine; the runner offers them to the crew and a
+coordinator picks from the list.
+
+On the machine:
 
 ```sh
-CLAUDE_CONFIG_DIR=~/.claude-work claude          # then /login with the work subscription
-CLAUDE_CONFIG_DIR=~/.claude-personal claude      # ... and the personal one
+crew profile add work --note "Max plan: heavy work" --default   # ~/.claude-work
+CLAUDE_CONFIG_DIR=~/.claude-work claude                           # /login with that subscription, once
+crew profile add spare --note "Pro plan: small jobs"
+CLAUDE_CONFIG_DIR=~/.claude-spare claude                          # /login
+crew profile list          # this machine's profiles and who each is logged in as
+crew profile note|rm|default <name> ...
 ```
 
-A runner offers every profile it finds: `~/.claude` as `default`, each `~/.claude-<name>` as
-`<name>` (`crew runners` lists them). Pick one per session:
+The list lives in `~/.crew/profiles.json` (`--dir` puts a profile elsewhere). Without one the
+runner offers what it finds: `~/.claude` as `default`, each `~/.claude-<name>` as `<name>`. It
+reads the list again on every poll, so a new profile or a fresh `/login` reaches the crew within
+half a minute, no restart.
+
+From anywhere on the crew (a coordinator session, you):
 
 ```sh
-crew spawn "..." --on mac --profile work         # runs with CLAUDE_CONFIG_DIR=~/.claude-work
-crew spawn "..." --profile personal              # without --on: the runner that has that profile
+crew profiles
+#  mac/work   ready     me@example.com (Personal)  1 running  Max plan: heavy work
+#  mac/spare  limited until 2026-11-23T17:00:00Z  me@example.com (Pro)  0 running  Pro plan: small jobs
+#  box/team   ready     me@acme.com (Acme)  0 running
+
+crew spawn "..." --on mac --profile work      # that subscription
+crew spawn "..." --profile any                 # the ready profile with the fewest sessions
+crew spawn "..." --os linux --profile any      # ... among the Linux machines
 ```
 
-- Without `--profile` a session runs under the runner's default (`--default-profile <name>`,
-  else `default`, which is the runner's own environment).
-- To name the directories yourself: `crew runner --profiles work=/path/a,personal=/path/b`
-  (or `CREW_PROFILES` in `~/.crew/env`; `./install.sh --run-runner --profiles ... --default-profile work`).
-- A resumed session stays on its profile: its transcript lives in that profile's directory.
-- When a profile's subscription hits its usage limit, the transcript says so and the spawner
-  gets `SESSION LIMIT s<n> on profile work: usage limit reached (five_hour, resets …)` on its
-  watch, so a coordinator can start the work again on another profile.
-- Interactive sessions report their profile too (from `CLAUDE_CONFIG_DIR`): `crew who` and the
-  dashboard show which subscription each agent is on. The install scripts add the crew hooks to
-  every profile's `settings.json`.
+- A profile is `ready`, `limited` (it hit its usage limit; until it resets, from Claude Code's own
+  rate-limit report, else for an hour), `logged out` (no login in its directory yet), or
+  `runner down`. Spawning on one that isn't ready is refused with the reason; `any` skips them.
+- When a session hits the limit, its spawner also gets `SESSION LIMIT s<n> on profile work …`
+  on its watch, so a coordinator can carry the work on with `--profile any`.
+- Without `--profile`, a session runs under the machine's default (`crew profile default`,
+  `--default-profile`, else `default`). A resumed session stays on its profile: its transcript
+  lives in that profile's directory.
+- `crew runner --profiles work=/a,spare=/b` (or `CREW_PROFILES`) overrides the list for one
+  runner, e.g. in a service definition.
+- The account shown is what Claude Code records in the profile's `.claude.json`; it stays on
+  your hub. Interactive sessions report their profile too (from `CLAUDE_CONFIG_DIR`), and the
+  install scripts add the crew hooks to every profile's `settings.json`.
+- The dashboard lists every profile with its state, and its start form offers "any ready
+  profile".
 
 ## Reaching the hub from anywhere: Cloudflare Tunnel
 

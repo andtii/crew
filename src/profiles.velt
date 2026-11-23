@@ -1,0 +1,155 @@
+// Claude Code profiles: one config directory per login, so one per subscription. A machine sets
+// its profiles up once (`crew profile add work --note "Max plan"`, kept in ~/.crew/profiles.json),
+// its runner offers them to the crew, and a coordinator lists them all with `crew profiles`.
+
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readDirSync, statSync } from "velt/fs";
+import { ProfileInfo } from "./store";
+
+// dir "" = the runner's own environment (~/.claude, or the CLAUDE_CONFIG_DIR it was started with).
+export type Profile = { name: string; dir: string; note: string };
+
+// ~/.crew/profiles.json
+export type ProfileFile = { default?: string; profiles: Profile[] };
+
+export function profileFilePath(crewHome: string): string {
+  return `${crewHome}/profiles.json`;
+}
+
+export function readProfileFile(crewHome: string): ProfileFile | null {
+  const p = profileFilePath(crewHome);
+  if (!existsSync(p)) {
+    return null;
+  }
+  return JSON.parse<ProfileFile>(readFileSync(p));
+}
+
+export function writeProfileFile(crewHome: string, f: ProfileFile): void {
+  mkdirSync(crewHome, { recursive: true });
+  writeFileSync(profileFilePath(crewHome), `${JSON.stringify(f)}\n`);
+}
+
+export function expandIn(p: string, home: string): string {
+  return p === "~" ? home : p.startsWith("~/") || p.startsWith("~\\") ? `${home}${p.slice(1)}` : p;
+}
+
+// Where `crew profile add <name>` puts a profile when no --dir is given.
+export function defaultDirFor(name: string, home: string): string {
+  return name === "default" ? "" : `${home}/.claude-${name}`;
+}
+
+// The profiles this machine offers:
+//   `spec` (--profiles / CREW_PROFILES, name=dir,name=dir) if given, plus "default";
+//   else ~/.crew/profiles.json, exactly as set up with `crew profile add`;
+//   else every Claude Code config directory in the home directory: ~/.claude as "default",
+//   each ~/.claude-<name> as <name>.
+export function findProfiles(spec: string, home: string, file: ProfileFile | null = null): Profile[] {
+  const out: Profile[] = [{ name: "default", dir: "", note: "" }];
+  if (spec.trim() !== "") {
+    for (const part of spec.split(",")) {
+      const eq = part.indexOf("=");
+      if (eq <= 0) {
+        throw new Error(`--profiles wants name=dir,name=dir; got '${part}'`);
+      }
+      const name = part.slice(0, eq).trim();
+      const dir = expandIn(part.slice(eq + 1).trim(), home);
+      if (name === "default") {
+        out[0] = { name, dir, note: "" };
+      } else {
+        out.push({ name, dir, note: "" });
+      }
+    }
+    return out;
+  }
+  if (file != null) {
+    return file.profiles.map((p) => ({ name: p.name, dir: expandIn(p.dir, home), note: p.note }));
+  }
+  let names: string[] = [];
+  try {
+    names = readDirSync(home);
+  } catch (e) {
+    return out;
+  }
+  names.sort();
+  for (const n of names) {
+    if (!n.startsWith(".claude-") || n.length <= 8) {
+      continue;
+    }
+    const dir = `${home}/${n}`;
+    try {
+      if (statSync(dir).isDirectory()) {
+        out.push({ name: n.slice(8), dir, note: "" });
+      }
+    } catch (e) {
+      // gone meanwhile
+    }
+  }
+  return out;
+}
+
+export function profileFor(profiles: Profile[], name: string): Profile | null {
+  return profiles.find((p) => p.name === name) ?? null;
+}
+
+// The default profile: --default-profile / CREW_DEFAULT_PROFILE, else the file's, else
+// "default", else the first one.
+export function pickDefault(profiles: Profile[], asked: string, file: ProfileFile | null): string {
+  const want = asked !== "" ? asked : (file != null ? (file.default ?? "") : "");
+  if (want !== "") {
+    return want;
+  }
+  if (profileFor(profiles, "default") != null || profiles.length === 0) {
+    return "default";
+  }
+  return profiles[0].name;
+}
+
+type Login = { loggedIn: bool; account: string };
+
+function str(v: JsonValue | null, key: string): string {
+  if (v == null) {
+    return "";
+  }
+  const x = v.get(key);
+  return x == null ? "" : (x.asString() ?? "");
+}
+
+// Who a config directory is logged in as. Claude Code keeps the account in .claude.json (in the
+// config directory, or the home directory for the default one) and the credentials in
+// .credentials.json (Linux, Windows) or the macOS keychain.
+export function loginOf(p: Profile, home: string, ownConfigDir: string, apiKey: bool): Login {
+  const dir = p.dir !== "" ? p.dir : ownConfigDir;
+  const json = dir !== "" ? `${dir}/.claude.json` : `${home}/.claude.json`;
+  const creds = dir !== "" ? `${dir}/.credentials.json` : `${home}/.claude/.credentials.json`;
+  let account = "";
+  let oauth = false;
+  try {
+    if (existsSync(json)) {
+      const v = JsonValue.parse(readFileSync(json));
+      const acct = v.get("oauthAccount");
+      if (acct != null && acct.isObject()) {
+        oauth = true;
+        const email = str(acct, "emailAddress");
+        const org = str(acct, "organizationName");
+        account = org !== "" && email !== "" ? `${email} (${org})` : email !== "" ? email : org;
+      }
+    }
+  } catch (e) {
+    // unreadable: not logged in, as far as we can tell
+  }
+  if (!oauth && existsSync(creds)) {
+    oauth = true;
+  }
+  if (!oauth && apiKey && p.dir === "") {
+    return { loggedIn: true, account: "API key" };
+  }
+  return { loggedIn: oauth, account };
+}
+
+// What the runner tells the hub about its profiles (the hub adds what it learns: usage limits).
+export function describe(profiles: Profile[], home: string, ownConfigDir: string, apiKey: bool): ProfileInfo[] {
+  return profiles.map((p) => {
+    const l = loginOf(p, home, ownConfigDir, apiKey);
+    const info: ProfileInfo = { name: p.name, note: p.note, account: l.account, loggedIn: l.loggedIn, limitedUntil: 0, limit: "" };
+    return info;
+  });
+}

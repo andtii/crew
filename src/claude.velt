@@ -45,6 +45,7 @@ export type Frame = {
   model: string;
   turnEnded: bool; // a `result` frame: the session waits for input
   cost: f64; // the session's cost so far, or -1
+  limitUntil: f64; // a usage limit was hit: when it resets (s since the epoch; 0 unknown), else -1
 };
 
 function clip(s: string, max: i64): string {
@@ -94,7 +95,7 @@ function resultText(v: JsonValue | null): string {
 }
 
 export function parseFrame(line: string): Frame {
-  const f: Frame = { lines: [], claudeId: "", model: "", turnEnded: false, cost: -1.0 };
+  const f: Frame = { lines: [], claudeId: "", model: "", turnEnded: false, cost: -1.0, limitUntil: -1.0 };
   const t = line.trim();
   if (t === "" || !t.startsWith("{")) {
     if (t !== "") {
@@ -153,6 +154,9 @@ export function parseFrame(line: string): Frame {
       const resets = info == null ? 0.0 : (info.get("resetsAt")?.asNumber() ?? 0.0);
       const when = resets > 0.0 ? `, resets ${new Date(resets * 1000.0).toISOString()}` : "";
       const which = str(info, "rateLimitType");
+      if (status === "rejected") {
+        f.limitUntil = resets;
+      }
       f.lines.push(status === "rejected"
         ? { kind: "limit", text: `usage limit reached (${which !== "" ? which : "subscription"}${when})` }
         : { kind: "system", text: `close to the usage limit (${which}${when})` });

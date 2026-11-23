@@ -2,7 +2,7 @@
 // sessions when an agent or the operator asks (`crew spawn`), and passes on what they say. Pure
 // and synchronous like the rest of the Store, so tests drive it directly.
 
-import { Store, Runner, Session, Command, Line, CrewError, OPERATOR } from "./store";
+import { Store, Runner, Session, Command, Line, CrewError, OPERATOR, ProfileInfo } from "./store";
 
 // Claude Code's permission modes a session can run in. bypassPermissions only on a runner
 // started with --allow-bypass.
@@ -72,10 +72,27 @@ function lastSaid(s: Session): string {
 
 // A runner registers (again): `live` are the sessions it still holds. Sessions it held before
 // and doesn't now died with it (a restart); their commands are dropped.
-export function runnerJoin(st: Store, name: string, host: string, os: string, roots: string[], bypass: bool, live: string[], now: i64, profiles: string[] = []): Runner {
+export function runnerJoin(st: Store, name: string, host: string, os: string, roots: string[], bypass: bool, live: string[], now: i64, profiles: string[] = [], info: ProfileInfo[] = []): Runner {
   let r = runner(st, name);
+  // What the hub learnt about a profile (its usage limit) outlives the runner's restarts.
+  const known: ProfileInfo[] = r != null ? (r.profileInfo ?? []) : [];
+  const merged: ProfileInfo[] = [];
+  for (const p of info) {
+    const was = known.find((k) => k.name === p.name);
+    merged.push({
+      name: p.name, note: p.note, account: p.account, loggedIn: p.loggedIn,
+      limitedUntil: was != null ? was.limitedUntil : 0, limit: was != null ? was.limit : "",
+    });
+  }
+  // A runner from before profile info: its names, taken as ready.
+  for (const n of profiles) {
+    if (merged.find((p) => p.name === n) == null) {
+      merged.push({ name: n, note: "", account: "", loggedIn: true, limitedUntil: 0, limit: "" });
+    }
+  }
+  const names = merged.map((p) => p.name);
   if (r == null) {
-    const fresh: Runner = { name, host, os, roots, bypass, profiles, lastSeen: now };
+    const fresh: Runner = { name, host, os, roots, bypass, profiles: names, profileInfo: merged, lastSeen: now };
     st.runners.push(fresh);
     r = fresh;
     st.emit(now, "runner", name, null, 0, `runner ${name} up (${os} on ${host})`);
@@ -84,7 +101,8 @@ export function runnerJoin(st: Store, name: string, host: string, os: string, ro
   r.os = os;
   r.roots = roots;
   r.bypass = bypass;
-  r.profiles = profiles;
+  r.profiles = names;
+  r.profileInfo = merged;
   r.lastSeen = now;
   const lost: Session[] = [];
   for (const s of st.sessions) {
@@ -120,6 +138,80 @@ export function takeCommands(st: Store, name: string): Command[] {
   return mine;
 }
 
+// A profile row for `crew profiles`: where it is, what is known, how busy it is.
+export type ProfileRow = {
+  runner: string;
+  os: string;
+  live: bool;
+  name: string;
+  note: string;
+  account: string;
+  state: string; // ready | limited | logged out | runner down
+  limitedUntil: i64;
+  limit: string;
+  running: i64; // sessions running under it now
+};
+
+function infoOf(r: Runner, name: string): ProfileInfo | null {
+  return (r.profileInfo ?? []).find((p) => p.name === name) ?? null;
+}
+
+function runningOn(st: Store, r: string, profile: string): i64 {
+  let n: i64 = 0;
+  for (const s of st.sessions) {
+    if (s.runner === r && (s.profile ?? "") === profile && !ended(s)) {
+      n++;
+    }
+  }
+  return n;
+}
+
+function stateOf(r: Runner, p: ProfileInfo, now: i64): string {
+  if (now - r.lastSeen >= RUNNER_LIVE_MS) {
+    return "runner down";
+  }
+  if (!p.loggedIn) {
+    return "logged out";
+  }
+  return p.limitedUntil > now ? "limited" : "ready";
+}
+
+export function profileRows(st: Store, now: i64): ProfileRow[] {
+  const out: ProfileRow[] = [];
+  for (const r of st.runners) {
+    for (const p of r.profileInfo ?? []) {
+      out.push({
+        runner: r.name, os: r.os, live: now - r.lastSeen < RUNNER_LIVE_MS, name: p.name, note: p.note,
+        account: p.account, state: stateOf(r, p, now), limitedUntil: p.limitedUntil, limit: p.limit,
+        running: runningOn(st, r.name, p.name),
+      });
+    }
+  }
+  return out;
+}
+
+function untilText(ms: i64): string {
+  return new Date(ms as f64).toISOString();
+}
+
+// For `--profile any`: the ready profile with the fewest running sessions, on the runners that
+// --on and --os allow.
+function pickAny(st: Store, on: string | null, os: string | null, now: i64): ProfileRow {
+  const rows = profileRows(st, now).filter((p) => (on == null || p.runner === on) && (os == null || p.os === os));
+  const ready = rows.filter((p) => p.state === "ready");
+  if (ready.length === 0) {
+    const why = rows.length === 0 ? "no runner offers a profile" : rows.map((p) => `${p.runner}/${p.name} ${p.state}${p.state === "limited" ? ` until ${untilText(p.limitedUntil)}` : ""}`).join(", ");
+    throw new CrewError(409, `no profile is ready (${why})`);
+  }
+  let best = ready[0];
+  for (const p of ready) {
+    if (p.running < best.running) {
+      best = p;
+    }
+  }
+  return best;
+}
+
 function pickRunner(st: Store, on: string | null, os: string | null, now: i64, profile: string): Runner {
   if (on != null) {
     const r = runner(st, on);
@@ -138,12 +230,26 @@ function pickRunner(st: Store, on: string | null, os: string | null, now: i64, p
   return live[0];
 }
 
-export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64, profile: string = ""): Session {
-  const r = pickRunner(st, on, os, now, profile);
+export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64, asked: string = ""): Session {
+  let profile = asked;
+  let target = on;
+  if (asked === "any") {
+    const pick = pickAny(st, on, os, now);
+    profile = pick.name;
+    target = pick.runner;
+  }
+  const r = pickRunner(st, target, os, now, profile);
   // "" runs under the runner's default profile; it says which that is when the session starts.
   const offered = r.profiles ?? [];
   if (profile !== "" && !offered.includes(profile)) {
     throw new CrewError(404, `runner ${r.name} has no profile ${profile} (it has ${offered.length > 0 ? offered.join(", ") : "only its default"})`);
+  }
+  const pi = profile !== "" ? infoOf(r, profile) : null;
+  if (pi != null && !pi.loggedIn) {
+    throw new CrewError(409, `profile ${profile} on ${r.name} is not logged in (on that machine: CLAUDE_CONFIG_DIR=<its dir> claude, then /login)`);
+  }
+  if (pi != null && pi.limitedUntil > now) {
+    throw new CrewError(409, `profile ${profile} on ${r.name} is at its usage limit until ${untilText(pi.limitedUntil)} (${pi.limit}); crew profiles lists others, or use --profile any`);
   }
   const m = mode === "" ? "auto" : mode;
   if (!modes().includes(m)) {
@@ -233,7 +339,7 @@ export function stop(st: Store, who: string, id: string, now: i64): Session {
 }
 
 // What a runner reports: transcript lines, and the facts that changed ("" / -1 = unchanged).
-export function report(st: Store, runnerName: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, now: i64, profile: string = ""): Session {
+export function report(st: Store, runnerName: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, now: i64, profile: string = "", limitUntil: i64 = -1): Session {
   runnerSeen(st, runnerName, now);
   const s = session(st, id);
   if (s.runner !== runnerName) {
@@ -250,6 +356,16 @@ export function report(st: Store, runnerName: string, id: string, lines: LineIn[
     s.profile = profile;
   }
   if (limit !== "") {
+    // Mark the profile: no new sessions go to it until the limit resets (an hour, if unknown).
+    const rr = runner(st, runnerName);
+    const pname = s.profile ?? "";
+    if (rr != null && pname !== "") {
+      const pi = infoOf(rr, pname);
+      if (pi != null) {
+        pi.limitedUntil = limitUntil > 0 ? limitUntil : now + 3600000;
+        pi.limit = limit;
+      }
+    }
     // The subscription behind this profile is spent: the spawner can start the work again on another.
     const agent = s.agent.clone();
     const by = s.by.clone();

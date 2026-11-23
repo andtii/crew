@@ -4,78 +4,42 @@
 
 import { spawn as spawnChild, exec, ChildProcess } from "velt/process/child";
 import { platform, hostname } from "velt/os";
-import { realpathSync, statSync, readDirSync, existsSync } from "velt/fs";
+import { realpathSync, statSync, existsSync } from "velt/fs";
 import { delay } from "velt/time";
 import { call, hubUrl, slug } from "./client";
-import { Command } from "./store";
+import { Command, ProfileInfo } from "./store";
+import { Profile, ProfileFile, readProfileFile, findProfiles, pickDefault, profileFor, describe } from "./profiles";
 import { say } from "./log";
 import { LineIn } from "./fleet";
 import { claudeArgs, userFrame, interruptFrame, parseFrame, splitLines, resolveClaude } from "./claude";
 
-// A Claude Code profile: its own config directory, so its own login and subscription.
-// dir "" = the runner's own environment (~/.claude, or the CLAUDE_CONFIG_DIR it was started with).
-export type Profile = { name: string; dir: string };
-
+// The machine's profiles are read again on every poll, so `crew profile add` on this machine, or a
+// /login, reaches the crew without restarting the runner.
 export type RunnerOptions = {
   name: string;
   roots: string[];
   bypass: bool;
   claude: string;
   log: string;
-  profiles: Profile[];
-  defaultProfile: string; // what a spawn without --profile runs under
+  profileSpec: string; // --profiles / CREW_PROFILES; "" = ~/.crew/profiles.json or discovery
+  defaultProfile: string; // --default-profile / CREW_DEFAULT_PROFILE; "" = the file's or "default"
+  home: string;
+  crewHome: string;
 };
 
-// The profiles a runner offers. `spec` lists them as name=dir,name=dir; empty means every
-// Claude Code config directory in the home directory: ~/.claude as "default", ~/.claude-<name> as
-// <name> (the layout CLAUDE_CONFIG_DIR profiles and crew's install scripts use).
-export function findProfiles(spec: string, home: string): Profile[] {
-  const out: Profile[] = [{ name: "default", dir: "" }];
-  if (spec.trim() !== "") {
-    for (const part of spec.split(",")) {
-      const eq = part.indexOf("=");
-      if (eq <= 0) {
-        throw new Error(`--profiles wants name=dir,name=dir; got '${part}'`);
-      }
-      const name = part.slice(0, eq).trim();
-      const dir = expandIn(part.slice(eq + 1).trim(), home);
-      if (name === "default") {
-        out[0] = { name, dir };
-      } else {
-        out.push({ name, dir });
-      }
-    }
-    return out;
-  }
-  let names: string[] = [];
+type Offer = { profiles: Profile[]; dflt: string; info: ProfileInfo[] };
+
+function offer(o: RunnerOptions): Offer {
+  let file: ProfileFile | null = null;
   try {
-    names = readDirSync(home);
+    file = readProfileFile(o.crewHome);
   } catch (e) {
-    return out;
+    // a broken file: discovery until it is fixed
   }
-  names.sort();
-  for (const n of names) {
-    if (!n.startsWith(".claude-") || n.length <= 8) {
-      continue;
-    }
-    const dir = `${home}/${n}`;
-    try {
-      if (statSync(dir).isDirectory()) {
-        out.push({ name: n.slice(8), dir });
-      }
-    } catch (e) {
-      // gone meanwhile
-    }
-  }
-  return out;
-}
-
-function expandIn(p: string, home: string): string {
-  return p === "~" ? home : p.startsWith("~/") ? `${home}${p.slice(1)}` : p;
-}
-
-export function profileFor(profiles: Profile[], name: string): Profile | null {
-  return profiles.find((p) => p.name === name) ?? null;
+  const profiles = findProfiles(o.profileSpec, o.home, file);
+  const own = process.env.CLAUDE_CONFIG_DIR ?? "";
+  const key = (process.env.ANTHROPIC_API_KEY ?? "") !== "";
+  return { profiles, dflt: pickDefault(profiles, o.defaultProfile, file), info: describe(profiles, o.home, own, key) };
 }
 
 type Procs = shared<Mutex<Map<string, ChildProcess>>>;
@@ -128,10 +92,10 @@ function clip(s: string, max: i64): string {
 
 // Reports to the hub, trying again a few times while it is away; a report it never takes is
 // dropped (the session goes on).
-async function report(me: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, profile: string = ""): Promise<void> {
+async function report(me: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, profile: string = "", limitUntil: i64 = -1): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      await call({ op: "session-out", as: me, session: id, lines, status, claudeId, cost, exit, dir, profile });
+      await call({ op: "session-out", as: me, session: id, lines, status, claudeId, cost, exit, dir, profile, limitUntil });
       return;
     } catch (e) {
       if (e.message.includes("no session")) {
@@ -189,6 +153,7 @@ async function pump(me: string, log: string, id: string, child: ChildProcess, pr
     let status = "";
     let claudeId = "";
     let cost = -1.0;
+    let limitUntil: i64 = -1;
     for (const l of sp.lines) {
       const f = parseFrame(l);
       for (const o of f.lines) {
@@ -200,12 +165,15 @@ async function pump(me: string, log: string, id: string, child: ChildProcess, pr
       if (f.cost >= 0.0) {
         cost = f.cost;
       }
+      if (f.limitUntil >= 0.0) {
+        limitUntil = f.limitUntil > 0.0 ? (f.limitUntil * 1000.0) as i64 : 0;
+      }
       if (f.turnEnded) {
         status = "idle";
       }
     }
     if (out.length > 0 || status !== "" || claudeId !== "") {
-      await report(me, id, out, status, claudeId, cost, "", "");
+      await report(me, id, out, status, claudeId, cost, "", "", "", limitUntil);
     }
   }
   let code: i64 = -1;
@@ -270,7 +238,7 @@ function intro(c: Command, runnerName: string): string {
   return `[crew] crew started you on ${runnerName} for ${c.by}. Your crew name is ${c.agent}: every crew command in your shell acts as you. ${c.by} reads your replies, so end each turn with a short report of what you did and found (with PR and issue numbers). \`crew help\` lists how to delegate to and message other sessions.\n\n`;
 }
 
-async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string): Promise<void> {
+async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer): Promise<void> {
   const held: bool = procs.with((m) => m.has(c.session));
   if (held) {
     return;
@@ -283,10 +251,10 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string): P
     return;
   }
   const asked = c.profile ?? "";
-  const profileName = asked !== "" ? asked : o.defaultProfile;
-  const profile = profileFor(o.profiles, profileName);
+  const profileName = asked !== "" ? asked : now.dflt;
+  const profile = profileFor(now.profiles, profileName);
   if (profile == null) {
-    const why = `no profile ${profileName} on this runner (${o.profiles.map((p) => p.name).join(", ")})`;
+    const why = `no profile ${profileName} on this runner (${now.profiles.map((p) => p.name).join(", ")})`;
     await report(o.name, c.session, [{ kind: "error", text: why }], "failed", "", -1.0, why, dir);
     return;
   }
@@ -344,9 +312,9 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string): P
   await report(o.name, c.session, [], c.text.trim() !== "" ? "working" : "idle", "", -1.0, "", dir, profile.name);
 }
 
-async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string): Promise<void> {
+async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer): Promise<void> {
   if (c.kind === "start") {
-    await start(o, c, procs, hub);
+    await start(o, c, procs, hub, now);
     return;
   }
   const found: ChildProcess | null = procs.with((m) => m.get(c.session) ?? null);
@@ -379,11 +347,18 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
   const procs: Procs = shared(new Mutex<Map<string, ChildProcess>>(new Map<string, ChildProcess>()));
   let joined = false;
   let failures = 0;
-  tell(o.log, `crew runner ${o.name}: profiles ${o.profiles.map((p) => `${p.name}${p.dir !== "" ? ` (${p.dir})` : ""}`).join(", ")}; default ${o.defaultProfile}`);
+  let offered = "";
   tell(o.log, `crew runner ${o.name}: sessions may start in ${o.roots.join(", ")}${o.bypass ? " (bypassPermissions allowed)" : ""}`);
   while (true) {
     try {
       const hub = await hubUrl(failures > 0);
+      const now = offer(o);
+      // Profiles changed on this machine (added, logged in, out): tell the hub.
+      const key = JSON.stringify(now.info);
+      if (key !== offered) {
+        joined = false;
+        tell(o.log, `crew runner ${o.name}: profiles ${now.info.map((p) => `${p.name}${p.loggedIn ? "" : " (not logged in)"}`).join(", ")}; default ${now.dflt}`);
+      }
       if (!joined) {
         const live: string[] = procs.with((m) => {
           const ids: string[] = [];
@@ -392,8 +367,9 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
           }
           return ids;
         });
-        await call({ op: "runner-join", as: o.name, host: hostname(), os: platform(), roots: o.roots, bypass: o.bypass, ids: live, profiles: o.profiles.map((p) => p.name) });
+        await call({ op: "runner-join", as: o.name, host: hostname(), os: platform(), roots: o.roots, bypass: o.bypass, ids: live, profileInfo: now.info });
         joined = true;
+        offered = key;
         tell(o.log, `crew runner ${o.name}: on the hub at ${hub}`);
       }
       const cmds = JSON.parse<Command[]>(await call({ op: "runner-poll", as: o.name, wait: 25 }));
@@ -403,7 +379,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
       failures = 0;
       for (const c of cmds) {
         tell(o.log, `crew runner ${o.name}: ${c.session} ${c.kind}`);
-        await act(o, c, procs.clone(), hub);
+        await act(o, c, procs.clone(), hub, offer(o));
       }
     } catch (e) {
       failures++;

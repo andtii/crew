@@ -7,8 +7,8 @@ import { existsSync, readFileSync, writeFile, rename, mkdirSync, removeSync } fr
 import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe } from "./github";
-import { Store, State, CrewError, emptyState, Event, OPERATOR, Command } from "./store";
-import { LineIn, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session } from "./fleet";
+import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo } from "./store";
+import { LineIn, profileRows, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session } from "./fleet";
 import { say } from "./log";
 import { runTunnel } from "./tunnel";
 
@@ -46,6 +46,8 @@ export type Rpc = {
   exit?: string;
   profile?: string;
   profiles?: string[];
+  profileInfo?: ProfileInfo[];
+  limitUntil?: i64;
 };
 
 type Reply = { status: number; body: string };
@@ -130,13 +132,16 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
         now,
         runners: st.runners,
         sessions: st.sessions.map((x) => summary(x)),
+        profiles: profileRows(st, now),
         publicUrl: st.publicUrl,
       });
     }
     case "runners":
       return ok(st.runners);
+    case "profiles":
+      return ok(profileRows(st, now));
     case "runner-join":
-      return ok(runnerJoin(st, need(r.as, "runner name"), r.host ?? "", r.os ?? "", r.roots ?? [], r.bypass ?? false, r.ids ?? [], now, r.profiles ?? []));
+      return ok(runnerJoin(st, need(r.as, "runner name"), r.host ?? "", r.os ?? "", r.roots ?? [], r.bypass ?? false, r.ids ?? [], now, r.profiles ?? [], r.profileInfo ?? []));
     case "spawn":
       return ok(summary(spawnSession(st, need(r.as, "name"), orNull(r.on), orNull(r.os), r.dir ?? "", r.text ?? "", r.mode ?? "", r.model ?? "", r.title ?? "", now, r.profile ?? "")));
     case "sessions": {
@@ -152,7 +157,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
     case "stop":
       return ok(summary(stop(st, need(r.as, "name"), need(r.session, "session"), now)));
     case "session-out":
-      return ok(summary(report(st, need(r.as, "runner name"), need(r.session, "session"), r.lines ?? [], r.status ?? "", r.claudeId ?? "", r.cost ?? -1.0, r.exit ?? "", r.dir ?? "", now, r.profile ?? "")));
+      return ok(summary(report(st, need(r.as, "runner name"), need(r.session, "session"), r.lines ?? [], r.status ?? "", r.claudeId ?? "", r.cost ?? -1.0, r.exit ?? "", r.dir ?? "", now, r.profile ?? "", r.limitUntil ?? -1)));
     case "send": {
       st.send(need(r.as, "name"), need(r.to, "recipient"), need(r.text, "text"), now);
       return ok({ ok: true });
@@ -240,7 +245,7 @@ async function saver(store: shared<Mutex<Store>>, path: string, logPath: string)
 }
 
 // The RPCs that only read: they don't make the saver write the state.
-const READS = ["who", "tasks", "show", "snapshot", "runners", "sessions", "session"];
+const READS = ["who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session"];
 
 // The longest a long poll waits: a client asking for more gets an empty answer after this.
 const MAX_WAIT_S: i64 = 60;

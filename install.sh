@@ -150,7 +150,7 @@ if [ -n "$run_runner" ]; then
   echo "sessions may start in: ${roots:-$HOME} (change with --roots, or CREW_RUNNER_ROOTS in ~/.crew/env)"
   if [ -z "$profiles" ]; then
     found=$(cd ~ && ls -d .claude-*/ 2>/dev/null | sed 's|^\.claude-||; s|/$||' | tr '\n' ' ')
-    echo "profiles: default (~/.claude)${found:+ and $found}(each ~/.claude-<name> is one; log in with CLAUDE_CONFIG_DIR=~/.claude-<name> claude)"
+    echo "profiles: default (~/.claude)${found:+ and $found}(set them up with: crew profile add <name> --note \"...\"; crew profile list)"
   fi
 fi
 

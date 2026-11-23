@@ -1,5 +1,5 @@
-import { emptyState, Store, Session } from "../src/store";
-import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report } from "../src/fleet";
+import { emptyState, Store, Session, ProfileInfo } from "../src/store";
+import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows } from "../src/fleet";
 import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs } from "../src/claude";
 import { quickUrl, tunnelArgs } from "../src/tunnel";
 
@@ -207,4 +207,47 @@ export function test_usage_limit_reaches_the_spawner() {
   assertEq(ev.kind, "session.limit");
   assertEq(ev.to ?? "", "lead");
   assert(ev.text.includes("profile work"));
+}
+
+function info(name: string, loggedIn: bool): ProfileInfo {
+  return { name, note: "", account: "", loggedIn, limitedUntil: 0, limit: "" };
+}
+
+// Profiles the machines set up: a coordinator lists them with their state, `--profile any` takes
+// the ready one with the fewest sessions, a usage limit takes a profile out until it resets (and
+// a runner restart doesn't bring it back early), a logged-out profile is never picked.
+export function test_profile_rows_any_and_limits() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("work", true), info("personal", true), info("old", false)]);
+  runnerJoin(st, "box", "h2", "linux", ["/y"], false, [], 0, [], [info("team", true)]);
+  assertEq(profileRows(st, 0).map((p) => `${p.runner}/${p.name}:${p.state}`).join(","), "mac/work:ready,mac/personal:ready,mac/old:logged out,box/team:ready");
+  const a = spawnSession(st, "lead", null, null, "", "one", "", "", "", 0, "any");
+  assertEq(`${a.runner}/${a.profile ?? ""}`, "mac/work");
+  const b = spawnSession(st, "lead", null, null, "", "two", "", "", "", 0, "any");
+  assertEq(`${b.runner}/${b.profile ?? ""}`, "mac/personal");
+  const c = spawnSession(st, "lead", null, "linux", "", "three", "", "", "", 0, "any");
+  assertEq(`${c.runner}/${c.profile ?? ""}`, "box/team");
+  let refused = false;
+  try {
+    spawnSession(st, "lead", "mac", null, "", "x", "", "", "", 0, "old");
+  } catch (e) {
+    refused = e.status === 409 && e.message.includes("not logged in");
+  }
+  assert(refused);
+
+  report(st, "mac", a.id, [{ kind: "limit", text: "usage limit reached (five_hour)" }], "", "", -1.0, "", "", 10, "", 5000);
+  const w = profileRows(st, 10).find((p) => p.name === "work");
+  assertEq(w?.state ?? "", "limited");
+  assertEq(w?.limitedUntil ?? 0, 5000);
+  refused = false;
+  try {
+    spawnSession(st, "lead", "mac", null, "", "x", "", "", "", 10, "work");
+  } catch (e) {
+    refused = e.status === 409 && e.message.includes("usage limit");
+  }
+  assert(refused);
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [a.id, b.id], 20, [], [info("work", true), info("personal", true), info("old", false)]);
+  assertEq(profileRows(st, 20).find((p) => p.name === "work")?.state ?? "", "limited");
+  // After the reset it is ready again.
+  assertEq(profileRows(st, 6000).find((p) => p.name === "work")?.state ?? "", "ready");
 }

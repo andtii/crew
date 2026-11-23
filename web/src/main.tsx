@@ -1,5 +1,5 @@
 import { defineApp, component, computed } from 'sigx';
-import { rpc, OPERATOR, MODES, ended, type Agent, type Task, type CrewEvent, type Snapshot, type Runner, type Session, type Line } from './api';
+import { rpc, OPERATOR, MODES, ended, type Agent, type Task, type CrewEvent, type Snapshot, type Runner, type Session, type Line, type ProfileRow } from './api';
 import './style.css';
 
 // ---------- helpers ----------
@@ -44,6 +44,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         filter: '' as string, // agent name filter
         runners: [] as Runner[],
         sessions: [] as Session[],
+        profiles: [] as ProfileRow[],
         publicUrl: '',
         session: '', // session id shown in the transcript pane
     });
@@ -100,6 +101,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         st.skew = s.now - Date.now();
         st.runners = s.runners ?? [];
         st.sessions = s.sessions ?? [];
+        st.profiles = s.profiles ?? [];
         st.publicUrl = s.publicUrl ?? '';
         return s.last;
     }
@@ -317,7 +319,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
     // The profiles the chosen runner offers (one per Claude subscription on that machine).
     const spawnProfiles = computed(() => {
         const r = sp.on ? st.runners.find((x) => x.name === sp.on) : liveRunners.value.length === 1 ? liveRunners.value[0] : undefined;
-        return r?.profiles ?? [];
+        return st.profiles.filter((p) => !r || p.runner === r.name);
     });
 
     const Sessions = () => {
@@ -346,6 +348,27 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                             </div>
                         </button>
                     ))}
+                    {st.profiles.length > 0 && (
+                        <table class="profiles">
+                            <tbody>
+                                {st.profiles.map((p) => (
+                                    <tr key={`${p.runner}/${p.name}`} class={`pr-${p.state.replace(' ', '-')}`}>
+                                        <td>
+                                            <b>{p.runner}/{p.name}</b>
+                                            {p.note && <div class="dim">{p.note}</div>}
+                                        </td>
+                                        <td>
+                                            <span class="status">
+                                                {p.state === 'limited' ? `limited for ${ago(now.value, p.limitedUntil)}` : p.state}
+                                            </span>
+                                            <div class="dim">{p.account}</div>
+                                        </td>
+                                        <td class="dim">{p.running} running</td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    )}
                     <form class="compose" onSubmit={spawnSession}>
                         <h2>Start a session</h2>
                         <div class="row">
@@ -362,8 +385,11 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                             </select>
                             <select model={() => sp.profile} title="Claude Code profile (subscription)">
                                 <option value="">runner's default profile</option>
+                                <option value="any">any ready profile</option>
                                 {spawnProfiles.value.map((p) => (
-                                    <option key={p} value={p}>{p}</option>
+                                    <option key={`${p.runner}/${p.name}`} value={p.name} disabled={p.state !== 'ready'}>
+                                        {p.name} ({p.state === 'ready' ? `${p.running} running` : p.state})
+                                    </option>
                                 ))}
                             </select>
                         </div>

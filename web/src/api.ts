@@ -49,6 +49,19 @@ export type Runner = {
     lastSeen: number;
 };
 
+export type ProfileRow = {
+    runner: string;
+    os: string;
+    live: boolean;
+    name: string;
+    note: string;
+    account: string;
+    state: 'ready' | 'limited' | 'logged out' | 'runner down';
+    limitedUntil: number;
+    limit: string;
+    running: number;
+};
+
 export type Line = { n: number; at: number; kind: string; text: string };
 
 export type Session = {
@@ -88,6 +101,7 @@ export type Snapshot = {
     now: number;
     runners: Runner[];
     sessions: Session[];
+    profiles: ProfileRow[];
     publicUrl: string;
 };
 
