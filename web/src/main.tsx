@@ -1,5 +1,5 @@
 import { defineApp, component, computed } from 'sigx';
-import { rpc, OPERATOR, MODES, ended, type Agent, type Task, type CrewEvent, type Snapshot, type Runner, type Session, type Line, type ProfileRow, type UsageWindow, type Alert, type MachineStats } from './api';
+import { rpc, OPERATOR, MODES, ended, type Agent, type Task, type CrewEvent, type Snapshot, type Runner, type Session, type Line, type ProfileRow, type UsageWindow, type Alert, type MachineStats, type HandoffRecord } from './api';
 import './style.css';
 
 // ---------- helpers ----------
@@ -46,6 +46,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         sessions: [] as Session[],
         profiles: [] as ProfileRow[],
         alerts: [] as Alert[],
+        handoffs: [] as HandoffRecord[],
         notify: false, // browser notifications for new alerts
         publicUrl: '',
         session: '', // session id shown in the transcript pane
@@ -105,6 +106,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         st.sessions = s.sessions ?? [];
         st.profiles = s.profiles ?? [];
         st.alerts = s.alerts ?? [];
+        st.handoffs = s.handoffs ?? [];
         st.publicUrl = s.publicUrl ?? '';
         return s.last;
     }
@@ -553,7 +555,21 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                                 {cur.model && <span class="pill">{cur.model}</span>}
                                 <span class="dim">{cur.dir}</span>
                                 {cur.exit && <span class="err">{cur.exit}</span>}
+                                {cur.continues && (
+                                    <a href="#" onClick={(e: Event) => { e.preventDefault(); pickSession(cur.continues as string); }}>
+                                        continues {cur.continues}
+                                    </a>
+                                )}
+                                {(cur.relievedAt ?? 0) > 0 && !ended(cur) && <span class="pill">winding down</span>}
                             </div>
+                            {st.handoffs.filter((h) => h.toSession === cur.id).map((h) => (
+                                <details key={h.id} class="handoff">
+                                    <summary>
+                                        Handoff #{h.id} from {h.from}{h.auto ? ` (${h.auto})` : ''}: {h.tasks.length} task(s), {h.sessions.length} session(s)
+                                    </summary>
+                                    <pre class="body">{h.notes}</pre>
+                                </details>
+                            ))}
                             <ol class="transcript">
                                 {tr.lines.map((l) => (
                                     <li key={l.n} class={`ln ln-${l.kind}`}>
@@ -577,6 +593,12 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                                         Stop
                                     </button>
                                 )}
+                                <button class="btn" title="Ask it to wind down: commit, write notes, hand over to a fresh session on another subscription" onClick={() => act('relieve', { session: cur.id })}>
+                                    Relieve
+                                </button>
+                                <button class="btn" title="Hand over for it now, from its transcript (it is at its limit, stuck or gone)" onClick={() => confirm(`Hand ${cur.id} over now, from its transcript?`) && act('relieve', { session: cur.id, force: true }).then(refresh)}>
+                                    Hand over now
+                                </button>
                                 {!ended(cur) && (
                                     <button class="btn danger" title="End it now, mid-step" onClick={() => confirm(`Kill ${cur.id} now?`) && act('kill', { session: cur.id })}>
                                         Kill

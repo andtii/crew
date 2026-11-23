@@ -10,7 +10,7 @@ import { runRunner, defaultRunnerName } from "./runner";
 import { readProfileFile, writeProfileFile, findProfiles, profileFor, pickDefault, defaultDirFor, expandIn, loginOf, Profile, ProfileFile } from "./profiles";
 import { ProfileRow, Handoff } from "./fleet";
 import { mkdirSync, realpathSync } from "velt/fs";
-import { Session, Runner, Alert } from "./store";
+import { Session, Runner, Alert, HandoffRecord } from "./store";
 import { HttpServer } from "http-server";
 import { sessionStart, sessionEnd } from "./session";
 import { Agent, Task, Event, seen } from "./store";
@@ -99,13 +99,21 @@ CREW_ALERT_MIN=info|warning|critical):
   crew alerts ack <id>            quiet until it resolves or gets worse
   crew alerts test                a test message through the webhooks
 
-A coordinator that keeps going across subscriptions:
+Handing over (any session: winds down, writes notes, a fresh one continues):
   crew usage                      the profile you run on and its usage (USAGE LOW lines arrive on your
                                   watch at 80, 90 and 95% of a window)
   crew handoff --brief-file <notes> [--profile any|<name>] [--on <runner>] [--os ...] [--dir <d>] [--keep]
-                                  start a successor coordinator on another profile (any: the most
-                                  left, never yours) with your notes; your sessions and posted
-                                  tasks become its; then you stop (--keep: you don't)
+                                  start a successor on another profile (any: the most left, never
+                                  yours) in your directory with your notes; the tasks you hold and
+                                  posted, the sessions you started and whoever started you move to
+                                  it; then you stop (--keep: you don't)
+  crew relieve <session> [reason] [--now] [--profile p]
+                                  ask a session to wind down and hand over (it commits, writes
+                                  notes, runs crew handoff). --now, or when it can't (at its limit,
+                                  quiet 20 min, ended): crew hands over for it from its transcript
+  crew handoffs [show <id>]       the handoffs, with their notes
+  Sessions on a profile at 95% are asked to wind down by themselves (CREW_AUTO_HANDOFF=0 on the
+  hub: only told).
 
 Messages and events:
   crew send <name|all> <text>
@@ -149,6 +157,8 @@ function parser(): ArgParser {
     .flag("force", {})
     .option("max-sessions", {})
     .option("brief-file", {})
+    .option("reason", {})
+    .flag("now", {})
     .flag("allow-bypass", {})
     .flag("follow", {})
     .flag("all", {})
@@ -470,7 +480,7 @@ async function run(argv: string[]): Promise<void> {
   const cmd = a.positionals.length > 0 ? a.positionals[0] : "help";
   const asFlag = a.get("as");
   // Only commands that take part register the session; looking (who, tasks, show, wait) doesn't.
-  if (["status", "post", "claim", "note", "done", "fail", "unclaim", "cancel", "assign", "send", "inbox", "watch", "spawn", "say", "interrupt", "stop", "kill", "handoff"].includes(cmd)) {
+  if (["status", "post", "claim", "note", "done", "fail", "unclaim", "cancel", "assign", "send", "inbox", "watch", "spawn", "say", "interrupt", "stop", "kill", "handoff", "relieve"].includes(cmd)) {
     await registerSession(asFlag);
   }
   switch (cmd) {
@@ -634,6 +644,29 @@ async function run(argv: string[]): Promise<void> {
       }
       return;
     }
+    case "relieve": {
+      const s = JSON.parse<Session>(await call({
+        op: "relieve", as: whoAmI(asFlag), session: sessionArg(a), text: a.get("reason") ?? rest(a, 2),
+        force: a.flag("now"), profile: a.get("profile") ?? "",
+      }));
+      console.log(a.flag("now") || (s.continues ?? "") !== ""
+        ? `crew handed ${sessionArg(a)} over to ${s.agent} (${s.id} on ${s.runner}/${s.profile ?? ""}) from its transcript`
+        : `${s.id} was asked to wind down and hand over; you hear HANDOFF when it has`);
+      return;
+    }
+    case "handoffs": {
+      const show = a.positionals.length > 1 && a.positionals[1] === "show";
+      const list = JSON.parse<HandoffRecord[]>(await call({ op: "handoffs", as: asFlag ?? "", id: show ? idArg(a, 2) : 0 }));
+      if (list.length === 0) console.log("no handoffs yet");
+      for (const h of list) {
+        console.log(`#${h.id} ${ago(h.at)}: ${h.from}${h.fromSession !== "" ? ` (${h.fromSession})` : ""} -> ${h.to} (${h.toSession} on ${h.runner}/${h.profile})  tasks ${h.tasks.map((t) => `#${t}`).join(" ") || "-"}  sessions ${h.sessions.join(" ") || "-"}${h.auto !== "" ? `  [${h.auto}]` : ""}`);
+        if (show) {
+          console.log("");
+          console.log(h.notes);
+        }
+      }
+      return;
+    }
     case "usage": {
       const p = JSON.parse<ProfileRow>(await call({ op: "usage", as: whoAmI(asFlag) }));
       const now = Date.now() as i64;
@@ -655,7 +688,7 @@ async function run(argv: string[]): Promise<void> {
         keep: a.flag("keep"),
       }));
       const n = h.successor;
-      console.log(`handed over to ${n.agent} (${n.id} on ${n.runner}/${n.profile ?? ""}): ${h.sessions.length} session(s) [${h.sessions.join(", ")}], ${h.tasks.length} task(s) [${h.tasks.map((t) => `#${t}`).join(", ")}]`);
+      console.log(`handed over to ${n.agent} (${n.id} on ${n.runner}/${n.profile ?? ""}): ${h.tasks.length} task(s) [${h.tasks.map((t) => `#${t}`).join(", ")}], ${h.sessions.length} session(s) [${h.sessions.join(", ")}]; notes kept: crew handoffs show ${h.record}`);
       console.log(h.stopping ? "this session stops now." : "you can end this session: everything you ran is the successor's now.");
       return;
     }

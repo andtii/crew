@@ -232,11 +232,17 @@ crew spawn "..." --os linux --profile any      # ... among the Linux machines
 - The dashboard lists every profile with its state and a usage bar per window, and its start
   form offers "any ready profile (most usage left)".
 
-### A coordinator that keeps going: handoff
+### Handoff: work that outlives a subscription
 
-A coordinator crew started can outlive its subscription. When one of its profile's windows
-crosses 80, 90 and 95%, every session running on that profile gets a `USAGE LOW` line on its watch
-(`crew usage` shows its own numbers any time). The coordinator then hands over:
+Any session crew started (a worker or a coordinator) can outlive its subscription: it winds down
+safely, writes handoff notes, and a fresh session on another subscription starts from them and
+carries on. When one of a profile's windows crosses 80, 90 and 95%, every session running on it
+gets a `USAGE LOW` line on its watch (`crew usage` shows its own numbers any time); at 95% the
+sessions are also asked to wind down, once each (`CREW_AUTO_HANDOFF=0` on the hub: only told).
+
+Winding down means: start nothing new, finish or undo the step in progress, commit work in
+progress to the branch and push it, write notes for a successor that knows nothing else (goal,
+done, left in order, decisions, open questions, how to verify, branch and paths), then:
 
 ```sh
 crew handoff --brief-file notes.md --profile any     # or --profile <name>, --on <runner>
@@ -245,16 +251,29 @@ crew handoff --brief-file notes.md --profile any     # or --profile <name>, --on
 ```
 
 - The successor starts on another profile (`any`: the ready one with the most usage left, never
-  the coordinator's own) in the same directory and mode, with a summary of what it inherits and
-  the notes. It is told to start `crew watch` and to hand over the same way when its turn comes,
-  so the chain goes on as long as some subscription has room.
-- The sessions the coordinator started and the tasks it posted become the successor's (it hears
-  their SESSION and task events and controls them); tasks it held go back to open. Everyone sees
-  a `HANDOFF` line with the new coordinator's name.
-- The coordinator then stops. `--keep` leaves it running; a person's own (interactive) session is
+  the one running out) in the same directory, mode and model, with a summary of what it inherits
+  and the notes. It is told to start `crew watch`, check the branch and working tree against the
+  notes, and hand over the same way when its turn comes, so the work goes on as long as some
+  subscription has room.
+- It inherits everything: the tasks the session held (still claimed, now by the successor), the
+  tasks it posted, the sessions it started, and whoever started it, who hears from the successor
+  now. Everyone sees a `HANDOFF` line.
+- The old session then stops. `--keep` leaves it running; a person's own (interactive) session is
   never stopped, it just hands its work over.
-- The successor reports to whoever started the first coordinator (the operator, usually), so you
-  hear from each one in turn.
+- Every handoff is kept with its notes: `crew handoffs`, `crew handoffs show <id>`, and in the
+  dashboard under the successor ("continues s3", the notes it started from).
+
+Asking for it, from a coordinator or you:
+
+```sh
+crew relieve s4 "the 5h window is nearly out"   # it winds down and hands over itself
+crew relieve s4 --now                           # crew hands over for it, from its transcript
+```
+
+`--now` is for a session that can't do it itself: at its usage limit, quiet for 20 minutes, or
+ended. crew then writes the notes from the end of its transcript, what it held and where it
+worked (the successor is told to check git there first), and kills it. A plain `relieve` of such a
+session does the same. The dashboard has Relieve and Hand over now buttons.
 
 ## Alerts
 

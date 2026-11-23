@@ -77,18 +77,25 @@ lead that needs more hands doesn't have to wait for someone to open a session:
 - Stop the sessions you started when their work is done (`crew stop`; `crew kill` ends one at
   once, e.g. a session stuck or going wrong); they use your subscriptions while they run.
 
-## Coordinator: keep going across subscriptions
+## Keep going across subscriptions: wind down and hand over
 
-`USAGE LOW` on your watch means a window of the profile you run on is at 80, 90 or 95%
-(`crew usage` shows it). Before it runs out, and at the latest at 95% of the weekly window or
-when the 5-hour window won't reset before you'd hit it:
+Every session crew started does this, worker or coordinator. `USAGE LOW` on your watch means a
+window of the profile you run on is at 80, 90 or 95% (`crew usage` shows it); at 95%, or when
+you're told "[crew] Wind down and hand over", do it at the next safe point:
 
-1. Write your notes for the successor to a file: the goal, the plan and where it stands, what
-   each of your sessions and tasks is doing and what you expect next, decisions made and why,
-   what to watch out for. It knows nothing else.
-2. `crew handoff --brief-file notes.md --profile any`. It starts a coordinator on the profile
-   with the most usage left, hands it your sessions and tasks, and stops you. Don't start new
-   work after that.
+1. Start nothing new. Finish the step you're in, or undo it, so the work builds.
+2. Commit work in progress to your branch (WIP in the message) and push it.
+3. Write notes for your successor to a file. It knows nothing else: the goal; what's done
+   (commits, PRs, task ids); what's left, in order; decisions and why; open questions; how to
+   verify; the exact branch, paths and commands. A coordinator adds what each of its sessions
+   and tasks is doing and what it expects next.
+4. `crew handoff --brief-file notes.md --profile any`. A fresh session on the profile with the
+   most usage left starts from your notes in your directory, with your tasks, your sessions and
+   your spawner, and you stop.
+
+As a coordinator, `crew relieve <id>` asks one of your sessions to do this; `crew relieve <id>
+--now` hands it over for it (from its transcript) when it can't: at its limit, stuck, or gone.
+`crew handoffs show <id>` has the notes of every handoff.
 
 ## Rules
 

@@ -245,9 +245,17 @@ function alertUsage(st: Store, runnerName: string, host: string, profile: string
   }
   const pct = Math.round(w.utilization * 100.0);
   const left = w.resetsAt > now ? ` (resets in ${(w.resetsAt - now) / 3600000}h)` : "";
-  const text = `profile ${profile} on ${runnerName}: ${w.window} ${pct}% used${left}. A coordinator on it should hand over before it runs out: crew handoff --brief-file <notes> --profile any`;
+  const text = `profile ${profile} on ${runnerName}: ${w.window} ${pct}% used${left}. Wind down and hand over before it runs out: commit and push, write notes, crew handoff --brief-file <notes> --profile any`;
   for (const t of targets) {
     st.emit(now, "usage.low", runnerName, t, 0, text);
+  }
+  // At 95% the sessions crew started on it are asked to wind down, once each.
+  if (w.utilization >= 0.95 && !st.noAutoHandoff) {
+    const due = st.sessions.filter((s) => s.runner === runnerName && (s.profile ?? "") === profile && !ended(s) && (s.relievedAt ?? 0) === 0 && s.status !== "queued");
+    for (const s of due) {
+      say(st, OPERATOR, s.id, windDownText(`profile ${profile} is at ${pct}% of its ${w.window} window`), now);
+      s.relievedAt = now;
+    }
   }
 }
 
@@ -521,20 +529,49 @@ export function kill(st: Store, who: string, id: string, now: i64): Session {
   return s;
 }
 
-export type Handoff = { successor: Session; sessions: string[]; tasks: i64[]; stopping: bool };
+// What a session is told when it should wind down and hand over (relieve, or its profile at 95%).
+export function windDownText(reason: string): string {
+  return `[crew] Wind down and hand over now: ${reason}. At the next safe point:\n` +
+    `1. Start nothing new. Finish the step you are in, or undo it, so the work builds.\n` +
+    `2. Commit work in progress to your branch (say WIP in the message) and push it.\n` +
+    `3. Write handoff notes to a file, for a successor that knows nothing else: the goal; what is done (commits, PRs, task ids); what is left, in order; decisions made and why; open questions; how to verify; the exact branch, paths and commands.\n` +
+    `4. Run: crew handoff --brief-file <that file> --profile any\n` +
+    `A fresh session on another subscription continues from your notes; your tasks, the sessions you started and whoever started you move to it, and you stop.`;
+}
 
-// A coordinator hands over to a fresh one on another subscription: the successor starts with
-// the brief and a summary of what it inherits; the sessions `who` started and the tasks it posted
-// become the successor's; tasks it held go back to open. Unless `keep`, `who` is stopped when it
+// Notes for a session that can't write its own (at its limit, stuck, gone): its last words and
+// what it was doing, so the successor can pick up from the transcript, the branch and the tasks.
+export function autoNotes(s: Session, why: string, held: Task[]): string {
+  const tail = s.lines.slice(s.lines.length > 40 ? s.lines.length - 40 : 0)
+    .filter((l) => l.kind !== "tool-result" && !(l.kind === "user" && (l.text.startsWith("[crew handoff]") || l.text.includes("[crew] Wind down"))))
+    .map((l) => `${l.kind}: ${l.text.length > 400 ? `${l.text.slice(0, 397)}...` : l.text}`);
+  const tasks = held.map((t) => `- #${t.id} ${t.title} (crew show ${t.id})`);
+  return `These notes were written by crew, not by ${s.agent}: it could not write its own (${why}).\n\n` +
+    `Its brief was: ${s.title}\n` +
+    `It worked in ${s.dir !== "" ? s.dir : "its runner's first root"}: check git status, git log and its branch there first; it may have left uncommitted work.\n` +
+    `${tasks.length > 0 ? `Tasks it held:\n${tasks.join("\n")}\n` : ""}\n` +
+    `The end of its transcript (crew log ${s.id} has all of it):\n${tail.join("\n")}\n`;
+}
+
+export type Handoff = { successor: Session; sessions: string[]; tasks: i64[]; stopping: bool; record: i64 };
+
+// Any crew member hands over to a fresh session on another subscription: the successor starts in
+// the same directory and mode with the notes and a summary of what it inherits; the tasks `who`
+// holds and posted, the sessions it started and whoever started it move to the successor (they
+// hear from it now). The notes are kept (crew handoffs). Unless `keep`, `who` is stopped when it
 // is a session crew started (a person's own session is left to the person).
-export function handoff(st: Store, who: string, brief: string, on: string | null, os: string | null, asked: string, dir: string, mode: string, model: string, keep: bool, now: i64): Handoff {
-  const me = st.sessions.find((x) => x.agent === who && !ended(x)) ?? null;
+export function handoff(st: Store, who: string, brief: string, on: string | null, os: string | null, asked: string, dir: string, mode: string, model: string, keep: bool, now: i64, auto: string = ""): Handoff {
+  const me = st.sessions.find((x) => x.agent === who && !ended(x)) ?? st.sessions.find((x) => x.agent === who) ?? null;
   let avoid = "";
-  try {
-    const own = ownProfile(st, who, now);
-    avoid = `${own.runner}/${own.name}`;
-  } catch (e) {
-    // a coordinator on no known profile: any is fine
+  if (me != null) {
+    avoid = `${me.runner}/${me.profile ?? ""}`;
+  } else {
+    try {
+      const own = ownProfile(st, who, now);
+      avoid = `${own.runner}/${own.name}`;
+    } catch (e) {
+      // on no known profile: any is fine
+    }
   }
   let target = on;
   let profile = asked === "" ? "any" : asked;
@@ -545,36 +582,81 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
   }
   const mine = st.sessions.filter((x) => x.by === who && !ended(x));
   const posted = st.s.tasks.filter((t) => t.from === who && (t.status === "open" || t.status === "claimed"));
+  const held = st.s.tasks.filter((t) => t.status === "claimed" && t.claimedBy === who);
   const lines: string[] = [];
-  for (const x of mine) {
-    lines.push(`- session ${x.id} (${x.agent}) on ${x.runner}/${x.profile ?? "default"}, ${x.status}: ${x.title}`);
+  for (const t of held) {
+    lines.push(`- task #${t.id} (yours now; finish it with crew done ${t.id}): ${t.title}`);
   }
   for (const t of posted) {
-    lines.push(`- task #${t.id} ${t.status}${t.claimedBy != null ? ` by ${t.claimedBy}` : ""}: ${t.title}`);
+    lines.push(`- task #${t.id} you posted, ${t.status}${t.claimedBy != null ? ` by ${t.claimedBy}` : ""}: ${t.title}`);
   }
-  const header = `[crew handoff] You are the coordinator now, taking over from ${who}, whose subscription is running low. ` +
-    `What you inherit (crew sessions, crew tasks, crew log <id>):\n${lines.length > 0 ? lines.join("\n") : "- nothing running"}\n\n` +
-    `Start \`crew watch\` with the Monitor tool first. Their notes follow. When your own profile runs low (USAGE LOW on your watch, or crew usage), hand over the same way: crew handoff --brief-file <your notes> --profile any.\n\n`;
+  for (const x of mine) {
+    lines.push(`- session ${x.id} (${x.agent}) you started, on ${x.runner}/${x.profile ?? "default"}, ${x.status}: ${x.title}`);
+  }
   const by = me != null && me.by !== who ? me.by : OPERATOR;
+  const role = me != null ? (me.title.startsWith("continues ") ? me.title : `continues ${me.id}: ${me.title}`) : `continues ${who}`;
+  const header = `[crew handoff] You continue the work of ${who}${me != null ? ` (${me.id})` : ""}, which handed over${auto !== "" ? ` (${auto})` : " because its subscription is running low"}. ${by} started that work and hears from you now; end each turn with a short report for them. ` +
+    `What you inherit (crew tasks, crew sessions, crew log <id>):\n${lines.length > 0 ? lines.join("\n") : "- no tasks or sessions"}\n\n` +
+    `First: start \`crew watch\` with the Monitor tool; then read the notes below and check the branch and working tree before you change anything. When your own profile runs low (USAGE LOW on your watch, or crew usage), wind down and hand over the same way. The notes:\n\n`;
   const next = spawnSession(st, by, target, os, dir !== "" ? dir : (me != null ? me.dir : ""), `${header}${brief}`,
-    mode !== "" ? mode : (me != null ? me.mode : ""), model, `coordinator after ${who}`, now, profile);
+    mode !== "" ? mode : (me != null ? me.mode : ""), model !== "" ? model : (me != null ? me.model : ""), role, now, profile);
+  next.continues = me != null ? me.id : who;
   for (const x of mine) {
     x.by = next.agent;
   }
   for (const t of posted) {
     t.from = next.agent;
   }
-  const held = st.s.tasks.filter((t) => t.status === "claimed" && t.claimedBy === who).map((t) => t.id);
-  for (const id of held) {
-    st.release(id, who, now, `${who} handed over to ${next.agent}`);
+  for (const t of held) {
+    t.claimedBy = next.agent;
+    t.updated = now;
+    t.notes.push({ at: now, by: who, text: `handed over to ${next.agent}` });
   }
-  st.emit(now, "handoff", who, null, 0, `${who} handed over to ${next.agent} (${next.runner}/${next.profile ?? ""}): ${mine.length} session(s), ${posted.length} task(s)`);
+  const hid = st.s.nextHandoff ?? 1;
+  st.s.nextHandoff = hid + 1;
+  const records = st.s.handoffs ?? [];
+  records.push({
+    id: hid, at: now, from: who, fromSession: me != null ? me.id : "", to: next.agent, toSession: next.id,
+    runner: next.runner, profile: next.profile ?? "", notes: brief.length > 20000 ? `${brief.slice(0, 20000)}\n[cut]` : brief,
+    sessions: mine.map((x) => x.id), tasks: held.map((t) => t.id).concat(posted.map((t) => t.id)), auto,
+  });
+  st.s.handoffs = records.length > 100 ? records.slice(records.length - 100) : records;
+  st.emit(now, "handoff", who, null, 0, `${who} handed over to ${next.agent} (${next.runner}/${next.profile ?? ""}${auto !== "" ? `, ${auto}` : ""}): ${held.length + posted.length} task(s), ${mine.length} session(s); crew handoffs show ${hid}`);
   let stopping = false;
-  if (me != null && !keep) {
-    stop(st, me.agent, me.id, now);
+  if (me != null && !ended(me) && !keep) {
+    if (auto !== "") {
+      kill(st, OPERATOR, me.id, now);
+    } else {
+      stop(st, me.agent, me.id, now);
+    }
+    me.exit = `handed over to ${next.agent}`;
     stopping = true;
   }
-  return { successor: summary(next), sessions: mine.map((x) => x.id), tasks: posted.map((t) => t.id), stopping };
+  return { successor: summary(next), sessions: mine.map((x) => x.id), tasks: held.map((t) => t.id).concat(posted.map((t) => t.id)), stopping, record: hid };
+}
+
+// Asks session `id` to wind down and hand over (it writes the notes). With `now`, or when it
+// can't act (at its limit, ended, quiet for 20 minutes), crew hands over for it from its
+// transcript, and kills it.
+export function relieve(st: Store, who: string, id: string, reason: string, force: bool, asked: string, now: i64): Session {
+  const s = session(st, id);
+  if (who !== OPERATOR && who !== s.by && who !== s.agent) {
+    throw new CrewError(403, `only ${s.by} (who started it) or the operator relieves ${s.id}`);
+  }
+  const r = runner(st, s.runner);
+  const pi = r != null ? (r.profileInfo ?? []).find((p) => p.name === (s.profile ?? "")) ?? null : null;
+  const limited = pi != null && pi.limitedUntil > now;
+  const stuck = s.status === "working" && now - s.updated > 20 * 60000;
+  const why = reason !== "" ? reason : limited ? `profile ${s.profile ?? ""} hit its usage limit` : `asked by ${who}`;
+  if (!force && !limited && !ended(s) && !stuck) {
+    say(st, OPERATOR, s.id, windDownText(why), now);
+    s.relievedAt = now;
+    return s;
+  }
+  const held = st.s.tasks.filter((t) => t.status === "claimed" && t.claimedBy === s.agent);
+  const notes = autoNotes(s, limited ? "its profile hit the usage limit" : ended(s) ? `it ${s.status}` : stuck ? "it went quiet" : why, held);
+  const h = handoff(st, s.agent, notes, null, null, asked, "", "", "", false, now, `handed over by crew for ${who}: ${why}`);
+  return h.successor;
 }
 
 // What a runner reports: transcript lines, and the facts that changed ("" / -1 = unchanged).
@@ -658,6 +740,7 @@ export function summary(s: Session): Session {
     id: s.id, runner: s.runner, os: s.os, dir: s.dir, by: s.by, title: s.title, mode: s.mode,
     model: s.model, profile: s.profile, agent: s.agent, status: s.status, claudeId: s.claudeId, cost: s.cost,
     turns: s.turns, exit: s.exit, created: s.created, updated: s.updated, lines: [], nextLine: s.nextLine,
+    continues: s.continues ?? "", relievedAt: s.relievedAt ?? 0,
   };
 }
 

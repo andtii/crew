@@ -1,5 +1,5 @@
 import { emptyState, Store, Session, ProfileInfo } from "../src/store";
-import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill } from "../src/fleet";
+import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve } from "../src/fleet";
 import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, usageRequestFrame, parseUsageAnswer } from "../src/claude";
 import { readFileSync } from "velt/fs";
 import { quickUrl, tunnelArgs } from "../src/tunnel";
@@ -351,7 +351,7 @@ export function test_usage_alerts_and_handoff() {
   assert(h.stopping);
   assertEq(st.sessions.find((x) => x.id === c1.id)?.status ?? "", "stopping");
   const start = takeCommands(st, "mac").find((c) => c.kind === "start");
-  assert((start?.text ?? "").includes("taking over from mac-s1"));
+  assert((start?.text ?? "").includes("You continue the work of mac-s1"));
   assert((start?.text ?? "").includes(`session ${w.id}`));
   assert((start?.text ?? "").includes("notes: keep #12 moving"));
   // The successor now controls the worker; the old coordinator's name no longer does.
@@ -378,4 +378,65 @@ export function test_killed_keeps_its_reason() {
   kill(st, "operator", s.id, 2);
   report(st, "mac", s.id, [], "failed", "", -1.0, "exit code 143", "", 3);
   assertEq(st.sessions[0].exit, "killed by operator");
+}
+
+// A worker hands over too: its successor holds its task, answers to its spawner, keeps its
+// directory and mode, and the notes are kept.
+export function test_worker_handoff_and_relieve() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("work", true), info("spare", true)]);
+  const lead = "lead";
+  const w = spawnSession(st, lead, "mac", null, "/x/repo", "fix the flaky test", "acceptEdits", "", "", 0, "work");
+  report(st, "mac", w.id, [{ kind: "assistant", text: "found the race in pool.rs" }], "working", "cid", -1.0, "", "", 1, "work");
+  const t = st.post(lead, "flaky test", "", w.agent, null, [], 1);
+  st.claim(w.agent, t.id, 1);
+  takeCommands(st, "mac");
+
+  // Its profile reaches 95%: it is asked to wind down, once.
+  applyUsage(st, "mac", "work", [{ window: "five_hour", utilization: 0.96, resetsAt: 999999999, status: "allowed" }], 2);
+  const asked = takeCommands(st, "mac").filter((c) => c.kind === "say" && c.session === w.id);
+  assertEq(asked.length, 1);
+  assert(asked[0].text.includes("Wind down and hand over"));
+  applyUsage(st, "mac", "work", [{ window: "seven_day", utilization: 0.97, resetsAt: 999999999, status: "allowed" }], 3);
+  assertEq(takeCommands(st, "mac").filter((c) => c.kind === "say").length, 0);
+
+  // It hands over itself.
+  const h = handoff(st, w.agent, "notes: race in pool.rs, branch fix/flaky, WIP pushed", null, null, "any", "", "", "", false, 4);
+  const n = h.successor;
+  assertEq(n.profile ?? "", "spare");
+  assertEq(n.by, lead);
+  assertEq(n.dir, "/x/repo");
+  assertEq(n.mode, "acceptEdits");
+  assertEq(n.continues ?? "", w.id);
+  assertEq(st.task(t.id).claimedBy ?? "", n.agent);
+  assertEq(st.task(t.id).status, "claimed");
+  assertEq(h.tasks.join(","), `${t.id}`);
+  const rec = (st.s.handoffs ?? [])[0];
+  assertEq(rec.from, w.agent);
+  assertEq(rec.to, n.agent);
+  assert(rec.notes.includes("branch fix/flaky"));
+  assertEq(st.sessions.find((x) => x.id === w.id)?.exit ?? "", `handed over to ${n.agent}`);
+  // The lead hears about it.
+  assert(st.eventsFor(lead, 0).some((e) => e.kind === "handoff"));
+
+  // relieve: a live session is asked; one at its limit is handed over by crew from its transcript.
+  takeCommands(st, "mac");
+  report(st, "mac", n.id, [{ kind: "assistant", text: "rebased onto main" }], "working", "cid2", -1.0, "", "", 5, "spare");
+  relieve(st, lead, n.id, "", false, "", 6);
+  assert(takeCommands(st, "mac").some((c) => c.kind === "say" && c.session === n.id));
+  st.runners[0].profileInfo = [info("work", true), { name: "spare", note: "", account: "", loggedIn: true, limitedUntil: 999999, limit: "usage limit reached (five_hour)" }];
+  // work is at 97%: still ready; the successor lands there.
+  const m = relieve(st, lead, n.id, "", false, "", 7);
+  assertEq(m.continues ?? "", n.id);
+  const start = takeCommands(st, "mac").find((c) => c.kind === "start");
+  assert((start?.text ?? "").includes("written by crew"));
+  assert((start?.text ?? "").includes("rebased onto main"));
+  assertEq(st.task(t.id).claimedBy ?? "", m.agent);
+  let refused = false;
+  try {
+    relieve(st, "stranger", m.id, "", false, "", 8);
+  } catch (e) {
+    refused = e.status === 403;
+  }
+  assert(refused);
 }

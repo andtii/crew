@@ -8,7 +8,7 @@ import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe } from "./github";
 import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow, MachineStats } from "./store";
-import { LineIn, runner, profileRows, applyUsage, probeUsage, ownProfile, kill, handoff, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session } from "./fleet";
+import { LineIn, runner, profileRows, applyUsage, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session } from "./fleet";
 import { say } from "./log";
 import { runTunnel } from "./tunnel";
 import { evaluate, worthPushing, push, ack, Notice } from "./alerts";
@@ -141,6 +141,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
         sessions: st.sessions.map((x) => summary(x)),
         profiles: profileRows(st, now),
         alerts: (st.s.alerts ?? []).filter((x) => x.resolvedAt === 0 || now - x.resolvedAt < 3600000),
+        handoffs: (st.s.handoffs ?? []).slice((st.s.handoffs ?? []).length > 20 ? (st.s.handoffs ?? []).length - 20 : 0),
         publicUrl: st.publicUrl,
       });
     }
@@ -166,6 +167,20 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
         throw new CrewError(404, `no alert ${r.id ?? 0} (crew alerts lists them)`);
       }
       return ok(a);
+    }
+    case "relieve":
+      return ok(summary(relieve(st, need(r.as, "name"), need(r.session, "session"), r.text ?? "", r.force ?? false, r.profile ?? "", now)));
+    case "handoffs": {
+      const id = r.id ?? 0;
+      const list = st.s.handoffs ?? [];
+      if (id > 0) {
+        const h = list.find((x) => x.id === id);
+        if (h == null) {
+          throw new CrewError(404, `no handoff ${id} (crew handoffs lists them)`);
+        }
+        return ok([h]);
+      }
+      return ok(list.slice(list.length > 30 ? list.length - 30 : 0));
     }
     case "usage":
       return ok(ownProfile(st, need(r.as, "name"), now));
@@ -284,7 +299,7 @@ async function saver(store: shared<Mutex<Store>>, path: string, logPath: string)
 }
 
 // The RPCs that only read: they don't make the saver write the state.
-const READS = ["who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts"];
+const READS = ["who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts", "handoffs"];
 
 // The longest a long poll waits: a client asking for more gets an empty answer after this.
 const MAX_WAIT_S: i64 = 60;
@@ -304,7 +319,9 @@ export async function startHub(port: number, dataPath: string, token: string, gh
     throw new CrewError(400, "--tunnel puts the hub on the internet: set CREW_TOKEN first (crew can then start sessions on your machines)");
   }
   mkdirSync(dirname(dataPath), { recursive: true });
-  const store = shared(new Mutex<Store>(new Store(load(dataPath, logPath))));
+  const initial = new Store(load(dataPath, logPath));
+  initial.noAutoHandoff = setting("CREW_AUTO_HANDOFF") === "0";
+  const store = shared(new Mutex<Store>(initial));
   const server = await serve({ port, host: "0.0.0.0" }, async (req: Request): Promise<Response> => {
     const path = new URL(req.url).pathname;
     if (path === "/health") {

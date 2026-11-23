@@ -151,6 +151,24 @@ export type Session = {
   updated: i64;
   lines: Line[];
   nextLine: i64;
+  continues?: string; // the session (or agent) it took over from
+  relievedAt?: i64; // when it was asked to wind down and hand over
+};
+
+// A handoff: who passed what to whom, with the notes (crew handoffs).
+export type HandoffRecord = {
+  id: i64;
+  at: i64;
+  from: string;
+  fromSession: string;
+  to: string;
+  toSession: string;
+  runner: string;
+  profile: string;
+  notes: string;
+  sessions: string[];
+  tasks: i64[];
+  auto: string; // why crew did it for the session, "" when the session did it itself
 };
 
 export type State = {
@@ -168,6 +186,8 @@ export type State = {
   nextCommand?: i64;
   alerts?: Alert[];
   nextAlert?: i64;
+  handoffs?: HandoffRecord[];
+  nextHandoff?: i64;
 };
 
 export class CrewError extends Error {
@@ -232,6 +252,8 @@ export class Store {
   publicUrl: string = "";
   /// The alert keys that held at the last look (a machine reading must hold for two).
   sustained: string[] = [];
+  /// CREW_AUTO_HANDOFF=0 on the hub: sessions at 95% are told, not asked to wind down.
+  noAutoHandoff: bool = false;
   /// Why the last save failed, or "": the hub logs the first failure and the recovery, not each.
   saveError: string = "";
   /// Long polls being answered now (the snapshot shows it).

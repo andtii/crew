@@ -67,6 +67,21 @@ export type Alert = {
     count: number;
 };
 
+export type HandoffRecord = {
+    id: number;
+    at: number;
+    from: string;
+    fromSession: string;
+    to: string;
+    toSession: string;
+    runner: string;
+    profile: string;
+    notes: string;
+    sessions: string[];
+    tasks: number[];
+    auto: string;
+};
+
 export type Runner = {
     name: string;
     host: string;
@@ -120,6 +135,8 @@ export type Session = {
     updated: number;
     lines: Line[];
     nextLine: number;
+    continues?: string;
+    relievedAt?: number;
 };
 
 export const MODES = ['auto', 'acceptEdits', 'plan', 'default', 'dontAsk', 'bypassPermissions'];
@@ -139,6 +156,7 @@ export type Snapshot = {
     sessions: Session[];
     profiles: ProfileRow[];
     alerts: Alert[];
+    handoffs: HandoffRecord[];
     publicUrl: string;
 };
 

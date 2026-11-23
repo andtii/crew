@@ -105,4 +105,5 @@ textarea { resize: vertical; }
 .alert .btn { margin-left: auto; padding: 1px 10px; }
 .al-critical { border-left-color: var(--bad); } .al-warning { border-left-color: var(--warn); } .al-info { border-left-color: var(--accent); }
 .alert.acked { opacity: .6; }
+.handoff { margin: 8px 0; font-size: 12px; } .handoff summary { cursor: pointer; color: var(--accent); }
 .ln-limit .ln-text { color: var(--warn); font-weight: 600; }
