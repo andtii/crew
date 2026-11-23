@@ -7,11 +7,12 @@ import { platform, hostname } from "velt/os";
 import { realpathSync, statSync, existsSync } from "velt/fs";
 import { delay } from "velt/time";
 import { call, hubUrl, slug } from "./client";
-import { Command, ProfileInfo } from "./store";
+import { Command, ProfileInfo, UsageWindow } from "./store";
+import { timeout } from "velt/task";
 import { Profile, ProfileFile, readProfileFile, findProfiles, pickDefault, profileFor, describe } from "./profiles";
 import { say } from "./log";
 import { LineIn } from "./fleet";
-import { claudeArgs, userFrame, interruptFrame, parseFrame, splitLines, resolveClaude } from "./claude";
+import { claudeArgs, userFrame, interruptFrame, parseFrame, splitLines, resolveClaude, probeArgs } from "./claude";
 
 // The machine's profiles are read again on every poll, so `crew profile add` on this machine, or a
 // /login, reaches the crew without restarting the runner.
@@ -92,10 +93,10 @@ function clip(s: string, max: i64): string {
 
 // Reports to the hub, trying again a few times while it is away; a report it never takes is
 // dropped (the session goes on).
-async function report(me: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, profile: string = "", limitUntil: i64 = -1): Promise<void> {
+async function report(me: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, profile: string = "", limitUntil: i64 = -1, usage: UsageWindow[] = []): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      await call({ op: "session-out", as: me, session: id, lines, status, claudeId, cost, exit, dir, profile, limitUntil });
+      await call({ op: "session-out", as: me, session: id, lines, status, claudeId, cost, exit, dir, profile, limitUntil, usage });
       return;
     } catch (e) {
       if (e.message.includes("no session")) {
@@ -154,6 +155,7 @@ async function pump(me: string, log: string, id: string, child: ChildProcess, pr
     let claudeId = "";
     let cost = -1.0;
     let limitUntil: i64 = -1;
+    let usage: UsageWindow[] = [];
     for (const l of sp.lines) {
       const f = parseFrame(l);
       for (const o of f.lines) {
@@ -165,6 +167,9 @@ async function pump(me: string, log: string, id: string, child: ChildProcess, pr
       if (f.cost >= 0.0) {
         cost = f.cost;
       }
+      if (f.usage.length > 0) {
+        usage = f.usage;
+      }
       if (f.limitUntil >= 0.0) {
         limitUntil = f.limitUntil > 0.0 ? (f.limitUntil * 1000.0) as i64 : 0;
       }
@@ -172,8 +177,8 @@ async function pump(me: string, log: string, id: string, child: ChildProcess, pr
         status = "idle";
       }
     }
-    if (out.length > 0 || status !== "" || claudeId !== "") {
-      await report(me, id, out, status, claudeId, cost, "", "", "", limitUntil);
+    if (out.length > 0 || status !== "" || claudeId !== "" || usage.length > 0) {
+      await report(me, id, out, status, claudeId, cost, "", "", "", limitUntil, usage);
     }
   }
   let code: i64 = -1;
@@ -312,7 +317,50 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, no
   await report(o.name, c.session, [], c.text.trim() !== "" ? "working" : "idle", "", -1.0, "", dir, profile.name);
 }
 
+// Asks Claude Code, under one profile, for one tiny answer: the rate-limit report that comes with
+// it says how much of that subscription is used. Nothing is saved, and the session doesn't join
+// the crew (CREW_DISABLE).
+async function probe(o: RunnerOptions, name: string, now: Offer): Promise<void> {
+  const p = profileFor(now.profiles, name);
+  if (p == null) {
+    return;
+  }
+  const exe = resolveClaude(o.claude);
+  const args: string[] = [];
+  for (const a of exe.pre) {
+    args.push(a);
+  }
+  for (const a of probeArgs()) {
+    args.push(a);
+  }
+  const env = new Map<string, string>();
+  env.set("CREW_DISABLE", "1");
+  if (p.dir !== "") {
+    env.set("CLAUDE_CONFIG_DIR", p.dir);
+  }
+  try {
+    const r = await timeout(exec(exe.program, args, { cwd: o.home, env }), 90000);
+    let usage: UsageWindow[] = [];
+    for (const line of r.stdout.split("\n")) {
+      const f = parseFrame(line);
+      if (f.usage.length > 0) {
+        usage = f.usage;
+      }
+    }
+    tell(o.log, `crew runner ${o.name}: usage of ${name}: ${usage.length > 0 ? usage.map((w) => `${w.window} ${Math.round(w.utilization * 100.0)}%`).join(", ") : `not reported${r.ok ? "" : ` (exit ${r.code}: ${r.stderr.trim().split("\n")[0]})`}`}`);
+    if (usage.length > 0) {
+      await call({ op: "profile-usage", as: o.name, profile: name, usage });
+    }
+  } catch (e) {
+    tell(o.log, `crew runner ${o.name}: usage of ${name}: ${e.message}`);
+  }
+}
+
 async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer): Promise<void> {
+  if (c.kind === "probe") {
+    spawn(probe(o, c.profile ?? "", now));
+    return;
+  }
   if (c.kind === "start") {
     await start(o, c, procs, hub, now);
     return;

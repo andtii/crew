@@ -7,8 +7,8 @@ import { existsSync, readFileSync, writeFile, rename, mkdirSync, removeSync } fr
 import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe } from "./github";
-import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo } from "./store";
-import { LineIn, profileRows, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session } from "./fleet";
+import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow } from "./store";
+import { LineIn, profileRows, applyUsage, probeUsage, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session } from "./fleet";
 import { say } from "./log";
 import { runTunnel } from "./tunnel";
 
@@ -48,6 +48,7 @@ export type Rpc = {
   profiles?: string[];
   profileInfo?: ProfileInfo[];
   limitUntil?: i64;
+  usage?: UsageWindow[];
 };
 
 type Reply = { status: number; body: string };
@@ -83,7 +84,7 @@ function orNull(v: string | undefined): string | null {
 function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
   const me = r.as ?? "";
   // A runner is not an agent: its requests don't put it on the crew.
-  const byRunner = r.op.startsWith("runner-") || r.op === "session-out";
+  const byRunner = r.op.startsWith("runner-") || r.op === "session-out" || r.op === "profile-usage";
   if (me !== "" && me !== OPERATOR && r.op !== "leave" && !byRunner) {
     st.touch(me, now);
   }
@@ -140,6 +141,12 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
       return ok(st.runners);
     case "profiles":
       return ok(profileRows(st, now));
+    case "probe-usage":
+      return ok({ asked: probeUsage(st, orNull(r.on), now) });
+    case "profile-usage": {
+      applyUsage(st, need(r.as, "runner name"), need(r.profile, "profile"), r.usage ?? [], now);
+      return ok({ ok: true });
+    }
     case "runner-join":
       return ok(runnerJoin(st, need(r.as, "runner name"), r.host ?? "", r.os ?? "", r.roots ?? [], r.bypass ?? false, r.ids ?? [], now, r.profiles ?? [], r.profileInfo ?? []));
     case "spawn":
@@ -157,7 +164,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
     case "stop":
       return ok(summary(stop(st, need(r.as, "name"), need(r.session, "session"), now)));
     case "session-out":
-      return ok(summary(report(st, need(r.as, "runner name"), need(r.session, "session"), r.lines ?? [], r.status ?? "", r.claudeId ?? "", r.cost ?? -1.0, r.exit ?? "", r.dir ?? "", now, r.profile ?? "", r.limitUntil ?? -1)));
+      return ok(summary(report(st, need(r.as, "runner name"), need(r.session, "session"), r.lines ?? [], r.status ?? "", r.claudeId ?? "", r.cost ?? -1.0, r.exit ?? "", r.dir ?? "", now, r.profile ?? "", r.limitUntil ?? -1, r.usage ?? [])));
     case "send": {
       st.send(need(r.as, "name"), need(r.to, "recipient"), need(r.text, "text"), now);
       return ok({ ok: true });

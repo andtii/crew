@@ -41,6 +41,15 @@ export type Event = {
   text: string;
 };
 
+// One of a subscription's usage windows (five_hour, seven_day, ...), as Claude Code reports it
+// with every request: how much of it is used, and when it resets.
+export type UsageWindow = {
+  window: string;
+  utilization: f64; // 0..1, or -1 when not reported
+  resetsAt: i64; // ms
+  status: string; // allowed | allowed_warning | rejected
+};
+
 // A Claude Code profile on a runner's machine: one login, so one subscription. The runner says
 // what it knows (note, account, logged in); the hub adds what it learns (a usage limit).
 export type ProfileInfo = {
@@ -50,6 +59,8 @@ export type ProfileInfo = {
   loggedIn: bool;
   limitedUntil: i64; // ms; past = usable
   limit: string; // the last usage limit it hit
+  usage?: UsageWindow[]; // its usage windows, as last reported
+  usageAt?: i64; // when (ms); 0 = never
 };
 
 // A machine that runs Claude Code sessions for the crew (`crew runner`): the hub hands it

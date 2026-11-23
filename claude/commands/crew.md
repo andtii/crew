@@ -59,9 +59,12 @@ lead that needs more hands doesn't have to wait for someone to open a session:
 - Steer it with `crew say s<n> "<next instruction>"` (an ended session resumes),
   `crew interrupt s<n>` to stop a turn going the wrong way, `crew stop s<n>` when it is done.
 - Profiles: each machine sets up its Claude subscriptions as profiles. `crew profiles` lists them
-  all: ready, limited (until when), logged out, who they're logged in as, how many sessions run
-  on each, and the owner's note (which plan it is, what it is for). `--profile <name>` picks one;
-  `--profile any` takes the ready one with the fewest sessions. Spread parallel sessions across
+  all: ready, limited (until when), logged out, usage left per window (five hours, seven days)
+  and when each resets, who they're logged in as, how many sessions run on each, and the
+  owner's note (which plan it is, what it is for). Readings come from running sessions; before a
+  big batch, `crew profiles --refresh` asks every profile now. `--profile <name>` picks one;
+  `--profile any` takes the ready one with the most usage left. Put long jobs where the window
+  resets soonest or the most is left; keep a profile near its limit for small work. Spread parallel sessions across
   profiles, follow the notes, and on `SESSION LIMIT s<n> on profile <p>` carry the work on with
   `--profile any`.
 - Modes: `auto` (default) lets it run tools with Claude Code's safety checks; `plan` only plans;

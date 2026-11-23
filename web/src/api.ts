@@ -49,6 +49,8 @@ export type Runner = {
     lastSeen: number;
 };
 
+export type UsageWindow = { window: string; utilization: number; resetsAt: number; status: string };
+
 export type ProfileRow = {
     runner: string;
     os: string;
@@ -60,6 +62,9 @@ export type ProfileRow = {
     limitedUntil: number;
     limit: string;
     running: number;
+    usage: UsageWindow[];
+    usageAt: number;
+    used: number;
 };
 
 export type Line = { n: number; at: number; kind: string; text: string };

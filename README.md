@@ -159,11 +159,15 @@ crew profile add work --note "Max plan: heavy work" --default   # ~/.claude-work
 CLAUDE_CONFIG_DIR=~/.claude-work claude                           # /login with that subscription, once
 crew profile add spare --note "Pro plan: small jobs"
 CLAUDE_CONFIG_DIR=~/.claude-spare claude                          # /login
+crew profile add ~/claude-configs/acme --note "Acme Max: team work"   # a config dir you already use
+crew profile add client /Volumes/work/claude-client                    # ... under a name you choose
+crew profile add --all     # every ~/.claude* directory not on the list yet
 crew profile list          # this machine's profiles and who each is logged in as
 crew profile note|rm|default <name> ...
 ```
 
-The list lives in `~/.crew/profiles.json` (`--dir` puts a profile elsewhere). Without one the
+An existing directory is used where it is, logged in or not; it is named after the directory
+(`~/.claude-x` is `x`) unless you name it. The list lives in `~/.crew/profiles.json`. Without one the
 runner offers what it finds: `~/.claude` as `default`, each `~/.claude-<name>` as `<name>`. It
 reads the list again on every poll, so a new profile or a fresh `/login` reaches the crew within
 half a minute, no restart.
@@ -172,15 +176,24 @@ From anywhere on the crew (a coordinator session, you):
 
 ```sh
 crew profiles
-#  mac/work   ready     me@example.com (Personal)  1 running  Max plan: heavy work
-#  mac/spare  limited until 2026-11-23T17:00:00Z  me@example.com (Pro)  0 running  Pro plan: small jobs
-#  box/team   ready     me@acme.com (Acme)  0 running
+#  mac/work   ready  five_hour 42% (resets 11-23 17:00Z (in 3h)) · seven_day 61% (...) · 4m ago  1 running  me@example.com (Personal)  Max plan: heavy work
+#  mac/spare  limited until 11-23 17:00Z (in 3h)  five_hour 100% ...  0 running  me@example.com (Pro)  Pro plan: small jobs
+#  box/team   ready  usage unknown (crew profiles --refresh)  0 running  me@acme.com (Acme)
+crew profiles --refresh                        # ask every profile now
 
 crew spawn "..." --on mac --profile work      # that subscription
-crew spawn "..." --profile any                 # the ready profile with the fewest sessions
+crew spawn "..." --profile any                 # the ready profile with the most usage left
 crew spawn "..." --os linux --profile any      # ... among the Linux machines
 ```
 
+- Usage left: Claude Code reports, with every request, how full each of the subscription's
+  windows is (five hours, seven days, ...) and when it resets. The runner passes that on from
+  every session, so profiles in use stay current on their own. `crew profiles --refresh` (the
+  dashboard's "Check usage") asks each logged-in profile now with one tiny Haiku request (it
+  saves nothing and doesn't join the crew); it costs a sliver of each subscription, so it is on
+  demand only. The age of each reading is shown.
+- `--profile any` picks by the fullest window (unknown counts as half full) and then by how many
+  sessions run there, so work goes where the most is left.
 - A profile is `ready`, `limited` (it hit its usage limit; until it resets, from Claude Code's own
   rate-limit report, else for an hour), `logged out` (no login in its directory yet), or
   `runner down`. Spawning on one that isn't ready is refused with the reason; `any` skips them.
@@ -194,8 +207,8 @@ crew spawn "..." --os linux --profile any      # ... among the Linux machines
 - The account shown is what Claude Code records in the profile's `.claude.json`; it stays on
   your hub. Interactive sessions report their profile too (from `CLAUDE_CONFIG_DIR`), and the
   install scripts add the crew hooks to every profile's `settings.json`.
-- The dashboard lists every profile with its state, and its start form offers "any ready
-  profile".
+- The dashboard lists every profile with its state and a usage bar per window, and its start
+  form offers "any ready profile (most usage left)".
 
 ## Reaching the hub from anywhere: Cloudflare Tunnel
 

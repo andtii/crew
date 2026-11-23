@@ -2,7 +2,7 @@
 // sessions when an agent or the operator asks (`crew spawn`), and passes on what they say. Pure
 // and synchronous like the rest of the Store, so tests drive it directly.
 
-import { Store, Runner, Session, Command, Line, CrewError, OPERATOR, ProfileInfo } from "./store";
+import { Store, Runner, Session, Command, Line, CrewError, OPERATOR, ProfileInfo, UsageWindow } from "./store";
 
 // Claude Code's permission modes a session can run in. bypassPermissions only on a runner
 // started with --allow-bypass.
@@ -82,6 +82,7 @@ export function runnerJoin(st: Store, name: string, host: string, os: string, ro
     merged.push({
       name: p.name, note: p.note, account: p.account, loggedIn: p.loggedIn,
       limitedUntil: was != null ? was.limitedUntil : 0, limit: was != null ? was.limit : "",
+      usage: was != null ? (was.usage ?? []) : [], usageAt: was != null ? (was.usageAt ?? 0) : 0,
     });
   }
   // A runner from before profile info: its names, taken as ready.
@@ -150,7 +151,66 @@ export type ProfileRow = {
   limitedUntil: i64;
   limit: string;
   running: i64; // sessions running under it now
+  usage: UsageWindow[];
+  usageAt: i64; // when the usage was reported (0 = never)
+  used: f64; // its fullest window, 0..1 (-1 unknown)
 };
+
+// The fullest of a profile's windows that haven't reset yet, or -1.
+export function usedOf(usage: UsageWindow[], now: i64): f64 {
+  let top = -1.0;
+  for (const w of usage) {
+    const u = w.resetsAt > 0 && w.resetsAt <= now ? 0.0 : w.utilization;
+    if (u > top) {
+      top = u;
+    }
+  }
+  return top;
+}
+
+// Records what Claude Code said about a profile's usage. A window it refused takes the profile
+// out until that window resets.
+export function applyUsage(st: Store, runnerName: string, profile: string, usage: UsageWindow[], now: i64): void {
+  const r = runner(st, runnerName);
+  if (r == null || usage.length === 0) {
+    return;
+  }
+  const pi = (r.profileInfo ?? []).find((p) => p.name === profile);
+  if (pi == null) {
+    return;
+  }
+  pi.usage = usage;
+  pi.usageAt = now;
+  for (const w of usage) {
+    if (w.status === "rejected" && w.resetsAt > pi.limitedUntil) {
+      pi.limitedUntil = w.resetsAt;
+      pi.limit = `usage limit reached (${w.window})`;
+    }
+  }
+}
+
+// Asks every live runner (or just `on`) to probe its logged-in profiles' usage. Returns how many.
+export function probeUsage(st: Store, on: string | null, now: i64): i64 {
+  let n: i64 = 0;
+  for (const r of st.runners) {
+    if ((on != null && r.name !== on) || now - r.lastSeen >= RUNNER_LIVE_MS) {
+      continue;
+    }
+    for (const p of r.profileInfo ?? []) {
+      if (!p.loggedIn) {
+        continue;
+      }
+      const c = st.s.nextCommand ?? 1;
+      st.s.nextCommand = c + 1;
+      st.commands.push({
+        n: c, runner: r.name, session: "", kind: "probe", text: "", dir: "", mode: "", model: "",
+        resume: "", profile: p.name, agent: "", by: "",
+      });
+      n++;
+    }
+  }
+  return n;
+}
 
 function infoOf(r: Runner, name: string): ProfileInfo | null {
   return (r.profileInfo ?? []).find((p) => p.name === name) ?? null;
@@ -183,7 +243,8 @@ export function profileRows(st: Store, now: i64): ProfileRow[] {
       out.push({
         runner: r.name, os: r.os, live: now - r.lastSeen < RUNNER_LIVE_MS, name: p.name, note: p.note,
         account: p.account, state: stateOf(r, p, now), limitedUntil: p.limitedUntil, limit: p.limit,
-        running: runningOn(st, r.name, p.name),
+        running: runningOn(st, r.name, p.name), usage: p.usage ?? [], usageAt: p.usageAt ?? 0,
+        used: usedOf(p.usage ?? [], now),
       });
     }
   }
@@ -194,8 +255,14 @@ function untilText(ms: i64): string {
   return new Date(ms as f64).toISOString();
 }
 
-// For `--profile any`: the ready profile with the fewest running sessions, on the runners that
-// --on and --os allow.
+// How busy a profile is for `--profile any`: its fullest usage window (unknown counts as half
+// used), plus a little per session running on it now.
+function load(p: ProfileRow): f64 {
+  return (p.used >= 0.0 ? p.used : 0.5) + 0.05 * (p.running as f64);
+}
+
+// For `--profile any`: the ready profile with the most usage left (and fewest sessions), on the
+// runners that --on and --os allow.
 function pickAny(st: Store, on: string | null, os: string | null, now: i64): ProfileRow {
   const rows = profileRows(st, now).filter((p) => (on == null || p.runner === on) && (os == null || p.os === os));
   const ready = rows.filter((p) => p.state === "ready");
@@ -205,7 +272,7 @@ function pickAny(st: Store, on: string | null, os: string | null, now: i64): Pro
   }
   let best = ready[0];
   for (const p of ready) {
-    if (p.running < best.running) {
+    if (load(p) < load(best)) {
       best = p;
     }
   }
@@ -339,7 +406,7 @@ export function stop(st: Store, who: string, id: string, now: i64): Session {
 }
 
 // What a runner reports: transcript lines, and the facts that changed ("" / -1 = unchanged).
-export function report(st: Store, runnerName: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, now: i64, profile: string = "", limitUntil: i64 = -1): Session {
+export function report(st: Store, runnerName: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, now: i64, profile: string = "", limitUntil: i64 = -1, usage: UsageWindow[] = []): Session {
   runnerSeen(st, runnerName, now);
   const s = session(st, id);
   if (s.runner !== runnerName) {
@@ -354,6 +421,9 @@ export function report(st: Store, runnerName: string, id: string, lines: LineIn[
   }
   if (profile !== "") {
     s.profile = profile;
+  }
+  if (usage.length > 0 && (s.profile ?? "") !== "") {
+    applyUsage(st, runnerName, s.profile ?? "", usage, now);
   }
   if (limit !== "") {
     // Mark the profile: no new sessions go to it until the limit resets (an hour, if unknown).

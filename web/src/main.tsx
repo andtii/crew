@@ -1,5 +1,5 @@
 import { defineApp, component, computed } from 'sigx';
-import { rpc, OPERATOR, MODES, ended, type Agent, type Task, type CrewEvent, type Snapshot, type Runner, type Session, type Line, type ProfileRow } from './api';
+import { rpc, OPERATOR, MODES, ended, type Agent, type Task, type CrewEvent, type Snapshot, type Runner, type Session, type Line, type ProfileRow, type UsageWindow } from './api';
 import './style.css';
 
 // ---------- helpers ----------
@@ -176,6 +176,34 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         follow();
     }
 
+    async function checkUsage() {
+        await act('probe-usage', {});
+        // The runners answer within a few seconds each; the next snapshots show it.
+        for (let i = 0; i < 12; i++) {
+            await new Promise((r) => setTimeout(r, 2500));
+            await refresh();
+        }
+    }
+
+    const windowLabel = (w: string) => w.replace('five_hour', '5h').replace('seven_day', '7d').replace(/_/g, ' ');
+
+    const Usage = (w: UsageWindow) => {
+        const reset = w.resetsAt > 0 && w.resetsAt <= now.value;
+        const pct = reset ? 0 : Math.max(0, Math.round(w.utilization * 100));
+        return (
+            <div key={w.window} title={w.resetsAt ? `resets ${new Date(w.resetsAt).toLocaleString()}` : ''}>
+                <div class="usage">
+                    <span class="usage-label">{windowLabel(w.window)}</span>
+                    <span class="usage-bar">
+                        <span class={`usage-fill ${pct >= 90 ? 'hot' : pct >= 70 ? 'warm' : ''}`} style={`width:${pct}%`} />
+                    </span>
+                    <span class="usage-pct">{w.utilization < 0 && !reset ? '?' : `${pct}%`}</span>
+                </div>
+                {!reset && w.resetsAt > 0 && <div class="dim usage-reset">resets in {ago(now.value, w.resetsAt)}</div>}
+            </div>
+        );
+    };
+
     async function spawnSession(ev: Event) {
         ev.preventDefault();
         if (!sp.prompt.trim()) return;
@@ -349,21 +377,37 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                         </button>
                     ))}
                     {st.profiles.length > 0 && (
+                        <div class="row">
+                            <h2>Profiles</h2>
+                            <button class="btn right" onClick={checkUsage} title="One tiny Haiku request per profile">
+                                Check usage
+                            </button>
+                        </div>
+                    )}
+                    {st.profiles.length > 0 && (
                         <table class="profiles">
                             <tbody>
                                 {st.profiles.map((p) => (
                                     <tr key={`${p.runner}/${p.name}`} class={`pr-${p.state.replace(' ', '-')}`}>
                                         <td>
-                                            <b>{p.runner}/{p.name}</b>
-                                            {p.note && <div class="dim">{p.note}</div>}
+                                            <b>{p.name}</b> <span class="dim">on {p.runner}</span>
+                                            {p.note && <div class="note">{p.note}</div>}
                                         </td>
                                         <td>
                                             <span class="status">
                                                 {p.state === 'limited' ? `limited for ${ago(now.value, p.limitedUntil)}` : p.state}
                                             </span>
                                             <div class="dim">{p.account}</div>
+                                            <div class="dim">{p.running} running</div>
                                         </td>
-                                        <td class="dim">{p.running} running</td>
+                                        <td class="usage-cell">
+                                            {p.usage.length === 0 ? (
+                                                <span class="dim">{p.state === 'logged out' ? '' : 'usage unknown'}</span>
+                                            ) : (
+                                                p.usage.map(Usage)
+                                            )}
+                                            {p.usageAt > 0 && <div class="dim">as of {ago(p.usageAt, now.value)} ago</div>}
+                                        </td>
                                     </tr>
                                 ))}
                             </tbody>
@@ -385,10 +429,10 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                             </select>
                             <select model={() => sp.profile} title="Claude Code profile (subscription)">
                                 <option value="">runner's default profile</option>
-                                <option value="any">any ready profile</option>
+                                <option value="any">any ready profile (most usage left)</option>
                                 {spawnProfiles.value.map((p) => (
                                     <option key={`${p.runner}/${p.name}`} value={p.name} disabled={p.state !== 'ready'}>
-                                        {p.name} ({p.state === 'ready' ? `${p.running} running` : p.state})
+                                        {p.name} ({p.state === 'ready' ? `${p.used >= 0 ? `${Math.round(p.used * 100)}% used, ` : ''}${p.running} running` : p.state})
                                     </option>
                                 ))}
                             </select>

@@ -1,5 +1,5 @@
 import { emptyState, Store, Session, ProfileInfo } from "../src/store";
-import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows } from "../src/fleet";
+import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage } from "../src/fleet";
 import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs } from "../src/claude";
 import { quickUrl, tunnelArgs } from "../src/tunnel";
 
@@ -250,4 +250,34 @@ export function test_profile_rows_any_and_limits() {
   assertEq(profileRows(st, 20).find((p) => p.name === "work")?.state ?? "", "limited");
   // After the reset it is ready again.
   assertEq(profileRows(st, 6000).find((p) => p.name === "work")?.state ?? "", "ready");
+}
+
+// Usage: what Claude Code reports with each request is kept per profile; `any` takes the one with
+// the most left; a refused window takes it out until that window resets.
+export function test_usage_per_profile() {
+  const f = parseFrame(`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1795773600,"rateLimitType":"seven_day","unifiedWindows":{"five_hour":{"utilization":0.42,"resetsAt":1795700000,"status":"allowed"},"seven_day":{"utilization":0.6,"resetsAt":1795773600,"status":"allowed"}}}}`);
+  assertEq(f.usage.length, 2);
+  assertEq(f.usage[0].window, "five_hour");
+  assertEq(f.usage[1].resetsAt, 1795773600000);
+  const one = parseFrame(`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","utilization":0.3,"resetsAt":10,"rateLimitType":"five_hour"}}`);
+  assertEq(one.usage[0].window, "five_hour");
+
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("work", true), info("spare", true)]);
+  applyUsage(st, "mac", "work", f.usage, 100);
+  applyUsage(st, "mac", "spare", [{ window: "five_hour", utilization: 0.1, resetsAt: 1795700000000, status: "allowed" }], 100);
+  const rows = profileRows(st, 200);
+  assert(rows[0].used > 0.59 && rows[0].used < 0.61);
+  assertEq(rows[0].usageAt, 100);
+  assertEq(spawnSession(st, "lead", null, null, "", "x", "", "", "", 200, "any").profile ?? "", "spare");
+  // A runner restart keeps what was learnt.
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, ["s1"], 300, [], [info("work", true), info("spare", true)]);
+  assertEq(profileRows(st, 300)[0].usage.length, 2);
+  // Refused: limited until that window resets.
+  applyUsage(st, "mac", "spare", [{ window: "five_hour", utilization: 1.0, resetsAt: 9000, status: "rejected" }], 400);
+  assertEq(profileRows(st, 500)[1].state, "limited");
+  assertEq(profileRows(st, 9001)[1].state, "ready");
+  // A probe is asked of each logged-in profile of a live runner.
+  assertEq(probeUsage(st, null, 500), 2);
+  assertEq(takeCommands(st, "mac").filter((c) => c.kind === "probe").length, 2);
 }
