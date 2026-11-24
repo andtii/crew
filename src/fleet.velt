@@ -353,9 +353,19 @@ function untilText(ms: i64): string {
 }
 
 // How busy a profile is for `--profile any`: its fullest usage window (unknown counts as half
-// used), plus a little per session running on it now.
-function load(p: ProfileRow): f64 {
-  return (p.used >= 0.0 ? p.used : 0.5) + 0.05 * (p.running as f64);
+// used), plus a little per session running on its account now. Two profiles signed in to one
+// account (on one machine or several) share its usage, so their sessions count together.
+function load(p: ProfileRow, rows: ProfileRow[]): f64 {
+  let running = p.running;
+  if (p.account !== "") {
+    running = 0;
+    for (const q of rows) {
+      if (q.account === p.account) {
+        running += q.running;
+      }
+    }
+  }
+  return (p.used >= 0.0 ? p.used : 0.5) + 0.05 * (running as f64);
 }
 
 // For `--profile any`: the ready profile with the most usage left (and fewest sessions), on the
@@ -374,7 +384,7 @@ export function pickAny(st: Store, on: string | null, os: string | null, now: i6
   }
   let best = ready[0];
   for (const p of ready) {
-    if (load(p) < load(best)) {
+    if (load(p, rows) < load(best, rows)) {
       best = p;
     }
   }
