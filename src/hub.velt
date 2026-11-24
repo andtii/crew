@@ -3,7 +3,7 @@
 
 import { serve, serveFile, resolveUnder, HttpServer } from "http-server";
 import { bindUdp } from "velt/net/udp";
-import { existsSync, readFileSync, writeFile, rename, renameSync, mkdirSync, removeSync } from "velt/fs";
+import { existsSync, readFileSync, writeFile, rename, renameSync, mkdirSync, removeSync, readDirSync } from "velt/fs";
 import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe } from "./github";
@@ -21,6 +21,7 @@ import { ledgerEvent, prRows, markPr, parseSyncPage, mergeSync, dueText, SYNC_QU
 import { PrState, QuestionOption } from "./store";
 import { ask, answer, getQuestion, decideDue, escalate } from "./questions";
 import { todosFor, todoDone, remind } from "./todos";
+import { tidy, tidiedText } from "./housekeeping";
 
 export { say } from "./log";
 
@@ -345,10 +346,25 @@ function load(path: string, logPath: string): State {
     try {
       renameSync(path, aside);
       say(logPath, `state ${path} is unreadable (${e.message}): moved to ${aside}`);
+      dropOldUnreadable(path);
     } catch (e2) {
       say(logPath, `state ${path} is unreadable (${e.message}) and can't be moved aside: ${e2.message}`);
     }
     return loadPrev(path, logPath, e.message);
+  }
+}
+
+// Unreadable states moved aside are kept for a look, the newest 3 of them.
+function dropOldUnreadable(path: string): void {
+  try {
+    const dir = dirname(path);
+    const base = path.slice(dir.length + 1);
+    const old = readDirSync(dir).filter((n) => n.startsWith(`${base}.unreadable-`)).toSorted();
+    for (let i: i64 = 0; i < (old.length as i64) - 3; i++) {
+      removeSync(`${dir}/${old[i]}`);
+    }
+  } catch (e) {
+    // kept, then
   }
 }
 
@@ -492,6 +508,12 @@ export async function startHub(port: number, dataPath: string, token: string, gh
   mkdirSync(dirname(dataPath), { recursive: true });
   const initial = new Store(load(dataPath, logPath));
   initial.noAutoHandoff = setting("CREW_AUTO_HANDOFF") === "0";
+  // No repository, no PR ledger: one left from a hub that watched a repo would go on reminding
+  // agents of PRs nobody watches any more.
+  if (repo === "" && (initial.s.prs ?? []).length > 0) {
+    initial.s.prs = [];
+    initial.s.prsSyncedAt = 0;
+  }
   if ((initial.s.prsMarkerSince ?? 0) === 0) {
     initial.s.prsMarkerSince = nowMs();
   }
@@ -796,7 +818,23 @@ async function prLoop(store: shared<Mutex<Store>>, repo: string, logPath: string
 // `crew watch --as operator` get every alert as an event.
 async function watchdog(store: shared<Mutex<Store>>, logPath: string): Promise<void> {
   await delay(20000); // runners report in first
+  let tidiedAt: i64 = 0;
+  const keepDays = (parseInt(setting("CREW_KEEP_DAYS"), 10) || 14) as i64;
   while (true) {
+    // Housekeeping (housekeeping.velt): at start, then every hour.
+    if (nowMs() - tidiedAt >= 3600000) {
+      tidiedAt = nowMs();
+      const done: string = store.with((s) => {
+        const t = tidiedText(tidy(s, nowMs(), keepDays));
+        if (t !== "") {
+          s.dirty = true;
+        }
+        return t;
+      });
+      if (done !== "") {
+        say(logPath, `housekeeping: dropped ${done}`);
+      }
+    }
     const urls = setting("CREW_ALERT_WEBHOOK").split(",").map((u) => u.trim()).filter((u) => u !== "");
     const minSetting = setting("CREW_ALERT_MIN");
     const min = minSetting !== "" ? minSetting : "warning";

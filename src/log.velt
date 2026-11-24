@@ -1,6 +1,9 @@
 // The hub's log.
 
-import { appendFileSync } from "velt/fs";
+import { appendFileSync, statSync, renameSync, existsSync } from "velt/fs";
+
+// A log over this size moves to <file>.1 (one older generation is kept).
+const ROTATE_AT: f64 = 5242880.0;
 
 // One line of the hub's log: to `logPath` (`crew hub --log <file>`), else to stderr. Logging
 // never fails the hub: a log it can't write is dropped.
@@ -9,6 +12,9 @@ export function say(logPath: string, msg: string): void {
     if (logPath === "") {
       console.error(`crew hub: ${msg}`);
     } else {
+      if (existsSync(logPath) && (statSync(logPath).size as f64) > ROTATE_AT) {
+        renameSync(logPath, `${logPath}.1`);
+      }
       appendFileSync(logPath, `${new Date().toISOString()} ${msg}\n`);
     }
   } catch (e) {
