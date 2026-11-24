@@ -2,6 +2,7 @@
 // sessions when an agent or the operator asks (`crew spawn`), and passes on what they say. Pure
 // and synchronous like the rest of the Store, so tests drive it directly.
 
+import { ImageIn, checkImages } from "./claude";
 import { Store, Runner, Session, Command, Line, CrewError, OPERATOR, ProfileInfo, UsageWindow, Task, Agent, LoginRecord } from "./store";
 
 // Claude Code's permission modes a session can run in. bypassPermissions (the default) only on
@@ -38,12 +39,12 @@ export function session(st: Store, id: string): Session {
   return s;
 }
 
-function queue(st: Store, s: Session, kind: string, text: string, resume: string): void {
+function queue(st: Store, s: Session, kind: string, text: string, resume: string, images: ImageIn[] = []): void {
   const n = st.s.nextCommand ?? 1;
   st.s.nextCommand = n + 1;
   st.commands.push({
     n, runner: s.runner, session: s.id, kind, text, dir: s.dir, mode: s.mode, model: s.model,
-    resume, profile: s.profile ?? "", agent: s.agent, by: s.by,
+    resume, profile: s.profile ?? "", agent: s.agent, by: s.by, images,
   });
 }
 
@@ -61,13 +62,18 @@ function firstLine(text: string, max: i64): string {
 }
 
 // The session's latest words: what its spawner hears when a turn ends.
+// What the session said since the last message to it: an IDLE line must not repeat an answer to
+// an earlier message (a resumed session first ends an empty turn, before it answers).
 function lastSaid(s: Session): string {
   for (let i = s.lines.length - 1; i >= 0; i--) {
     if (s.lines[i].kind === "assistant") {
       return s.lines[i].text;
     }
+    if (s.lines[i].kind === "user") {
+      break;
+    }
   }
-  return "";
+  return "(nothing said this turn yet)";
 }
 
 // A runner registers (again): `live` are the sessions it still holds. Sessions it held before
@@ -471,11 +477,15 @@ function mayControl(s: Session, who: string): void {
 }
 
 // Says `text` to a session: the next turn, or a resumed session when it had ended.
-export function say(st: Store, who: string, id: string, text: string, now: i64): Session {
+export function say(st: Store, who: string, id: string, text: string, now: i64, images: ImageIn[] = []): Session {
   const s = session(st, id);
   mayControl(s, who);
-  if (text.trim() === "") {
+  if (text.trim() === "" && images.length === 0) {
     throw new CrewError(400, "nothing to say");
+  }
+  const bad = checkImages(images);
+  if (bad !== "") {
+    throw new CrewError(400, bad);
   }
   if (ended(s)) {
     if (s.claudeId === "") {
@@ -483,15 +493,16 @@ export function say(st: Store, who: string, id: string, text: string, now: i64):
     }
     s.status = "queued";
     s.exit = "";
-    queue(st, s, "start", text, s.claudeId);
+    queue(st, s, "start", text, s.claudeId, images);
   } else {
-    queue(st, s, "say", text, "");
+    queue(st, s, "say", text, "", images);
     // Working from now: a `crew log --follow` right after waits for this turn, not the last.
     if (s.status === "idle") {
       s.status = "working";
     }
   }
-  addLine(s, now, "user", who === s.by ? text : `(${who}) ${text}`);
+  const pics = images.length > 0 ? `${text.trim() !== "" ? "\n\n" : ""}(${images.length} image${images.length === 1 ? "" : "s"})` : "";
+  addLine(s, now, "user", `${who === s.by ? "" : `(${who}) `}${text}${pics}`);
   s.updated = now;
   return s;
 }

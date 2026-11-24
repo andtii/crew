@@ -357,3 +357,30 @@ input.full { width: 100%; }
   .compose-bar > label:not(.grow) { flex: 1 1 140px; }
   .compose-bar select { width: 100%; }
 }
+
+/* Markdown in transcripts (markdown.tsx). */
+.ln-md { white-space: normal; }
+.md > :first-child { margin-top: 0; }
+.md > :last-child { margin-bottom: 0; }
+.md p { margin: 0 0 .6em; }
+.md ul, .md ol { margin: 0 0 .6em; padding-left: 1.4em; }
+.md li { margin: .15em 0; }
+.md li > ul, .md li > ol { margin: .15em 0 0; }
+.md code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .92em; background: var(--chip); border-radius: 4px; padding: .05em .35em; }
+.md pre { background: var(--chip); border-radius: 6px; padding: 8px 10px; overflow-x: auto; margin: 0 0 .6em; white-space: pre; }
+.md pre code { background: none; padding: 0; font-size: .88em; }
+.md .md-h { font-weight: 650; margin: .8em 0 .35em; }
+.md .md-h1, .md .md-h2 { font-size: 1.08em; }
+.md blockquote { margin: 0 0 .6em; padding-left: 10px; border-left: 3px solid var(--line); color: var(--dim); }
+.md hr { border: 0; border-top: 1px solid var(--line); margin: .8em 0; }
+.md .md-table { overflow-x: auto; margin: 0 0 .6em; }
+.md table { border-collapse: collapse; font-size: .95em; }
+.md th, .md td { border: 1px solid var(--line); padding: 3px 8px; text-align: left; vertical-align: top; }
+.md th { background: var(--chip); font-weight: 600; }
+.md a { overflow-wrap: anywhere; }
+
+/* Images pasted into a message, before it is sent. */
+.pasted { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.thumb { position: relative; display: inline-block; }
+.thumb img { display: block; height: 64px; max-width: 160px; object-fit: cover; border-radius: 6px; border: 1px solid var(--line); }
+.thumb-x { position: absolute; top: -6px; right: -6px; width: 20px; height: 20px; border-radius: 50%; border: 1px solid var(--line); background: var(--panel); color: var(--text); display: grid; place-items: center; padding: 0; cursor: pointer; }

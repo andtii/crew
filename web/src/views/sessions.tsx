@@ -1,9 +1,10 @@
 // Sessions crew started: workers under the coordinator that started them, one open at a time.
 
 import { MODES, ended, type Session, type Line } from '../api';
-import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, go } from '../store';
+import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, go, onPaste, onDrop, dropImage } from '../store';
 import { ago, osLabel, money } from '../util';
 import { Icon, Header } from '../ui';
+import { Markdown } from '../markdown';
 
 const STATUS_TEXT: Record<string, string> = {
     queued: 'Queued',
@@ -203,14 +204,14 @@ const LineView = (l: Line) => {
     if (l.kind === 'assistant')
         return (
             <li key={l.n} class="ln ln-assistant">
-                <div class="ln-prose">{l.text}</div>
+                <div class="ln-prose ln-md">{Markdown(l.text)}</div>
             </li>
         );
     if (l.kind === 'user')
         return (
             <li key={l.n} class="ln ln-user">
                 <span class="ln-who">message</span>
-                <div class="ln-prose">{l.text}</div>
+                <div class="ln-prose ln-md">{Markdown(l.text)}</div>
             </li>
         );
     if (l.kind === 'result')
@@ -305,13 +306,30 @@ function Detail(cur: Session, workers: Session[]) {
             </ol>
 
             <div class="pane-foot">
-                <form class="row-gap" onSubmit={sayToSession}>
+                {talk.images.length > 0 && (
+                    <div class="pasted" aria-label="Images to send">
+                        {talk.images.map((im, i) => (
+                            <span key={i} class="thumb">
+                                <img src={im.preview} alt={`image ${i + 1}`} />
+                                <button type="button" class="thumb-x" title="Leave this image out" aria-label={`Remove image ${i + 1}`} onClick={() => dropImage(i)}>
+                                    {Icon('x', 12)}
+                                </button>
+                            </span>
+                        ))}
+                    </div>
+                )}
+                <form class="row-gap" onSubmit={sayToSession} onDragOver={(e: DragEvent) => e.preventDefault()} onDrop={onDrop}>
                     <label class="grow">
                         <span class="sr-only">Message to {cur.id}</span>
-                        <input class="full" placeholder={ended(cur) ? `Say something to resume ${cur.id}` : `Next message to ${cur.id}…`} model={() => talk.text} />
+                        <input
+                            class="full"
+                            placeholder={ended(cur) ? `Say something to resume ${cur.id} (paste images too)` : `Next message to ${cur.id}… (paste or drop images)`}
+                            model={() => talk.text}
+                            onPaste={onPaste}
+                        />
                     </label>
-                    <button class="btn primary" type="submit">
-                        Send
+                    <button class="btn primary" type="submit" disabled={talk.busy}>
+                        {talk.busy ? 'Sending…' : 'Send'}
                     </button>
                 </form>
                 <div class="controls">

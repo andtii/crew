@@ -25,9 +25,67 @@ type InterruptRequest = { subtype: string };
 type ControlFrame = { type: string; request_id: string; request: InterruptRequest };
 
 // A user turn, as one stdin line.
-export function userFrame(text: string): string {
-  const f: UserFrame = { type: "user", message: { role: "user", content: text } };
-  return `${JSON.stringify(f)}\n`;
+export function userFrame(text: string, images: ImageIn[] = []): string {
+  if (images.length === 0) {
+    const f: UserFrame = { type: "user", message: { role: "user", content: text } };
+    return `${JSON.stringify(f)}\n`;
+  }
+  // With images: content blocks, the images first and the text after them (as Claude reads best).
+  const blocks: string[] = [];
+  for (const im of images) {
+    const b: ImageBlock = { type: "image", source: { type: "base64", media_type: im.mediaType, data: im.data } };
+    blocks.push(JSON.stringify(b));
+  }
+  if (text.trim() !== "") {
+    const t: TextBlock = { type: "text", text };
+    blocks.push(JSON.stringify(t));
+  }
+  return `{"type":"user","message":{"role":"user","content":[${blocks.join(",")}]}}\n`;
+}
+
+// An image pasted into a message (the dashboard), base64 without the data: prefix.
+export type ImageIn = { mediaType: string; data: string };
+type ImageSource = { type: string; media_type: string; data: string };
+type ImageBlock = { type: string; source: ImageSource };
+type TextBlock = { type: string; text: string };
+
+// The media types Claude takes; the most one image may be (base64) is the API's 5 MB.
+function imageType(t: string): bool {
+  return t === "image/png" || t === "image/jpeg" || t === "image/gif" || t === "image/webp";
+}
+
+function base64(s: string): bool {
+  if (s.length === 0 || s.length % 4 !== 0) {
+    return false;
+  }
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    const ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 43 || c === 47 || (c === 61 && i >= s.length - 2);
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export const MAX_IMAGES: i64 = 6;
+
+export function checkImages(images: ImageIn[]): string {
+  if (images.length > 6) {
+    return "at most 6 images in one message";
+  }
+  for (const im of images) {
+    if (!imageType(im.mediaType)) {
+      return `${im.mediaType} is not an image Claude reads (png, jpeg, gif, webp)`;
+    }
+    if (im.data.length > 5 * 1024 * 1024) {
+      return "an image is over 5 MB: send a smaller one";
+    }
+    if (!base64(im.data)) {
+      return "an image is not base64";
+    }
+  }
+  return "";
 }
 
 // Stops the running turn (the session stays, waiting for the next message), as the Agent SDK's
