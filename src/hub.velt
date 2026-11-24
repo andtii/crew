@@ -18,7 +18,8 @@ import { setting } from "./client";
 import { ImageIn } from "./claude";
 import { exec } from "velt/process/child";
 import { ledgerEvent, prRows, markPr, parseSyncPage, mergeSync, dueText, SYNC_QUERY } from "./prs";
-import { PrState } from "./store";
+import { PrState, QuestionOption } from "./store";
+import { ask, answer, getQuestion, decideDue, escalate } from "./questions";
 
 export { say } from "./log";
 
@@ -66,6 +67,11 @@ export type Rpc = {
   due?: bool;
   images?: ImageIn[];
   role?: string;
+  options?: QuestionOption[];
+  recommend?: i64;
+  decideAfter?: i64; // ms
+  person?: bool; // ask: straight to a person
+  choice?: i64;
 };
 
 type Reply = { status: number; body: string };
@@ -155,6 +161,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
         handoffs: (st.s.handoffs ?? []).slice((st.s.handoffs ?? []).length > 20 ? (st.s.handoffs ?? []).length - 20 : 0),
         coordinatorSetup: st.s.coordinator ?? null,
         memories: st.s.memories ?? [],
+        questions: (st.s.questions ?? []).filter((q) => q.status === "open" || now - q.answeredAt < 86400000),
         prs: prRows(st, false),
         prsSyncedAt: st.s.prsSyncedAt ?? 0,
         prsSyncNote: st.s.prsSyncNote ?? "",
@@ -212,6 +219,16 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
       return ok(getLogin(st, need(r.session, "sign-in")));
     case "login-report":
       return ok(loginReport(st, need(r.as, "runner name"), need(r.session, "sign-in"), r.status ?? "", r.url ?? "", r.text ?? "", now));
+    case "ask":
+      return ok(ask(st, need(r.as, "name"), r.text ?? "", r.options ?? [], r.recommend ?? 0, r.decideAfter ?? 0, now, r.person ?? false));
+    case "escalate":
+      return ok(escalate(st, need(r.as, "name"), r.id ?? 0, r.text ?? "", now));
+    case "answer":
+      return ok(answer(st, need(r.as, "name"), r.id ?? 0, r.choice ?? 0, r.text ?? "", now));
+    case "questions":
+      return ok((st.s.questions ?? []).filter((q) => (r.all ?? false) || q.status === "open"));
+    case "question":
+      return ok(getQuestion(st, r.id ?? 0));
     case "memory": {
       const m = getMemory(st, need(r.title, "memory name"));
       return ok(m ?? { name: r.title ?? "", text: "", updated: 0, by: "" });
@@ -379,7 +396,7 @@ async function saver(store: shared<Mutex<Store>>, path: string, logPath: string)
 }
 
 // The RPCs that only read: they don't make the saver write the state.
-const READS = ["who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts", "handoffs", "login", "prs", "memory", "memories"];
+const READS = ["who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts", "handoffs", "login", "prs", "memory", "memories", "questions", "question"];
 
 // The longest a long poll waits: a client asking for more gets an empty answer after this.
 const MAX_WAIT_S: i64 = 60;
@@ -731,6 +748,11 @@ async function watchdog(store: shared<Mutex<Store>>, logPath: string): Promise<v
     const urls = setting("CREW_ALERT_WEBHOOK").split(",").map((u) => u.trim()).filter((u) => u !== "");
     const minSetting = setting("CREW_ALERT_MIN");
     const min = minSetting !== "" ? minSetting : "warning";
+    store.with((s) => {
+      if (decideDue(s, nowMs()) > 0) {
+        s.dirty = true;
+      }
+    });
     const out: Notice[] = store.with((s) => evaluate(s, nowMs()));
     const link: string = store.with((s) => s.publicUrl);
     const send = out.filter((n) => worthPushing(n, min));

@@ -17,7 +17,7 @@ import {
     type Alert,
     type HandoffRecord,
     type LoginRecord,
-    type PrRow, type CoordinatorSetup, type Memory } from './api';
+    type PrRow, type CoordinatorSetup, type Memory, type Question } from './api';
 
 export type View = 'overview' | 'sessions' | 'tasks' | 'prs' | 'fleet';
 export const VIEWS: View[] = ['overview', 'sessions', 'tasks', 'prs', 'fleet'];
@@ -40,6 +40,7 @@ export const st = signal({
     prsSyncNote: '',
     coordinatorSetup: null as CoordinatorSetup | null,
     memories: [] as Memory[],
+    questions: [] as Question[],
     notify: false, // browser notifications for new alerts
     publicUrl: '',
 });
@@ -61,7 +62,7 @@ export const tr = signal({ id: '', lines: [] as Line[], last: 0 });
 export const sp = signal({ on: '', dir: '', mode: '', model: '', profile: '', prompt: '' });
 // The message box: its text, and images pasted or dropped into it (sent with the next message).
 export type Pasted = { mediaType: string; data: string; preview: string };
-export const talk = signal({ text: '', images: [] as Pasted[], busy: false });
+export const talk = signal({ text: '', images: [] as Pasted[], busy: false, error: '' });
 
 // An image as Claude should get it: at most 1568 px on its long edge (what it reads at full
 // detail) and under the API's 5 MB; larger ones are scaled down (PNG stays PNG while it fits).
@@ -212,6 +213,7 @@ export async function refresh() {
     st.prsSyncNote = s.prsSyncNote ?? '';
     st.coordinatorSetup = s.coordinatorSetup ?? null;
     st.memories = s.memories ?? [];
+    st.questions = s.questions ?? [];
     st.publicUrl = s.publicUrl ?? '';
     return s.last;
 }
@@ -427,6 +429,26 @@ export async function restartCoordinator() {
     await startCoordinator();
 }
 
+// ---------- decisions ----------
+
+// For you: open and not with a coordinator. With a coordinator: shown, but not yours yet.
+export const openQuestions = computed(() => st.questions.filter((q) => q.status === 'open' && !q.to).sort((a, b) => a.at - b.at));
+export const withLead = computed(() => st.questions.filter((q) => q.status === 'open' && !!q.to));
+export const other = signal({ id: 0, text: '', busy: 0 });
+
+export async function answerQuestion(id: number, choice: number, text = '') {
+    if (other.busy) return;
+    other.busy = id;
+    if (await act('answer', { id, choice, text })) {
+        if (other.id === id) {
+            other.id = 0;
+            other.text = '';
+        }
+        await refresh();
+    }
+    other.busy = 0;
+}
+
 // ---------- memories ----------
 
 export const MEMORY_NAMES = ['coordinator', 'crew'];
@@ -467,9 +489,14 @@ export async function sayToSession(ev: Event) {
     if ((!talk.text.trim() && talk.images.length === 0) || !ui.session || talk.busy) return;
     talk.busy = true;
     const images = talk.images.map((im) => ({ mediaType: im.mediaType, data: im.data }));
-    if (await act('say', { session: ui.session, text: talk.text, images })) {
+    // A failed send says so here, by the box (the hub may be restarting): the text stays.
+    try {
+        await rpc('say', { session: ui.session, text: talk.text, images });
         talk.text = '';
         talk.images = [];
+        talk.error = '';
+    } catch (e) {
+        talk.error = (e as Error).message || 'the hub did not answer';
     }
     talk.busy = false;
     await follow();

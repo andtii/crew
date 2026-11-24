@@ -1,0 +1,130 @@
+import { emptyState, Store, OPERATOR } from "../src/store";
+import { runnerJoin, spawnSession } from "../src/fleet";
+import { ask, answer, decideDue, openQuestions, optionOf, durationMs, spoken, escalate, forPerson } from "../src/questions";
+import { conditions } from "../src/alerts";
+import { claudeArgs } from "../src/claude";
+
+const H: i64 = 3600000;
+
+// A question is held until someone answers; the answer goes to the asker (only), as an ANSWER
+// event; an open question is an alert (the push that reaches a person away); answered, it isn't.
+export function test_held_until_answered() {
+  const st = new Store(emptyState());
+  const q = ask(st, "mac-s8", "Merge #3605 now or wait for #3600?", [optionOf("Merge now: CI is green"), optionOf("Wait: #3600 touches the same files")], 2, 0, 0);
+  assertEq(q.id, 1);
+  assertEq(q.options[1].label, "Wait");
+  assertEq(q.options[1].description, "#3600 touches the same files");
+  assertEq(st.s.events[st.s.events.length - 1].kind, "question");
+  assert(conditions(st, 10).some((c) => c.key === "question:q1" && c.text.includes("Recommended: Wait")));
+  // Hours later: still held (no deciding by itself).
+  assertEq(decideDue(st, 20 * H), 0);
+  assertEq(openQuestions(st).length, 1);
+  answer(st, "operator", 1, 1, "", 21 * H);
+  const e = st.s.events[st.s.events.length - 1];
+  assertEq(`${e.kind}:${e.to ?? ""}`, "answer:mac-s8");
+  assert(e.text.includes("Merge now"));
+  assertEq(openQuestions(st).length, 0);
+  assert(!conditions(st, 22 * H).some((c) => c.key === "question:q1"));
+  let twice = false;
+  try {
+    answer(st, "operator", 1, 2, "", 22 * H);
+  } catch (e2) {
+    twice = e2.status === 409;
+  }
+  assert(twice);
+}
+
+// With --decide-after, nobody answering in time means the recommendation is taken; a free answer
+// in your own words works too.
+export function test_decides_itself_when_asked_to() {
+  const st = new Store(emptyState());
+  ask(st, "lead", "Which branch name?", [optionOf("fix/pool"), optionOf("pool-race")], 1, 8 * H, 0);
+  assertEq(decideDue(st, 7 * H), 0);
+  assertEq(decideDue(st, 8 * H), 1);
+  const q = openQuestions(st);
+  assertEq(q.length, 0);
+  const e = st.s.events[st.s.events.length - 1];
+  assert(e.text.includes("fix/pool (nobody answered in time: your recommendation)"));
+  ask(st, "lead", "Anything else?", [], 0, 0, 1);
+  answer(st, "operator", 2, 0, "Yes: rebase on main first", 2);
+  assert(st.s.events[st.s.events.length - 1].text.includes("Yes: rebase on main first"));
+}
+
+export function test_ask_checks() {
+  const st = new Store(emptyState());
+  let bad = "";
+  try {
+    ask(st, "x", "q?", [optionOf("a")], 0, H, 0);
+  } catch (e) {
+    bad = e.message;
+  }
+  assert(bad.includes("needs a recommendation"));
+  try {
+    ask(st, "x", "q?", [optionOf("a")], 3, 0, 0);
+  } catch (e) {
+    bad = e.message;
+  }
+  assert(bad.includes("1 to 1"));
+  assertEq(durationMs("8h"), 8 * H);
+  assertEq(durationMs("30m"), 1800000);
+  assertEq(durationMs("1d"), 24 * H);
+  assertEq(durationMs("soon"), 0);
+  // Sessions crew starts can't use Claude Code's own picker (nobody answers it headless).
+  assert(claudeArgs("bypassPermissions", "", "").join(" ").includes("--disallowedTools AskUserQuestion"));
+}
+
+export function test_spoken_durations() {
+  assertEq(spoken(600000), "10m");
+  assertEq(spoken(8 * H), "8h");
+  assertEq(spoken(90 * 60000), "1h 30m");
+  assertEq(spoken(30 * H), "1d 6h");
+}
+
+// The common case: a worker's question goes to its coordinator first (no alert, no person); the
+// coordinator answers it, or passes it on with what it knows, and then the person's answer goes to
+// the worker and to the coordinator. One the coordinator doesn't get to goes on by itself.
+export function test_coordinator_decides_first() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const c = spawnSession(st, OPERATOR, "mac", null, "", "/maintain", "", "", "", 0, "", false, "coordinator");
+  const w = spawnSession(st, c.agent, "mac", null, "", "work", "", "", "worker", 1);
+  // The coordinator's own question goes to a person.
+  const qc = ask(st, c.agent, "Release today?", [optionOf("Yes"), optionOf("No")], 1, 0, 2);
+  assertEq(qc.to ?? "", "");
+  assertEq(st.s.events[st.s.events.length - 1].to ?? "", OPERATOR);
+  // The worker's goes to the coordinator: no alert for it.
+  const q = ask(st, w.agent, "Rebase or merge main?", [optionOf("Rebase"), optionOf("Merge")], 1, 0, 3);
+  assertEq(q.to ?? "", c.agent);
+  assertEq(st.s.events[st.s.events.length - 1].to ?? "", c.agent);
+  assert(!conditions(st, 4).some((x) => x.key === `question:q${q.id}`));
+  assertEq(forPerson(st).length, 1);
+  // The coordinator knows: it answers, the worker hears it.
+  answer(st, c.agent, q.id, 1, "", 5);
+  assertEq(st.s.events[st.s.events.length - 1].to ?? "", w.agent);
+  // Another one it can't decide: passed on with a note; the person's answer reaches both.
+  const q2 = ask(st, w.agent, "Drop Python 3.9?", [optionOf("Drop it"), optionOf("Keep it")], 2, 0, 6);
+  escalate(st, c.agent, q2.id, "Users on 3.9 exist; your call.", 7);
+  assertEq(q2.to ?? "", "");
+  assert(q2.question.includes(`${c.agent}: Users on 3.9 exist; your call.`));
+  assert(conditions(st, 8).some((x) => x.key === `question:q${q2.id}` && x.title.includes(`via ${c.agent}`)));
+  answer(st, OPERATOR, q2.id, 2, "", 9);
+  const tail = st.s.events.slice(st.s.events.length - 2).map((e) => `${e.kind}:${e.to ?? ""}`).join(",");
+  assertEq(tail, `answer:${w.agent},answer:${c.agent}`);
+  // One the coordinator doesn't get to: on to a person after 30 minutes.
+  const q3 = ask(st, w.agent, "Name?", [optionOf("a"), optionOf("b")], 1, 0, 10);
+  decideDue(st, 10 + 29 * 60000);
+  assertEq(q3.to ?? "", c.agent);
+  decideDue(st, 10 + 30 * 60000);
+  assertEq(q3.to ?? "", "");
+  assert(q3.question.includes("didn't answer in 30m"));
+  // --person goes straight to a person.
+  assertEq(ask(st, w.agent, "Urgent?", [optionOf("x")], 1, 0, 11, true).to ?? "", "");
+}
+
+// A coordinator started by another session (or the CLI) still asks a person, not its starter.
+export function test_coordinator_asks_a_person_whoever_started_it() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const c = spawnSession(st, "mac-test", "mac", null, "", "/crew lead", "", "", "", 0, "", false, "coordinator");
+  assertEq(ask(st, c.agent, "Which one?", [optionOf("a"), optionOf("b")], 1, 0, 1).to ?? "", "");
+}
