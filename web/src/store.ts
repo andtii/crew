@@ -17,8 +17,7 @@ import {
     type Alert,
     type HandoffRecord,
     type LoginRecord,
-    type PrRow,
-} from './api';
+    type PrRow, type CoordinatorSetup, type Memory } from './api';
 
 export type View = 'overview' | 'sessions' | 'tasks' | 'prs' | 'fleet';
 export const VIEWS: View[] = ['overview', 'sessions', 'tasks', 'prs', 'fleet'];
@@ -39,6 +38,8 @@ export const st = signal({
     prs: [] as PrRow[],
     prsSyncedAt: 0,
     prsSyncNote: '',
+    coordinatorSetup: null as CoordinatorSetup | null,
+    memories: [] as Memory[],
     notify: false, // browser notifications for new alerts
     publicUrl: '',
 });
@@ -209,6 +210,8 @@ export async function refresh() {
     st.prs = s.prs ?? [];
     st.prsSyncedAt = s.prsSyncedAt ?? 0;
     st.prsSyncNote = s.prsSyncNote ?? '';
+    st.coordinatorSetup = s.coordinatorSetup ?? null;
+    st.memories = s.memories ?? [];
     st.publicUrl = s.publicUrl ?? '';
     return s.last;
 }
@@ -375,6 +378,74 @@ export function pickSession(id: string, keep = false) {
     ui.spawning = false;
     tr.$set({ id: '', lines: [], last: 0 });
     follow();
+}
+
+// ---------- the coordinator ----------
+
+// The live coordinator: the newest session with the role that isn't on its way out.
+export const coordinator = computed(() => {
+    const live = st.sessions.filter((s) => s.role === 'coordinator' && !ended(s) && s.status !== 'stopping');
+    return live.length > 0 ? live[live.length - 1] : null;
+});
+
+// The start form, filled from how the last one was started.
+export const co = signal({ open: false, on: '', dir: '', profile: 'any', prompt: '', tags: 'maintainer,github', busy: false });
+
+export function openCoordinatorForm() {
+    const s = st.coordinatorSetup;
+    co.on = s?.runner ?? liveRunners.value[0]?.name ?? '';
+    co.dir = s?.dir ?? '';
+    co.profile = s?.profile || 'any';
+    co.prompt = s?.prompt ?? '/maintain';
+    co.tags = (s?.tags ?? ['maintainer', 'github']).join(',');
+    co.open = true;
+}
+
+export async function startCoordinator(ev?: Event) {
+    ev?.preventDefault();
+    if (co.busy) return;
+    co.busy = true;
+    try {
+        const s = await rpc<Session>('spawn', {
+            on: co.on, dir: co.dir, profile: co.profile, text: co.prompt, title: 'coordinator',
+            role: 'coordinator', tags: co.tags.split(',').map((t) => t.trim()).filter((t) => t !== ''), force: true,
+        });
+        co.open = false;
+        st.error = '';
+        await refresh();
+        go('sessions', s.id);
+    } catch (e) {
+        st.error = (e as Error).message;
+    } finally {
+        co.busy = false;
+    }
+}
+
+// Start the coordinator again exactly as last time, in one click.
+export async function restartCoordinator() {
+    openCoordinatorForm();
+    await startCoordinator();
+}
+
+// ---------- memories ----------
+
+export const MEMORY_NAMES = ['coordinator', 'crew'];
+export const mem = signal({ editing: '', text: '', busy: false });
+
+export function editMemory(name: string) {
+    mem.editing = name;
+    mem.text = st.memories.find((m) => m.name === name)?.text ?? '';
+}
+
+export async function saveMemory(ev?: Event) {
+    ev?.preventDefault();
+    if (!mem.editing || mem.busy) return;
+    mem.busy = true;
+    if (await act('memory-set', { title: mem.editing, text: mem.text })) {
+        mem.editing = '';
+        await refresh();
+    }
+    mem.busy = false;
 }
 
 export async function spawnSession(ev: Event) {

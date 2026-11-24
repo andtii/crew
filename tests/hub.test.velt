@@ -62,21 +62,63 @@ function scratch(name: string): string {
   return d;
 }
 
+function stateText(nextTask: i64): string {
+  const st = emptyState();
+  st.nextTask = nextTask;
+  return JSON.stringify(st);
+}
+
 // A save that fails (here its temporary file can't be written) reports why, never throws, and
-// leaves the last good state in place; the next save that can write replaces it.
+// leaves the last good state in place; the next save that can write replaces it. Each good save
+// keeps the one before it as <path>.prev.
 export async function test_failed_save_keeps_the_last_state() {
   const d = scratch("save");
   const path = `${d}/hub.json`;
-  assertEq(await save(path, "one"), "");
-  assertEq(readFileSync(path), "one");
+  assertEq(await save(path, stateText(1)), "");
+  assertEq(readFileSync(path), stateText(1));
   mkdirSync(`${path}.tmp/blocker`, { recursive: true });
-  const why = await save(path, "two");
+  const why = await save(path, stateText(2));
   assertEq(why !== "", true);
-  assertEq(readFileSync(path), "one");
+  assertEq(readFileSync(path), stateText(1));
   removeSync(`${path}.tmp`, { recursive: true });
-  assertEq(await save(path, "three"), "");
-  assertEq(readFileSync(path), "three");
+  assertEq(await save(path, stateText(3)), "");
+  assertEq(readFileSync(path), stateText(3));
+  assertEq(readFileSync(`${path}.prev`), stateText(1));
   assertEq(existsSync(`${path}.tmp`), false);
+}
+
+// A state that doesn't read back (damaged text) is never written over the good one.
+export async function test_unreadable_save_is_refused() {
+  const d = scratch("badsave");
+  const path = `${d}/hub.json`;
+  assertEq(await save(path, stateText(4)), "");
+  const why = await save(path, `{"agents":[`);
+  assert(why.includes("did not read back"));
+  assertEq(readFileSync(path), stateText(4));
+  assertEq(existsSync(`${path}.tmp`), false);
+}
+
+// At start, an unreadable state file is moved aside (never overwritten) and the previous good
+// copy is used.
+export async function test_unreadable_state_falls_back_to_prev() {
+  const d = scratch("load");
+  const path = `${d}/hub.json`;
+  const good = emptyState();
+  good.nextTask = 42;
+  writeFileSync(`${path}.prev`, JSON.stringify(good));
+  writeFileSync(path, "{ not json");
+  const server = await startHub(0, path, "", "", "", "", `${d}/hub.log`);
+  const port = server.port;
+  const res = await fetch(`http://127.0.0.1:${port}/rpc`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: `{"op":"post","as":"a","title":"t"}`,
+  });
+  assert((await res.text()).includes(`"id":42`));
+  server.close();
+  const log = readFileSync(`${d}/hub.log`);
+  assert(log.includes("moved to"));
+  assert(log.includes("state taken from"));
 }
 
 type Snap = { polls: i64; last: i64 };

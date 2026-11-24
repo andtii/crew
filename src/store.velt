@@ -133,7 +133,16 @@ export type Command = {
   agent: string; // the crew name the session joins as
   by: string; // who spawned it
   images?: ImageIn[]; // pasted into the message (say, or a start that resumes)
+  tags?: string[]; // a start: the tags the session joins with
+  system?: string; // a start: what goes into its system prompt (its memories)
 };
+
+// A memory: a document the hub keeps for sessions to know across sessions, editable by them and
+// on the dashboard. "coordinator" goes to every coordinator, "crew" to every session crew starts.
+export type Memory = { name: string; text: string; updated: i64; by: string };
+
+// How the last coordinator was started, so the dashboard starts the next one the same way.
+export type CoordinatorSetup = { runner: string; dir: string; profile: string; prompt: string; tags: string[] };
 
 // A Claude Code session a runner started for the crew.
 export type Session = {
@@ -158,6 +167,8 @@ export type Session = {
   lines: Line[];
   nextLine: i64;
   continues?: string; // the session (or agent) it took over from
+  role?: string; // "coordinator": the one session the crew's work runs through
+  tags?: string[]; // given to it when it joins (a coordinator: maintainer, github)
   relievedAt?: i64; // when it was asked to wind down and hand over
 };
 
@@ -233,6 +244,8 @@ export type State = {
   nextHandoff?: i64;
   logins?: LoginRecord[];
   nextLogin?: i64;
+  coordinator?: CoordinatorSetup;
+  memories?: Memory[];
   prs?: PrState[];
   prsSyncedAt?: i64; // the last full read from GitHub (ms)
   prsSyncNote?: string; // how it went ("" = fine)

@@ -60,7 +60,9 @@ export function Sessions() {
                 {depth > 0 && <span class="elbow" aria-hidden="true" />}
                 <span class="sid mono">{s.id}</span>
                 <span class="grow">
-                    <span class="sess-title">{s.title || '(untitled)'}</span>
+                    <span class="sess-title">
+                        {s.role === 'coordinator' && <span class="pill coord">coordinator</span>} {s.title || '(untitled)'}
+                    </span>
                     <span class="sess-meta">
                         <span class={`chip st-${s.status}`}>{s.status}</span>
                         {s.profile && <span>{s.profile}</span>}

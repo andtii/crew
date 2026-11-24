@@ -154,7 +154,15 @@ export type Session = {
     nextLine: number;
     continues?: string;
     relievedAt?: number;
+    role?: string; // 'coordinator'
+    tags?: string[];
 };
+
+// How the last coordinator was started (the dashboard starts the next one the same way).
+export type CoordinatorSetup = { runner: string; dir: string; profile: string; prompt: string; tags: string[] };
+
+// A memory the hub keeps: "coordinator" goes to every coordinator, "crew" to every session.
+export type Memory = { name: string; text: string; updated: number; by: string };
 
 export const MODES = ['auto', 'acceptEdits', 'plan', 'default', 'dontAsk', 'bypassPermissions'];
 
@@ -176,6 +184,8 @@ export type Snapshot = {
     handoffs: HandoffRecord[];
     publicUrl: string;
     prs?: PrRow[];
+    coordinatorSetup?: CoordinatorSetup | null;
+    memories?: Memory[];
     prsSyncedAt?: number;
     prsSyncNote?: string;
 };

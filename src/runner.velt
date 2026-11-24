@@ -6,7 +6,7 @@ import { spawn as spawnChild, exec, ChildProcess } from "velt/process/child";
 import { platform, hostname } from "velt/os";
 import { realpathSync, statSync, existsSync, mkdirSync, writeFileSync } from "velt/fs";
 import { delay } from "velt/time";
-import { call, hubUrl, slug } from "./client";
+import { call, hubUrl, slug, setting } from "./client";
 import { Command, ProfileInfo, UsageWindow } from "./store";
 import { sample, CpuTicks } from "./machine";
 import { timeout } from "velt/task";
@@ -299,12 +299,25 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, no
   for (const a of exe.pre) {
     args.push(a);
   }
-  for (const a of claudeArgs(c.mode, c.model, c.resume)) {
+  // crew's intro and the memories go into the system prompt (every start, also a resume: the
+  // memories may have changed); the first message is exactly what was asked.
+  const system = `${intro(c, o.name)}${c.system ?? ""}`.trim();
+  for (const a of claudeArgs(c.mode, c.model, c.resume, system)) {
     args.push(a);
   }
   const env = new Map<string, string>();
   env.set("CREW_NAME", c.agent);
   env.set("CREW_AS", c.agent);
+  // Tags it joins with: the machine's, plus the session's own (a coordinator: maintainer, github).
+  const own = setting("CREW_TAGS").split(",").map((t) => t.trim()).filter((t) => t !== "");
+  for (const t of c.tags ?? []) {
+    if (!own.includes(t)) {
+      own.push(t);
+    }
+  }
+  if (own.length > 0) {
+    env.set("CREW_TAGS", own.join(","));
+  }
   env.set("CREW_SESSION", c.session);
   env.set("CREW_SPAWNED_BY", c.by);
   env.set("CREW_HUB", hub);
@@ -336,7 +349,7 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, no
   const tail = shared(new Mutex<string[]>([]));
   spawn(pumpErr(ch, tail.clone()));
   spawn(pump(o.name, o.log, c.session, ch, procs.clone(), tail.clone()));
-  const text = c.resume === "" ? `${intro(c, o.name)}${c.text}` : c.text;
+  const text = c.text;
   const images = c.images ?? [];
   if (c.text.trim() !== "" || images.length > 0) {
     try {
