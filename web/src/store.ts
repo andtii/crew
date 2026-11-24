@@ -58,7 +58,85 @@ export const ui = signal({
 
 export const tr = signal({ id: '', lines: [] as Line[], last: 0 });
 export const sp = signal({ on: '', dir: '', mode: '', model: '', profile: '', prompt: '' });
-export const talk = signal({ text: '' });
+// The message box: its text, and images pasted or dropped into it (sent with the next message).
+export type Pasted = { mediaType: string; data: string; preview: string };
+export const talk = signal({ text: '', images: [] as Pasted[], busy: false });
+
+// An image as Claude should get it: at most 1568 px on its long edge (what it reads at full
+// detail) and under the API's 5 MB; larger ones are scaled down (PNG stays PNG while it fits).
+async function prepare(file: Blob): Promise<Pasted> {
+    const url = URL.createObjectURL(file);
+    try {
+        const img = new Image();
+        img.src = url;
+        await img.decode();
+        const max = 1568;
+        const scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+        const keep = scale === 1 && file.size < 3_500_000 && ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(file.type);
+        let dataUrl: string;
+        if (keep) {
+            dataUrl = await new Promise<string>((ok, bad) => {
+                const r = new FileReader();
+                r.onload = () => ok(r.result as string);
+                r.onerror = () => bad(r.error);
+                r.readAsDataURL(file);
+            });
+        } else {
+            const c = document.createElement('canvas');
+            c.width = Math.round(img.naturalWidth * scale);
+            c.height = Math.round(img.naturalHeight * scale);
+            c.getContext('2d')?.drawImage(img, 0, 0, c.width, c.height);
+            dataUrl = c.toDataURL('image/png');
+            if (dataUrl.length > 3_500_000) dataUrl = c.toDataURL('image/jpeg', 0.85);
+        }
+        const comma = dataUrl.indexOf(',');
+        const mediaType = dataUrl.slice(5, dataUrl.indexOf(';'));
+        return { mediaType, data: dataUrl.slice(comma + 1), preview: dataUrl };
+    } finally {
+        URL.revokeObjectURL(url);
+    }
+}
+
+export async function addImages(files: Blob[]) {
+    const pics = files.filter((f) => f.type.startsWith('image/'));
+    if (pics.length === 0) return false;
+    for (const f of pics) {
+        if (talk.images.length >= 6) {
+            st.error = 'at most 6 images in one message';
+            break;
+        }
+        try {
+            talk.images = [...talk.images, await prepare(f)];
+        } catch (e) {
+            st.error = `cannot read that image: ${(e as Error).message}`;
+        }
+    }
+    return true;
+}
+
+export function dropImage(i: number) {
+    talk.images = talk.images.filter((_, k) => k !== i);
+}
+
+// Paste: images on the clipboard go into the message; text pastes as usual.
+export async function onPaste(ev: ClipboardEvent) {
+    const files = Array.from(ev.clipboardData?.items ?? [])
+        .filter((it) => it.kind === 'file')
+        .map((it) => it.getAsFile())
+        .filter((f): f is File => f != null);
+    if (files.some((f) => f.type.startsWith('image/'))) {
+        ev.preventDefault();
+        await addImages(files);
+    }
+}
+
+export async function onDrop(ev: DragEvent) {
+    const files = Array.from(ev.dataTransfer?.files ?? []);
+    if (files.some((f) => f.type.startsWith('image/'))) {
+        ev.preventDefault();
+        await addImages(files);
+    }
+}
 export const form = signal({ title: '', body: '', to: '', os: '', tags: '' });
 export const msg = signal({ to: 'all', text: '' });
 // Signing a profile in again from here: the runner gets a link without opening a browser,
@@ -242,6 +320,29 @@ export async function send(ev: Event) {
 
 // ---------- sessions ----------
 
+// Follow the end of the transcript: where you were at (or near) the bottom, new lines keep you
+// there; scrolled up to read, you stay put. The transcript scrolls in its own box on wide screens
+// and with the page on phones, so both are checked.
+function atBottom(): { box: boolean; page: boolean } {
+    const near = (gap: number) => gap < 80;
+    const el = document.querySelector('.transcript') as HTMLElement | null;
+    const doc = document.documentElement;
+    return {
+        box: el != null && near(el.scrollHeight - el.scrollTop - el.clientHeight),
+        page: near(doc.scrollHeight - window.scrollY - window.innerHeight),
+    };
+}
+
+export function toBottom(was: { box: boolean; page: boolean } = { box: true, page: true }) {
+    requestAnimationFrame(() => {
+        const el = document.querySelector('.transcript') as HTMLElement | null;
+        if (el == null) return;
+        const ownScroll = el.scrollHeight > el.clientHeight + 1;
+        if (ownScroll && was.box) el.scrollTop = el.scrollHeight;
+        if (!ownScroll && was.page) window.scrollTo(0, document.documentElement.scrollHeight);
+    });
+}
+
 // The selected session's transcript: new lines every 1.5 s while it runs.
 export async function follow() {
     const id = ui.session;
@@ -251,8 +352,11 @@ export async function follow() {
         const s = await rpc<Session>('session', { session: id, since: tr.last });
         if (tr.id !== id) return;
         if (s.lines.length > 0) {
+            const first = tr.lines.length === 0;
+            const was = atBottom();
             tr.lines = [...tr.lines, ...s.lines].slice(-400);
             tr.last = s.lines[s.lines.length - 1].n;
+            toBottom(first ? { box: true, page: true } : was);
         }
     } catch (e) {
         st.error = (e as Error).message;
@@ -289,9 +393,16 @@ export async function spawnSession(ev: Event) {
 
 export async function sayToSession(ev: Event) {
     ev.preventDefault();
-    if (!talk.text.trim() || !ui.session) return;
-    if (await act('say', { session: ui.session, text: talk.text })) talk.text = '';
-    follow();
+    if ((!talk.text.trim() && talk.images.length === 0) || !ui.session || talk.busy) return;
+    talk.busy = true;
+    const images = talk.images.map((im) => ({ mediaType: im.mediaType, data: im.data }));
+    if (await act('say', { session: ui.session, text: talk.text, images })) {
+        talk.text = '';
+        talk.images = [];
+    }
+    talk.busy = false;
+    await follow();
+    toBottom();
 }
 
 // ---------- profiles ----------

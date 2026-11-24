@@ -337,9 +337,10 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, no
   spawn(pumpErr(ch, tail.clone()));
   spawn(pump(o.name, o.log, c.session, ch, procs.clone(), tail.clone()));
   const text = c.resume === "" ? `${intro(c, o.name)}${c.text}` : c.text;
-  if (c.text.trim() !== "") {
+  const images = c.images ?? [];
+  if (c.text.trim() !== "" || images.length > 0) {
     try {
-      await ch.write(userFrame(text));
+      await ch.write(userFrame(text, images));
     } catch (e) {
       // it died at once; pump reports how
     }
@@ -517,7 +518,7 @@ async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now:
   const child = found;
   try {
     if (c.kind === "say") {
-      await child.write(userFrame(c.text));
+      await child.write(userFrame(c.text, c.images ?? []));
       await report(o.name, c.session, [], "working", "", -1.0, "", "");
     } else if (c.kind === "interrupt") {
       await child.write(interruptFrame(`crew-${c.n}`));

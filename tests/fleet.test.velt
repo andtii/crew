@@ -1,6 +1,6 @@
 import { emptyState, Store, Session, ProfileInfo } from "../src/store";
 import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin } from "../src/fleet";
-import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, usageRequestFrame, parseUsageAnswer } from "../src/claude";
+import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, usageRequestFrame, parseUsageAnswer, checkImages } from "../src/claude";
 import { readFileSync } from "velt/fs";
 import { quickUrl, tunnelArgs } from "../src/tunnel";
 import { sessionPath, loginUrl } from "../src/runner";
@@ -568,4 +568,38 @@ export function test_any_counts_the_account_beyond_on() {
   const a = spawnSession(st, "lead", "box", null, "", "one", "", "", "", 0, "andy-box");
   report(st, "box", a.id, [], "working", "", -1.0, "", "", 1);
   assertEq(spawnSession(st, "lead", "mac", null, "", "two", "", "", "", 2, "any").profile ?? "", "c3");
+}
+
+// Images pasted into a message: Claude gets content blocks (images, then the text), the runner a
+// say command carrying them, the transcript a note of how many; wrong types and too many are refused.
+export function test_say_with_images() {
+  const png = { mediaType: "image/png", data: "iVBORw0KGgo=" };
+  const f = JsonValue.parse(userFrame("what is this?", [png]));
+  const content = f.get("message")?.get("content");
+  assertEq(content?.len() ?? 0, 2);
+  assertEq(content?.at(0)?.get("type")?.asString() ?? "", "image");
+  assertEq(content?.at(0)?.get("source")?.get("media_type")?.asString() ?? "", "image/png");
+  assertEq(content?.at(0)?.get("source")?.get("data")?.asString() ?? "", "iVBORw0KGgo=");
+  assertEq(content?.at(1)?.get("text")?.asString() ?? "", "what is this?");
+  assertEq(JsonValue.parse(userFrame("hi")).get("message")?.get("content")?.asString() ?? "", "hi");
+  assertEq(JsonValue.parse(userFrame("", [png])).get("message")?.get("content")?.len() ?? 0, 1);
+
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const s = spawnSession(st, "lead", "mac", null, "", "go", "", "", "", 0);
+  takeCommands(st, "mac");
+  report(st, "mac", s.id, [], "idle", "c1", 0.1, "", "", 1);
+  say(st, "lead", s.id, "look", 2, [png, png]);
+  const c = takeCommands(st, "mac");
+  assertEq(`${c[0].kind}:${(c[0].images ?? []).length}`, "say:2");
+  assertEq(st.sessions[0].lines[st.sessions[0].lines.length - 1].text, "look\n\n(2 images)");
+  say(st, "lead", s.id, "", 3, [png]);
+  let refused = "";
+  try {
+    say(st, "lead", s.id, "x", 4, [{ mediaType: "image/svg+xml", data: "PHN2Zz4=" }]);
+  } catch (e) {
+    refused = e.message;
+  }
+  assert(refused.includes("not an image Claude reads"));
+  assertEq(checkImages([{ mediaType: "image/png", data: "not base64!" }]), "an image is not base64");
 }

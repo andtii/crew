@@ -15,6 +15,7 @@ import { cloudScript, extraCa } from "./cloud";
 import { platform, arch } from "velt/os";
 import { evaluate, worthPushing, push, ack, Notice } from "./alerts";
 import { setting } from "./client";
+import { ImageIn } from "./claude";
 import { exec } from "velt/process/child";
 import { ledgerEvent, prRows, markPr, parseSyncPage, mergeSync, dueText, SYNC_QUERY } from "./prs";
 import { PrState } from "./store";
@@ -63,6 +64,7 @@ export type Rpc = {
   link?: string;
   url?: string;
   due?: bool;
+  images?: ImageIn[];
 };
 
 type Reply = { status: number; body: string };
@@ -235,7 +237,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
     case "session":
       return ok(linesSince(session(st, need(r.session, "session")), r.since ?? 0));
     case "say":
-      return ok(summary(sayTo(st, need(r.as, "name"), need(r.session, "session"), r.text ?? "", now)));
+      return ok(summary(sayTo(st, need(r.as, "name"), need(r.session, "session"), r.text ?? "", now, r.images ?? [])));
     case "interrupt":
       return ok(summary(interrupt(st, need(r.as, "name"), need(r.session, "session"), now)));
     case "stop":
@@ -388,7 +390,8 @@ export async function startHub(port: number, dataPath: string, token: string, gh
   const initial = new Store(load(dataPath, logPath));
   initial.noAutoHandoff = setting("CREW_AUTO_HANDOFF") === "0";
   const store = shared(new Mutex<Store>(initial));
-  const server = await serve({ port, host: "0.0.0.0" }, async (req: Request): Promise<Response> => {
+  // Bodies up to 24 MB: a message with pasted images (each at most 5 MB as base64).
+  const server = await serve({ port, host: "0.0.0.0", maxBodySize: 25165824 }, async (req: Request): Promise<Response> => {
     const path = new URL(req.url).pathname;
     if (path === "/health") {
       return new Response("crew ok\n");
