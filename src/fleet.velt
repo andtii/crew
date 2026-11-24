@@ -2,10 +2,10 @@
 // sessions when an agent or the operator asks (`crew spawn`), and passes on what they say. Pure
 // and synchronous like the rest of the Store, so tests drive it directly.
 
-import { Store, Runner, Session, Command, Line, CrewError, OPERATOR, ProfileInfo, UsageWindow, Task } from "./store";
+import { Store, Runner, Session, Command, Line, CrewError, OPERATOR, ProfileInfo, UsageWindow, Task, Agent, LoginRecord } from "./store";
 
-// Claude Code's permission modes a session can run in. bypassPermissions only on a runner
-// started with --allow-bypass.
+// Claude Code's permission modes a session can run in. bypassPermissions (the default) only on
+// a runner that allows it: every runner does unless started with --no-bypass.
 export function modes(): string[] {
   return ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"];
 }
@@ -80,7 +80,7 @@ export function runnerJoin(st: Store, name: string, host: string, os: string, ro
   for (const p of info) {
     const was = known.find((k) => k.name === p.name);
     merged.push({
-      name: p.name, note: p.note, account: p.account, loggedIn: p.loggedIn,
+      name: p.name, note: p.note, account: p.account, loggedIn: p.loggedIn, loginExpires: p.loginExpires ?? 0,
       limitedUntil: was != null ? was.limitedUntil : 0, limit: was != null ? was.limit : "",
       usage: was != null ? (was.usage ?? []) : [], usageAt: was != null ? (was.usageAt ?? 0) : 0,
       plan: was != null ? (was.plan ?? "") : "", usageNote: was != null ? (was.usageNote ?? "") : "",
@@ -158,6 +158,7 @@ export type ProfileRow = {
   plan: string; // pro, max, team, ... when Claude Code says
   usageNote: string; // why there are no numbers, when so
   room: i64; // about how many more sessions its machine fits (-1 unknown)
+  loginExpires: i64; // ms, when its login runs out; 0 = unknown
 };
 
 // How many more sessions runner `r`'s machine fits, from a sample under two minutes old; -1 unknown.
@@ -292,10 +293,9 @@ export function probeUsage(st: Store, on: string | null, now: i64): i64 {
     if ((on != null && r.name !== on) || now - r.lastSeen >= RUNNER_LIVE_MS) {
       continue;
     }
+    // Every profile: the runner asks Claude Code whether it is signed in before it asks for
+    // usage, so one signed in (or out) since shows up.
     for (const p of r.profileInfo ?? []) {
-      if (!p.loggedIn) {
-        continue;
-      }
       const c = st.s.nextCommand ?? 1;
       st.s.nextCommand = c + 1;
       st.commands.push({
@@ -341,7 +341,7 @@ export function profileRows(st: Store, now: i64): ProfileRow[] {
         account: p.account, state: stateOf(r, p, now), limitedUntil: p.limitedUntil, limit: p.limit,
         running: runningOn(st, r.name, p.name), usage: p.usage ?? [], usageAt: p.usageAt ?? 0,
         used: usedOf(p.usage ?? [], now), plan: p.plan ?? "", usageNote: p.usageNote ?? "",
-        room: roomOf(r, now),
+        room: roomOf(r, now), loginExpires: p.loginExpires ?? 0,
       });
     }
   }
@@ -359,13 +359,17 @@ function load(p: ProfileRow): f64 {
 }
 
 // For `--profile any`: the ready profile with the most usage left (and fewest sessions), on the
-// runners that --on and --os allow.
-function pickAny(st: Store, on: string | null, os: string | null, now: i64, avoid: string = ""): ProfileRow {
+// runners that --on and --os allow. A full machine is skipped unless `force`, and even then one
+// with room comes first; a profile that is limited or logged out is never picked.
+export function pickAny(st: Store, on: string | null, os: string | null, now: i64, avoid: string = "", force: bool = false): ProfileRow {
   const rows = profileRows(st, now).filter((p) => (on == null || p.runner === on) && (os == null || p.os === os) && `${p.runner}/${p.name}` !== avoid);
-  // Ready, on a machine with room (or not known to be full).
-  const ready = rows.filter((p) => p.state === "ready" && p.room !== 0);
+  // Ready, on a machine with room (or not known to be full); with force, full ones too.
+  let ready = rows.filter((p) => p.state === "ready" && p.room !== 0);
+  if (ready.length === 0 && force) {
+    ready = rows.filter((p) => p.state === "ready");
+  }
   if (ready.length === 0) {
-    const why = rows.length === 0 ? "no runner offers a profile" : rows.map((p) => `${p.runner}/${p.name} ${p.state === "ready" && p.room === 0 ? "machine full" : p.state}${p.state === "limited" ? ` until ${untilText(p.limitedUntil)}` : ""}`).join(", ");
+    const why = rows.length === 0 ? "no runner offers a profile" : rows.map((p) => `${p.runner}/${p.name} ${p.state === "ready" && p.room === 0 ? "ready, machine full (--force uses it)" : p.state}${p.state === "limited" ? ` until ${untilText(p.limitedUntil)}` : ""}`).join(", ");
     throw new CrewError(409, `no profile is ready (${why})`);
   }
   let best = ready[0];
@@ -399,7 +403,7 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
   let profile = asked;
   let target = on;
   if (asked === "any") {
-    const pick = pickAny(st, on, os, now);
+    const pick = pickAny(st, on, os, now, "", force);
     profile = pick.name;
     target = pick.runner;
   }
@@ -421,12 +425,14 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
   if (pi != null && pi.limitedUntil > now) {
     throw new CrewError(409, `profile ${profile} on ${r.name} is at its usage limit until ${untilText(pi.limitedUntil)} (${pi.limit}); crew profiles lists others, or use --profile any`);
   }
-  const m = mode === "" ? "auto" : mode;
+  // No mode asked: bypassPermissions where the runner allows it (a headless session has nobody to
+  // approve a tool, so anything stricter stalls on its first command), else auto.
+  const m = mode === "" ? (r.bypass ? "bypassPermissions" : "auto") : mode;
   if (!modes().includes(m)) {
     throw new CrewError(400, `unknown mode ${m} (${modes().join(", ")})`);
   }
   if (m === "bypassPermissions" && !r.bypass) {
-    throw new CrewError(403, `runner ${r.name} doesn't allow bypassPermissions (start it with --allow-bypass)`);
+    throw new CrewError(403, `runner ${r.name} doesn't allow bypassPermissions (it was started with --no-bypass)`);
   }
   const n = st.s.nextSession ?? 1;
   st.s.nextSession = n + 1;
@@ -669,6 +675,9 @@ export function report(st: Store, runnerName: string, id: string, lines: LineIn[
   let limit = "";
   for (const l of lines) {
     addLine(s, now, l.kind, l.text);
+    if (l.kind === "tool") {
+      s.steps = (s.steps ?? 0) + 1;
+    }
     if (l.kind === "limit") {
       limit = l.text;
     }
@@ -739,7 +748,7 @@ export function summary(s: Session): Session {
   return {
     id: s.id, runner: s.runner, os: s.os, dir: s.dir, by: s.by, title: s.title, mode: s.mode,
     model: s.model, profile: s.profile, agent: s.agent, status: s.status, claudeId: s.claudeId, cost: s.cost,
-    turns: s.turns, exit: s.exit, created: s.created, updated: s.updated, lines: [], nextLine: s.nextLine,
+    turns: s.turns, steps: s.steps ?? 0, exit: s.exit, created: s.created, updated: s.updated, lines: [], nextLine: s.nextLine,
     continues: s.continues ?? "", relievedAt: s.relievedAt ?? 0,
   };
 }
@@ -759,4 +768,116 @@ function prune(st: Store): void {
   const drop = st.sessions.length - MAX_SESSIONS;
   const old = st.sessions.filter((s) => ended(s)).slice(0, drop).map((s) => s.id);
   st.setSessions(st.sessions.filter((s) => !old.includes(s.id)));
+}
+
+// `who`: the agents, where a session the crew started and that set no status of its own shows
+// what its runner knows (working/idle and its title), instead of a blank that reads as idle.
+export function whoList(st: Store): Agent[] {
+  const out: Agent[] = [];
+  for (const a of st.s.agents) {
+    const c: Agent = { name: a.name, host: a.host, os: a.os, tags: a.tags.clone(), dir: a.dir, status: a.status, lastSeen: a.lastSeen, profile: a.profile ?? "", link: a.link ?? "" };
+    const s = st.sessions.find((x) => x.agent === a.name && !ended(x));
+    if (s != null) {
+      if (c.status === "") {
+        c.status = `${s.status}: ${s.title}`;
+      }
+      // The runner knows the profile even when the session's own join didn't say it.
+      if ((c.profile ?? "") === "") {
+        c.profile = s.profile ?? "";
+      }
+    }
+    out.push(c);
+  }
+  return out;
+}
+
+// ---- remote sign-in (crew profile login) ----
+
+function pushCommand(st: Store, runnerName: string, kind: string, id: string, profile: string, text: string): void {
+  const c = st.s.nextCommand ?? 1;
+  st.s.nextCommand = c + 1;
+  st.commands.push({ n: c, runner: runnerName, session: id, kind, text, dir: "", mode: "", model: "", resume: "", profile, agent: "", by: "" });
+}
+
+export function getLogin(st: Store, id: string): LoginRecord {
+  const l = (st.s.logins ?? []).find((x) => x.id === id);
+  if (l == null) {
+    throw new CrewError(404, `no sign-in ${id}`);
+  }
+  return l;
+}
+
+// Asks runner `on` to sign profile `profile` in again. The runner answers with the link
+// (loginReport); `by` hears it as LOGIN lines.
+export function startLogin(st: Store, by: string, on: string, profile: string, now: i64): LoginRecord {
+  const r = runner(st, on);
+  if (r == null) {
+    throw new CrewError(404, `no runner ${on} (crew runners lists them)`);
+  }
+  if (now - r.lastSeen >= RUNNER_LIVE_MS) {
+    throw new CrewError(409, `runner ${on} is not running`);
+  }
+  if (!(r.profiles ?? []).includes(profile)) {
+    throw new CrewError(404, `runner ${on} has no profile ${profile} (it has ${(r.profiles ?? []).join(", ")})`);
+  }
+  const all = st.s.logins ?? [];
+  // One sign-in at a time per profile: a new one replaces one still waiting.
+  for (const l of all) {
+    if (l.runner === on && l.profile === profile && (l.status === "starting" || l.status === "open" || l.status === "code")) {
+      l.status = "failed";
+      l.note = "replaced by a newer sign-in";
+      l.updated = now;
+    }
+  }
+  const n = st.s.nextLogin ?? 1;
+  st.s.nextLogin = n + 1;
+  const rec: LoginRecord = { id: `l${n}`, runner: on, profile, by, status: "starting", url: "", note: "", at: now, updated: now };
+  all.push(rec);
+  st.s.logins = all.length > 50 ? all.slice(all.length - 50) : all;
+  pushCommand(st, on, "login", rec.id, profile, "");
+  return rec;
+}
+
+// The code claude.ai showed after signing in: to the runner, which types it into the login.
+export function loginCode(st: Store, id: string, code: string, now: i64): LoginRecord {
+  const l = getLogin(st, id);
+  if (l.status !== "open") {
+    throw new CrewError(409, `sign-in ${id} is ${l.status}${l.status === "starting" ? " (no link yet: wait a moment)" : ""}`);
+  }
+  const c = code.trim();
+  if (c === "") {
+    throw new CrewError(400, "which code? (the one claude.ai shows after you sign in)");
+  }
+  l.status = "code";
+  l.updated = now;
+  pushCommand(st, l.runner, "login-code", id, l.profile, c);
+  return l;
+}
+
+// What the runner says about a sign-in: the link (open), or how it ended (done, failed).
+export function loginReport(st: Store, runnerName: string, id: string, status: string, url: string, note: string, now: i64): LoginRecord {
+  const l = getLogin(st, id);
+  if (l.runner !== runnerName) {
+    throw new CrewError(403, `sign-in ${id} is not ${runnerName}'s`);
+  }
+  if (l.status === "done" || l.status === "failed") {
+    return l;
+  }
+  const what = `${l.runner}/${l.profile}`;
+  if (status === "open" && url !== "") {
+    l.url = url;
+    l.status = "open";
+    st.emit(now, "login.open", runnerName, l.by, 0, `${id} ${what}: open ${url} on any device, sign in, then: crew profile code ${id} <the code it shows>`);
+  } else if (status === "done") {
+    l.status = "done";
+    st.emit(now, "login.done", runnerName, l.by, 0, `${id} ${what} is signed in${note !== "" ? ` (${note})` : ""}`);
+  } else if (status === "failed") {
+    l.status = "failed";
+    st.emit(now, "login.failed", runnerName, l.by, 0, `${id} ${what}: ${note !== "" ? note : "the sign-in did not finish"}`);
+  }
+  if (note !== "") {
+    l.note = note;
+  }
+  l.updated = now;
+  return l;
 }

@@ -1,5 +1,5 @@
 import { defineApp, component, computed } from 'sigx';
-import { rpc, OPERATOR, MODES, ended, type Agent, type Task, type CrewEvent, type Snapshot, type Runner, type Session, type Line, type ProfileRow, type UsageWindow, type Alert, type MachineStats, type HandoffRecord } from './api';
+import { rpc, OPERATOR, MODES, ended, type Agent, type Task, type CrewEvent, type Snapshot, type Runner, type Session, type Line, type ProfileRow, type UsageWindow, type Alert, type MachineStats, type HandoffRecord, type LoginRecord } from './api';
 import './style.css';
 
 // ---------- helpers ----------
@@ -52,7 +52,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         session: '', // session id shown in the transcript pane
     });
     const tr = signal({ id: '', lines: [] as Line[], last: 0 });
-    const sp = signal({ on: '', dir: '', mode: 'auto', model: '', profile: '', prompt: '' });
+    const sp = signal({ on: '', dir: '', mode: '', model: '', profile: '', prompt: '' });
     const talk = signal({ text: '' });
     const clock = signal({ now: Date.now() });
     const form = signal({ title: '', body: '', to: '', os: '', tags: '' });
@@ -209,6 +209,54 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         st.session = st.session === id ? '' : id;
         tr.$set({ id: '', lines: [], last: 0 });
         follow();
+    }
+
+    // Signing a profile in again from here: the runner gets a link without opening a browser,
+    // you open it (any device), sign in, and paste the code claude.ai shows.
+    const lg = signal({ key: '', id: '', url: '', status: '', note: '', code: '' });
+
+    async function pollLogin(id: string, from: string, secs: number) {
+        for (let i = 0; i < secs; i++) {
+            const l = await rpc<LoginRecord>('login', { session: id });
+            lg.status = l.status;
+            lg.url = l.url;
+            lg.note = l.note;
+            if (l.status !== from) return;
+            await new Promise((r) => setTimeout(r, 1000));
+        }
+    }
+
+    async function signIn(p: ProfileRow) {
+        try {
+            const l = await rpc<LoginRecord>('profile-login', { on: p.runner, profile: p.name });
+            lg.key = `${p.runner}/${p.name}`;
+            lg.id = l.id;
+            lg.url = '';
+            lg.status = l.status;
+            lg.note = '';
+            lg.code = '';
+            await pollLogin(l.id, 'starting', 60);
+            st.error = '';
+        } catch (e) {
+            st.error = (e as Error).message;
+        }
+    }
+
+    async function sendCode(ev: Event) {
+        ev.preventDefault();
+        try {
+            await rpc('login-code', { session: lg.id, text: lg.code });
+            await pollLogin(lg.id, 'code', 90);
+            await refresh();
+            st.error = '';
+        } catch (e) {
+            st.error = (e as Error).message;
+        }
+    }
+
+    function expiresSoon(p: ProfileRow): boolean {
+        const at = p.loginExpires ?? 0;
+        return p.state !== 'logged out' && at > 0 && at - now.value < 7 * 86400000;
     }
 
     async function checkUsage() {
@@ -456,6 +504,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                                 <span class="pill">{s.mode}</span>
                                 {s.profile && <span class="pill">{s.profile}</span>}
                                 {s.cost > 0 && <span>${s.cost.toFixed(2)}</span>}
+                                <span class="dim">{s.status === 'working' ? `turn ${s.turns + 1} running` : `${s.turns} turns`} · {s.steps ?? 0} steps</span>
                                 <span class="dim">{ago(s.updated, now.value)}</span>
                             </div>
                         </button>
@@ -471,7 +520,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                     {st.profiles.length > 0 && (
                         <div class="row">
                             <h2>Profiles</h2>
-                            <button class="btn right" onClick={checkUsage} title="One tiny Haiku request per profile">
+                            <button class="btn right" onClick={checkUsage} title="Asks each profile whether it is signed in and how much usage is left (free, no model call)">
                                 Check usage
                             </button>
                         </div>
@@ -492,6 +541,35 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                                             </span>
                                             <div class="dim">{p.account}</div>
                                             <div class="dim">{p.running} running</div>
+                                            {expiresSoon(p) && <div class="dim">login expires in {ago(now.value, p.loginExpires ?? 0)}</div>}
+                                            {(p.state === 'logged out' || expiresSoon(p)) && p.live && lg.key !== `${p.runner}/${p.name}` && (
+                                                <button class="btn" onClick={() => signIn(p)} title="Sign this profile in again from here: no browser opens on the runner">
+                                                    Sign in
+                                                </button>
+                                            )}
+                                            {lg.key === `${p.runner}/${p.name}` && (
+                                                <div class="signin">
+                                                    {lg.status === 'starting' && <div class="dim">asking {p.runner} for a sign-in link…</div>}
+                                                    {lg.status === 'open' && (
+                                                        <form onSubmit={sendCode}>
+                                                            <div>
+                                                                1. <a href={lg.url} target="_blank" rel="noreferrer">Open the sign-in link</a> (any device) and sign in as the account for {p.name}.
+                                                            </div>
+                                                            <div>2. Paste the code claude.ai shows:</div>
+                                                            <input placeholder="code" model={() => lg.code} />
+                                                            <button class="btn" type="submit">Send</button>
+                                                        </form>
+                                                    )}
+                                                    {lg.status === 'code' && <div class="dim">signing in…</div>}
+                                                    {lg.status === 'done' && <div>signed in{lg.note ? ` as ${lg.note}` : ''}</div>}
+                                                    {lg.status === 'failed' && (
+                                                        <div>
+                                                            failed: {lg.note}{' '}
+                                                            <button class="btn" onClick={() => signIn(p)}>Try again</button>
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            )}
                                         </td>
                                         <td class="usage-cell">
                                             {p.usage.length === 0 ? (
@@ -515,8 +593,9 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                                     <option key={r.name} value={r.name}>{r.name} ({OS_LABEL[r.os] ?? r.os})</option>
                                 ))}
                             </select>
-                            <select model={() => sp.mode}>
-                                {MODES.map((m) => (
+                            <select model={() => sp.mode} title="Permission mode">
+                                <option value="">bypassPermissions (default)</option>
+                                {MODES.filter((m) => m !== 'bypassPermissions').map((m) => (
                                     <option key={m} value={m}>{m}</option>
                                 ))}
                             </select>

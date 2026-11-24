@@ -31,10 +31,21 @@ function blockedByMacOs(msg: string): bool {
   return platform() === "darwin" && (msg.includes("os error 65") || msg.includes("No route to host"));
 }
 
+// The token to send, or "" to send none. In a cloud container the egress proxy adds the network
+// secret as x-crew-token, but only to a request that has no such header: sending a stand-in
+// would hide it. "from-network-secret" is the stand-in older setup scripts wrote.
+export function tokenToSend(token: string): string {
+  return token === "from-network-secret" ? "" : token;
+}
+
 async function curl(url: string, body: string | null, token: string, secs: number): Promise<HttpReply> {
   const args = ["-s", "-m", `${secs}`, "-w", "\n%{http_code}"];
   if (body != null) {
-    args.push("-X", "POST", "-H", "content-type: application/json", "-H", `x-crew-token: ${token}`, "--data-binary", "@-");
+    args.push("-X", "POST", "-H", "content-type: application/json");
+    if (tokenToSend(token) !== "") {
+      args.push("-H", `x-crew-token: ${tokenToSend(token)}`);
+    }
+    args.push("--data-binary", "@-");
   }
   args.push(url);
   const r = await exec("curl", args, { input: body ?? "" });
@@ -46,18 +57,37 @@ async function curl(url: string, body: string | null, token: string, secs: numbe
   return { status, text: r.stdout.slice(0, cut) };
 }
 
+// Whether the environment names an HTTP proxy. velt's fetch connects directly, so behind one
+// (a cloud container's egress proxy, which also adds the hub token) crew goes through curl, which
+// uses the proxy and honors NO_PROXY.
+export function proxyIn(get: (name: string) => string): bool {
+  for (const name of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]) {
+    if (get(name) !== "") {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function http(url: string, body: string | null, token: string, secs: number): Promise<HttpReply> {
+  if (!viaCurl && proxyIn((name) => process.env[name] ?? "")) {
+    viaCurl = true;
+  }
   if (!viaCurl) {
     try {
       // A hub that stops answering fails the call after `secs`, as curl's -m does, instead of
       // holding the caller (a `crew watch`) forever.
       const signal = AbortSignal.timeout((secs * 1000) as i64);
       const extra = url.startsWith("https:") ? ca() : "";
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      if (tokenToSend(token) !== "") {
+        headers["x-crew-token"] = tokenToSend(token);
+      }
       const res = body == null
         ? await fetch(url, { signal, ca: extra })
         : await fetch(url, {
           method: "POST",
-          headers: { "content-type": "application/json", "x-crew-token": token },
+          headers,
           body,
           signal,
           ca: extra,

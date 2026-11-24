@@ -1,8 +1,9 @@
 import { emptyState, Store, Session, ProfileInfo } from "../src/store";
-import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve } from "../src/fleet";
+import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin } from "../src/fleet";
 import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, usageRequestFrame, parseUsageAnswer } from "../src/claude";
 import { readFileSync } from "velt/fs";
 import { quickUrl, tunnelArgs } from "../src/tunnel";
+import { sessionPath, loginUrl } from "../src/runner";
 
 function lastKind(st: Store): string {
   return st.s.events[st.s.events.length - 1].kind;
@@ -65,9 +66,15 @@ export function test_only_spawner_or_operator_controls() {
   say(st, "operator", "s1", "hello", 1);
 }
 
-export function test_bypass_needs_a_runner_that_allows_it() {
+// bypassPermissions is the default: a headless session has nobody to approve a tool. A runner
+// started with --no-bypass refuses it and gets auto by default instead.
+export function test_bypass_is_the_default_unless_the_runner_refuses_it() {
   const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  assertEq(spawnSession(st, "lead", "mac", null, "", "hi", "", "", "", 0).mode, "bypassPermissions");
+  assertEq(spawnSession(st, "lead", "mac", null, "", "hi", "acceptEdits", "", "", 0).mode, "acceptEdits");
   runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0);
+  assertEq(spawnSession(st, "lead", "mac", null, "", "hi", "", "", "", 0).mode, "auto");
   let refused = false;
   try {
     spawnSession(st, "lead", "mac", null, "", "hi", "bypassPermissions", "", "", 0);
@@ -75,8 +82,6 @@ export function test_bypass_needs_a_runner_that_allows_it() {
     refused = e.status === 403;
   }
   assert(refused);
-  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
-  assertEq(spawnSession(st, "lead", "mac", null, "", "hi", "bypassPermissions", "", "", 0).mode, "bypassPermissions");
 }
 
 // Several runners: the spawner names one (or an OS that only one has).
@@ -439,4 +444,105 @@ export function test_worker_handoff_and_relieve() {
     refused = e.status === 403;
   }
   assert(refused);
+}
+
+// A full machine: `--profile any` skips it, and with --force takes it (as a named profile with
+// --force already does), but still prefers a machine with room.
+export function test_any_on_a_full_machine_takes_force() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0, [], [info("work", true)]);
+  st.runners[0].machine = { at: 0, cores: 10, load1: 90.0, cpu: 0.9, memTotal: 32, memAvail: 4, diskTotal: 1, diskAvail: 1, sessions: 7, sessionsRss: 0, room: 0, maxSessions: 0 };
+  let refused = "";
+  try {
+    spawnSession(st, "lead", null, null, "", "x", "", "", "", 0, "any");
+  } catch (e) {
+    refused = e.message;
+  }
+  assert(refused.includes("machine full (--force uses it)"));
+  assertEq(spawnSession(st, "lead", null, null, "", "x", "", "", "", 0, "any", true).profile ?? "", "work");
+  runnerJoin(st, "box", "h2", "linux", ["/y"], true, [], 0, [], [info("team", true)]);
+  assertEq(spawnSession(st, "lead", null, null, "", "y", "", "", "", 0, "any", true).runner, "box");
+}
+
+// Sessions a runner starts find the runner's own crew first on PATH.
+export function test_session_path_puts_the_runner_first() {
+  assertEq(sessionPath("/opt/crew/bin/crew", "/usr/bin:/bin", "darwin"), "/opt/crew/bin:/usr/bin:/bin");
+  assertEq(sessionPath("C:\\crew\\crew.exe", "C:\\Windows", "win32"), "C:\\crew;C:\\Windows");
+  assertEq(sessionPath("crew", "/usr/bin", "linux"), "/usr/bin");
+}
+
+// Steps (tool calls) count up while a turn runs; turns only when it ends.
+export function test_steps_move_during_a_turn() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const s = spawnSession(st, "lead", "mac", null, "", "go", "", "", "", 0);
+  report(st, "mac", s.id, [{ kind: "tool", text: "Bash: ls" }, { kind: "assistant", text: "hm" }, { kind: "tool", text: "Read: a" }], "working", "", -1.0, "", "", 1);
+  assertEq(st.sessions[0].steps ?? 0, 2);
+  assertEq(st.sessions[0].turns, 0);
+  report(st, "mac", s.id, [{ kind: "tool", text: "Edit: a" }], "idle", "", 0.3, "", "", 2);
+  assertEq(st.sessions[0].steps ?? 0, 3);
+  assertEq(st.sessions[0].turns, 1);
+}
+
+// who: a session the crew started shows its state and title until it sets a status itself.
+export function test_who_shows_what_a_spawned_session_is_on() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const s = spawnSession(st, "lead", "mac", null, "", "go", "", "", "worker A: count", 0);
+  report(st, "mac", s.id, [], "working", "", -1.0, "", "", 1);
+  st.touch(s.agent, 1);
+  assertEq(whoList(st).find((a) => a.name === s.agent)?.status ?? "", "working: worker A: count");
+  st.touch(s.agent, 2).status = "writing tests";
+  assertEq(whoList(st).find((a) => a.name === s.agent)?.status ?? "", "writing tests");
+}
+
+// A remote sign-in: the runner gets a login command, reports the link, the code goes back to it
+// as a login-code command, and whoever asked hears LOGIN lines.
+export function test_remote_sign_in() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0, [], [info("work", false)]);
+  takeCommands(st, "mac");
+  const l = startLogin(st, "andy", "mac", "work", 1);
+  const cmds = takeCommands(st, "mac");
+  assertEq(cmds.length, 1);
+  assertEq(`${cmds[0].kind}:${cmds[0].session}:${cmds[0].profile ?? ""}`, `login:${l.id}:work`);
+  let early = false;
+  try {
+    loginCode(st, l.id, "abc", 2);
+  } catch (e) {
+    early = e.status === 409;
+  }
+  assert(early);
+  loginReport(st, "mac", l.id, "open", "https://claude.ai/oauth/authorize?x", "", 3);
+  assertEq(lastKind(st), "login.open");
+  loginCode(st, l.id, " abc#123 ", 4);
+  const code = takeCommands(st, "mac");
+  assertEq(`${code[0].kind}:${code[0].text}`, "login-code:abc#123");
+  loginReport(st, "mac", l.id, "done", "", "w@x.net", 5);
+  assertEq(lastKind(st), "login.done");
+  assertEq(getLogin(st, l.id).status, "done");
+  // A second sign-in for the same profile replaces one still waiting.
+  const a = startLogin(st, "andy", "mac", "work", 6);
+  const b = startLogin(st, "andy", "mac", "work", 7);
+  assertEq(getLogin(st, a.id).status, "failed");
+  assertEq(getLogin(st, b.id).status, "starting");
+}
+
+// The link `claude auth login` prints for when no browser opens, once its line is complete.
+export function test_login_url_from_claude_output() {
+  const out = "Opening browser to sign in…\nIf the browser didn't open, visit:\nhttps://claude.ai/oauth/authorize?z-Bi&login_hint=c%40x.net\nPaste code here if prompted > ";
+  assertEq(loginUrl(out), "https://claude.ai/oauth/authorize?z-Bi&login_hint=c%40x.net");
+  assertEq(loginUrl("If the browser didn't open, visit:\nhttps://claude.ai/oauth/auth"), "");
+  assertEq(loginUrl("Opening browser to sign in…"), "");
+}
+
+// who keeps a spawned session's profile after it sets a status of its own.
+export function test_who_keeps_the_profile_after_a_status() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0, [], [info("work", true)]);
+  const s = spawnSession(st, "lead", "mac", null, "", "go", "", "", "w", 0, "work");
+  st.touch(s.agent, 1).status = "writing tests";
+  const me = whoList(st).find((a) => a.name === s.agent);
+  assertEq(me?.status ?? "", "writing tests");
+  assertEq(me?.profile ?? "", "work");
 }

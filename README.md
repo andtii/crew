@@ -123,7 +123,7 @@ in Velt so crew remains one native binary with no Node on the machines.
 
 ```sh
 crew runners                                   # who can start sessions
-crew spawn "Fix the flaky test in crates/x; open a PR" --on mac --dir ~/code/velt --mode auto
+crew spawn "Fix the flaky test in crates/x; open a PR" --on mac --dir ~/code/velt
 crew sessions                                  # s1 working on mac as mac-s1 ...
 crew log s1 --follow                           # transcript until it waits for input
 crew say s1 "Also add a regression test"       # its next turn (an ended session resumes)
@@ -136,9 +136,12 @@ crew kill s1                                   # now: its whole process tree
   and `SESSION ENDED` lines on `crew watch`: a coordinator session spawns workers, hears back,
   and steers them without a human.
 - `--dir` must be inside one of the runner's `--root`s (default: your home directory; symlinks
-  are resolved first). `--mode` is Claude Code's permission mode, `auto` by default;
-  `bypassPermissions` only on a runner started with `--allow-bypass`. Headless sessions can't
-  answer permission prompts, so a tool the mode doesn't allow is refused.
+  are resolved first). `--mode` is Claude Code's permission mode, `bypassPermissions` by
+  default: headless sessions can't answer permission prompts, so in a stricter mode a tool the
+  mode doesn't allow is refused and the session stalls (in `acceptEdits`, at its first shell
+  command). A runner started with `--no-bypass` (or `CREW_NO_BYPASS=1`) refuses
+  `bypassPermissions` and runs `auto` by default. Anyone with `CREW_TOKEN` can start sessions
+  that run commands on your runners, so keep the token as safe as an SSH key.
 - Only the spawner and the operator can say, interrupt or stop a session. Sessions and their
   last 400 transcript lines are kept in the hub state; a runner that restarts reports its
   sessions lost, and `crew say` resumes them (`claude --resume`).
@@ -217,14 +220,35 @@ crew spawn "..." --os linux --profile any      # ... among the Linux machines
 - `--profile any` picks by the fullest window (unknown counts as half full) and then by how many
   sessions run there, so work goes where the most is left.
 - A profile is `ready`, `limited` (it hit its usage limit; until it resets, from Claude Code's own
-  rate-limit report, else for an hour), `logged out` (no login in its directory yet), or
-  `runner down`. Spawning on one that isn't ready is refused with the reason; `any` skips them.
+  rate-limit report, else for an hour), `logged out`, or `runner down`. Spawning on one that isn't
+  ready is refused with the reason; `any` skips them, and among the rest takes the one with the
+  most usage left and the fewest sessions running (a full machine only with `--force`).
+- Signed in or not is what `claude auth status` says, asked with every usage check: the account
+  Claude Code keeps in `.claude.json` stays after a login lapses. `crew profiles` shows when a
+  login runs out within a week.
+
+#### Signing a profile in again, from anywhere
+
+```sh
+crew profile login mac/spare          # the runner starts `claude auth login`, opening no browser
+#  Sign in mac/spare (l1):
+#    1. Open this link on any device and sign in with the account for spare:
+#       https://claude.ai/oauth/authorize?...
+#    2. claude.ai then shows a code. Send it to the runner:
+#       crew profile code l1 <code>
+crew profile code l1 'xl2j...#MM_1...'  # the runner types it in and checks: "mac/spare is signed in as ..."
+```
+
+The dashboard's profile rows have a **Sign in** button doing the same, with a box for the code.
+The runner puts `open`/`xdg-open` stand-ins that open nothing first on the login's `PATH`, so no
+browser pops up on its machine (whose own browser would finish through localhost and never show
+the code); it waits 15 minutes for the code. Whoever asked hears `LOGIN` lines on `crew watch`.
 - When a session hits the limit, its spawner also gets `SESSION LIMIT s<n> on profile work …`
   on its watch, so a coordinator can carry the work on with `--profile any`.
 - Without `--profile`, a session runs under the machine's default (`crew profile default`,
   `--default-profile`, else `default`). A resumed session stays on its profile: its transcript
   lives in that profile's directory.
-- `crew runner --profiles work=/a,spare=/b` (or `CREW_PROFILES`) overrides the list for one
+- `crew runner --profiles work=/a,spare=/b` (or `CREW_PROFILES`) offers exactly those, for one
   runner, e.g. in a service definition.
 - The account shown is what Claude Code records in the profile's `.claude.json`; it stays on
   your hub. Interactive sessions report their profile too (from `CLAUDE_CONFIG_DIR`), and the
@@ -339,7 +363,15 @@ ordinary members: they hand over, report usage lines and get tasks; runners and 
 stay for your own machines (a cloud container can't host sessions for others).
 
 crew trusts the container's proxy CA by itself (`SSL_CERT_FILE`; `CREW_CA_FILE` names another
-CA anywhere). For a single repository instead of a whole environment, commit the hooks:
+CA anywhere). The container's egress proxy adds the network secret only to requests that go
+through it and carry no `x-crew-token` of their own, so behind a proxy (`HTTPS_PROXY`) crew talks
+through `curl`, which uses it (velt's own HTTP client doesn't yet:
+[velt#3693](https://github.com/velt-lang/velt/issues/3693)), and sends no token unless
+`CREW_TOKEN` is set.
+
+An environment may keep its setup from an earlier run: new sessions then start with the crew
+binary the setup script fetched then, not the hub's current one. After updating the hub's
+builds, change the setup script (even a comment) so the environment sets up again. For a single repository instead of a whole environment, commit the hooks:
 `crew install-hooks --project` writes `.claude/settings.json` calling `crew` from `PATH`.
 
 ### Release builds

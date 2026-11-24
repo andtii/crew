@@ -8,7 +8,7 @@ import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe } from "./github";
 import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow, MachineStats } from "./store";
-import { LineIn, runner, profileRows, applyUsage, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session } from "./fleet";
+import { LineIn, runner, profileRows, applyUsage, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport } from "./fleet";
 import { say } from "./log";
 import { runTunnel } from "./tunnel";
 import { cloudScript, extraCa } from "./cloud";
@@ -58,6 +58,7 @@ export type Rpc = {
   machine?: MachineStats;
   force?: bool;
   link?: string;
+  url?: string;
 };
 
 type Reply = { status: number; body: string };
@@ -93,7 +94,7 @@ function orNull(v: string | undefined): string | null {
 function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
   const me = r.as ?? "";
   // A runner is not an agent: its requests don't put it on the crew.
-  const byRunner = r.op.startsWith("runner-") || r.op === "session-out" || r.op === "profile-usage";
+  const byRunner = r.op.startsWith("runner-") || r.op === "session-out" || r.op === "profile-usage" || r.op === "login-report";
   if (me !== "" && me !== OPERATOR && r.op !== "leave" && !byRunner) {
     st.touch(me, now);
   }
@@ -107,7 +108,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
       return ok({ ok: true });
     }
     case "who":
-      return ok(st.s.agents);
+      return ok(whoList(st));
     case "post":
       return ok(st.post(need(r.as, "name"), need(r.title, "title"), r.body ?? "", orNull(r.to), orNull(r.os), r.tags ?? [], now));
     case "tasks": {
@@ -191,6 +192,14 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
       return ok(summary(kill(st, need(r.as, "name"), need(r.session, "session"), now)));
     case "handoff":
       return ok(handoff(st, need(r.as, "name"), r.text ?? "", orNull(r.on), orNull(r.os), r.profile ?? "", r.dir ?? "", r.mode ?? "", r.model ?? "", r.keep ?? false, now));
+    case "profile-login":
+      return ok(startLogin(st, need(r.as, "name"), need(r.on, "runner"), need(r.profile, "profile"), now));
+    case "login-code":
+      return ok(loginCode(st, need(r.session, "sign-in"), r.text ?? "", now));
+    case "login":
+      return ok(getLogin(st, need(r.session, "sign-in")));
+    case "login-report":
+      return ok(loginReport(st, need(r.as, "runner name"), need(r.session, "sign-in"), r.status ?? "", r.url ?? "", r.text ?? "", now));
     case "probe-usage":
       return ok({ asked: probeUsage(st, orNull(r.on), now) });
     case "profile-usage": {
@@ -302,7 +311,7 @@ async function saver(store: shared<Mutex<Store>>, path: string, logPath: string)
 }
 
 // The RPCs that only read: they don't make the saver write the state.
-const READS = ["who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts", "handoffs"];
+const READS = ["who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts", "handoffs", "login"];
 
 // The longest a long poll waits: a client asking for more gets an empty answer after this.
 const MAX_WAIT_S: i64 = 60;

@@ -4,13 +4,13 @@
 
 import { spawn as spawnChild, exec, ChildProcess } from "velt/process/child";
 import { platform, hostname } from "velt/os";
-import { realpathSync, statSync, existsSync } from "velt/fs";
+import { realpathSync, statSync, existsSync, mkdirSync, writeFileSync } from "velt/fs";
 import { delay } from "velt/time";
 import { call, hubUrl, slug } from "./client";
 import { Command, ProfileInfo, UsageWindow } from "./store";
 import { sample, CpuTicks } from "./machine";
 import { timeout } from "velt/task";
-import { Profile, ProfileFile, readProfileFile, findProfiles, pickDefault, profileFor, describe } from "./profiles";
+import { Profile, ProfileFile, readProfileFile, findProfiles, pickDefault, profileFor, describe, AuthStatus, parseAuthStatus, withAuth } from "./profiles";
 import { say } from "./log";
 import { LineIn } from "./fleet";
 import { claudeArgs, userFrame, interruptFrame, parseFrame, splitLines, resolveClaude, usageArgs, usageRequestFrame, parseUsageAnswer, UsageAnswer } from "./claude";
@@ -28,11 +28,27 @@ export type RunnerOptions = {
   home: string;
   crewHome: string;
   maxSessions: i64; // 0 = no cap
+  self: string; // this crew binary: first on the PATH of the sessions it starts
 };
+
+// PATH for a session: the runner's own crew first, so `crew` in the session is the build that
+// runs the runner (not an older one elsewhere on PATH, which may lack spawn, profiles, log ...).
+export function sessionPath(self: string, path: string, os: string): string {
+  const cut = Math.max(self.lastIndexOf("/"), self.lastIndexOf("\\"));
+  if (cut <= 0) {
+    return path;
+  }
+  const dir = self.slice(0, cut);
+  const sep = os === "win32" ? ";" : ":";
+  return path === "" ? dir : `${dir}${sep}${path}`;
+}
 
 type Offer = { profiles: Profile[]; dflt: string; info: ProfileInfo[] };
 
-function offer(o: RunnerOptions): Offer {
+// What `claude auth status` last said per profile (see authCheck).
+type Auth = shared<Mutex<Map<string, AuthStatus>>>;
+
+function offer(o: RunnerOptions, auth: Auth): Offer {
   let file: ProfileFile | null = null;
   try {
     file = readProfileFile(o.crewHome);
@@ -42,7 +58,8 @@ function offer(o: RunnerOptions): Offer {
   const profiles = findProfiles(o.profileSpec, o.home, file);
   const own = process.env.CLAUDE_CONFIG_DIR ?? "";
   const key = (process.env.ANTHROPIC_API_KEY ?? "") !== "";
-  return { profiles, dflt: pickDefault(profiles, o.defaultProfile, file), info: describe(profiles, o.home, own, key) };
+  const info = describe(profiles, o.home, own, key);
+  return { profiles, dflt: pickDefault(profiles, o.defaultProfile, file), info: auth.with((m) => withAuth(info, m)) };
 }
 
 type Procs = shared<Mutex<Map<string, ChildProcess>>>;
@@ -291,6 +308,10 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, no
   env.set("CREW_SESSION", c.session);
   env.set("CREW_SPAWNED_BY", c.by);
   env.set("CREW_HUB", hub);
+  if (o.self !== "") {
+    env.set("PATH", sessionPath(o.self, process.env.PATH ?? process.env.Path ?? "", platform()));
+    env.set("CREW_EXE", o.self);
+  }
   // The profile: its config directory holds its login, so the session bills that subscription.
   // A resumed session runs under the profile it started with (its transcript lives there).
   if (profile.dir !== "") {
@@ -347,9 +368,44 @@ async function readUsage(child: ChildProcess, id: string): Promise<UsageAnswer |
   }
 }
 
-async function probe(o: RunnerOptions, name: string, now: Offer): Promise<void> {
+// Asks Claude Code whether a profile is really signed in (free, no model call): the account in
+// .claude.json outlives a lapsed or revoked login. Returns false when it is not.
+async function authCheck(o: RunnerOptions, p: Profile, auth: Auth): Promise<bool> {
+  const exe = resolveClaude(o.claude);
+  const args: string[] = [];
+  for (const a of exe.pre) {
+    args.push(a);
+  }
+  args.push("auth", "status", "--json");
+  const env = new Map<string, string>();
+  env.set("CREW_DISABLE", "1");
+  if (p.dir !== "") {
+    env.set("CLAUDE_CONFIG_DIR", p.dir);
+  }
+  let st: AuthStatus = { known: false, loggedIn: false, account: "", expires: 0 };
+  try {
+    const r = await timeout(exec(exe.program, args, { cwd: o.home, env }), 20000);
+    st = parseAuthStatus(r.stdout);
+  } catch (e) {
+    // an older Claude Code without `auth status`: the files decide
+  }
+  if (!st.known) {
+    return true;
+  }
+  const before = auth.with((m) => m.get(p.name));
+  auth.with((m) => m.set(p.name, st));
+  if (!st.loggedIn && (before == null || before.loggedIn)) {
+    tell(o.log, `crew runner ${o.name}: ${p.name} is not signed in (claude auth status); crew profile login ${o.name}/${p.name}`);
+  }
+  return st.loggedIn;
+}
+
+async function probe(o: RunnerOptions, name: string, now: Offer, auth: Auth): Promise<void> {
   const p = profileFor(now.profiles, name);
   if (p == null) {
+    return;
+  }
+  if (!(await authCheck(o, p, auth))) {
     return;
   }
   const exe = resolveClaude(o.claude);
@@ -436,9 +492,17 @@ async function machineLoop(o: RunnerOptions, procs: Procs): Promise<void> {
 // How often the runner checks its profiles' usage by itself (it costs nothing).
 const USAGE_EVERY_MS: i64 = 600000;
 
-async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer): Promise<void> {
+async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer, auth: Auth, logins: Logins): Promise<void> {
+  if (c.kind === "login") {
+    spawn(loginFlow(o, c, now, auth.clone(), logins.clone()));
+    return;
+  }
+  if (c.kind === "login-code") {
+    await loginCodeIn(o, c, logins.clone());
+    return;
+  }
   if (c.kind === "probe") {
-    spawn(probe(o, c.profile ?? "", now));
+    spawn(probe(o, c.profile ?? "", now, auth.clone()));
     return;
   }
   if (c.kind === "start") {
@@ -477,6 +541,8 @@ async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now:
 
 export async function runRunner(o: RunnerOptions): Promise<void> {
   const procs: Procs = shared(new Mutex<Map<string, ChildProcess>>(new Map<string, ChildProcess>()));
+  const auth: Auth = shared(new Mutex<Map<string, AuthStatus>>(new Map<string, AuthStatus>()));
+  const logins: Logins = shared(new Mutex<Map<string, ChildProcess>>(new Map<string, ChildProcess>()));
   let joined = false;
   let failures = 0;
   let offered = "";
@@ -486,7 +552,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
   while (true) {
     try {
       const hub = await hubUrl(failures > 0);
-      const now = offer(o);
+      const now = offer(o, auth);
       // Profiles changed on this machine (added, logged in, out): tell the hub.
       const key = JSON.stringify(now.info);
       if (key !== offered) {
@@ -510,10 +576,9 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
       const t = Date.now() as i64;
       if (t - checked >= USAGE_EVERY_MS) {
         checked = t;
+        // Every profile, signed in by its files or not: the probe asks Claude Code first.
         for (const p of now.info) {
-          if (p.loggedIn) {
-            spawn(probe(o, p.name, now));
-          }
+          spawn(probe(o, p.name, now, auth.clone()));
         }
       }
       const cmds = JSON.parse<Command[]>(await call({ op: "runner-poll", as: o.name, wait: 25 }));
@@ -523,7 +588,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
       failures = 0;
       for (const c of cmds) {
         tell(o.log, `crew runner ${o.name}: ${c.session} ${c.kind}`);
-        await act(o, c, procs.clone(), hub, offer(o));
+        await act(o, c, procs.clone(), hub, offer(o, auth), auth.clone(), logins.clone());
       }
     } catch (e) {
       failures++;
@@ -534,5 +599,159 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
       }
       await delay(5000);
     }
+  }
+}
+
+// ---- remote sign-in (crew profile login) ----
+
+type Logins = shared<Mutex<Map<string, ChildProcess>>>;
+
+// The sign-in link `claude auth login` prints for when no browser opens ("If the browser didn't
+// open, visit: <link>"), once its line is complete; else "". Opened on any device, it ends on a
+// page with a code, which goes back to the login on stdin.
+export function loginUrl(text: string): string {
+  const at = text.lastIndexOf("https://claude.");
+  if (at < 0) {
+    return "";
+  }
+  const tail = text.slice(at);
+  const end = tail.search(/\s/);
+  if (end < 0) {
+    return "";
+  }
+  return tail.slice(0, end);
+}
+
+// A directory of `open` / `xdg-open` that open nothing: first on the login's PATH, so no browser
+// pops up on the runner's machine (where nobody may be, and whose own browser would finish the
+// sign-in through localhost instead of showing the code).
+async function noBrowser(o: RunnerOptions): Promise<string> {
+  const dir = `${o.crewHome}/no-browser`;
+  if (platform() === "win32") {
+    return "";
+  }
+  try {
+    mkdirSync(dir, { recursive: true });
+    for (const name of ["open", "xdg-open"]) {
+      writeFileSync(`${dir}/${name}`, "#!/bin/sh\n# crew: a sign-in on this machine opens no browser\nexit 0\n");
+      await exec("chmod", ["+x", `${dir}/${name}`]);
+    }
+  } catch (e) {
+    return "";
+  }
+  return dir;
+}
+
+async function loginSay(o: RunnerOptions, id: string, status: string, url: string, note: string): Promise<void> {
+  try {
+    await call({ op: "login-report", as: o.name, session: id, status, url, text: note });
+  } catch (e) {
+    tell(o.log, `crew runner ${o.name}: sign-in ${id}: cannot tell the hub (${e.message})`);
+  }
+}
+
+async function readLogin(o: RunnerOptions, ch: ChildProcess, id: string): Promise<string> {
+  let text = "";
+  let sent = false;
+  while (true) {
+    const chunk = await ch.readStdout();
+    if (chunk === "") {
+      return text;
+    }
+    text += chunk;
+    const url = loginUrl(text);
+    if (!sent && url !== "") {
+      sent = true;
+      tell(o.log, `crew runner ${o.name}: sign-in ${id}: link ready`);
+      await loginSay(o, id, "open", url, "");
+    }
+  }
+}
+
+// Runs `claude auth login` for a profile: the link goes to the hub, the code comes back as a
+// login-code command (loginCode), and the result goes to the hub. Gives up after 15 minutes.
+async function loginFlow(o: RunnerOptions, c: Command, now: Offer, auth: Auth, logins: Logins): Promise<void> {
+  const p = profileFor(now.profiles, c.profile ?? "");
+  if (p == null) {
+    await loginSay(o, c.session, "failed", "", `no profile ${c.profile ?? ""} here`);
+    return;
+  }
+  const exe = resolveClaude(o.claude);
+  const args: string[] = [];
+  for (const a of exe.pre) {
+    args.push(a);
+  }
+  args.push("auth", "login", "--claudeai");
+  const env = new Map<string, string>();
+  env.set("CREW_DISABLE", "1");
+  if (p.dir !== "") {
+    env.set("CLAUDE_CONFIG_DIR", p.dir);
+  }
+  const stub = await noBrowser(o);
+  if (stub !== "") {
+    env.set("PATH", `${stub}:${process.env.PATH ?? ""}`);
+    env.set("BROWSER", `${stub}/open`);
+  }
+  let child: ChildProcess | null = null;
+  try {
+    child = spawnChild(exe.program, args, { cwd: o.home, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  } catch (e) {
+    await loginSay(o, c.session, "failed", "", `cannot start ${exe.program}: ${e.message}`);
+    return;
+  }
+  if (child == null) {
+    return;
+  }
+  const ch = child;
+  logins.with((m) => m.set(c.session, ch.clone()));
+  tell(o.log, `crew runner ${o.name}: sign-in ${c.session} for ${p.name} started`);
+  let text = "";
+  let timedOut = false;
+  try {
+    text = await timeout(readLogin(o, ch, c.session), 900000);
+  } catch (e) {
+    timedOut = true;
+  }
+  logins.with((m) => m.delete(c.session));
+  if (ch.exitCode == null) {
+    await killTree(ch, "SIGTERM");
+  }
+  await delay(300);
+  let err = "";
+  try {
+    err = await timeout(ch.readStderr(), 1000);
+  } catch (e) {
+    // nothing more
+  }
+  try {
+    ch.close();
+  } catch (e) {
+    // closed
+  }
+  // Claude Code is the judge: is the profile signed in now?
+  const ok = !timedOut && (await authCheck(o, p, auth));
+  const said = `${text}\n${err}`.split("\n").map((l) => l.trim()).filter((l) => l !== "" && !l.startsWith("https://"));
+  const last = said.length > 0 ? said[said.length - 1] : "";
+  if (ok) {
+    const a = auth.with((m) => m.get(p.name));
+    await loginSay(o, c.session, "done", "", a != null ? a.account : "");
+    spawn(probe(o, p.name, now, auth.clone()));
+  } else {
+    await loginSay(o, c.session, "failed", "", timedOut ? "no code within 15 minutes" : last !== "" ? last : "the sign-in did not finish");
+  }
+  tell(o.log, `crew runner ${o.name}: sign-in ${c.session} for ${p.name}: ${ok ? "signed in" : "not signed in"}`);
+}
+
+// The code from claude.ai, typed into the waiting login.
+async function loginCodeIn(o: RunnerOptions, c: Command, logins: Logins): Promise<void> {
+  const ch = logins.with((m) => m.get(c.session));
+  if (ch == null) {
+    await loginSay(o, c.session, "failed", "", "that sign-in is no longer waiting on the runner: start a new one");
+    return;
+  }
+  try {
+    await ch.write(`${c.text}\n`);
+  } catch (e) {
+    await loginSay(o, c.session, "failed", "", `cannot pass the code on: ${e.message}`);
   }
 }

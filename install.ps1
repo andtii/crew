@@ -2,7 +2,7 @@
 # /crew command, and adds the SessionStart/SessionEnd hooks so every session joins the crew.
 #   pwsh -File install.ps1 -Tags windows,maintainer,github [-Hub host:4747] [-Token secret]
 #   pwsh -File install.ps1 ... -RunHub [-HubData <file>] [-Repo owner/name] [-Tunnel quick|token|<name>]
-#   pwsh -File install.ps1 ... -RunRunner [-Roots C:\code,D:\work] [-AllowBypass] [-Profiles name=dir,...] [-DefaultProfile name]
+#   pwsh -File install.ps1 ... -RunRunner [-Roots C:\code,D:\work] [-NoBypass] [-Profiles name=dir,...] [-DefaultProfile name]
 # -RunHub also makes this machine the hub: it builds the dashboard (web/dist) and registers a
 # scheduled task, `crew-hub`, that starts the hub at logon, and starts it now. -RunRunner registers
 # `crew-runner`, which starts Claude Code sessions for the crew in the -Roots directories.
@@ -19,7 +19,8 @@ param(
     [string]$PublicUrl = "",
     [switch]$RunRunner,
     [string]$Roots = "",
-    [switch]$AllowBypass,
+    [switch]$NoBypass,
+    [switch]$AllowBypass,  # the old opt-in: bypass is allowed by default now; accepted, changes nothing
     [string]$Profiles = "",
     [string]$DefaultProfile = "",
     [string]$AlertWebhook = "",
@@ -125,7 +126,7 @@ if ($RunRunner) {
     $runnerTask = "crew-runner"
     $log = Join-Path $HOME ".crew\runner.log"
     $runnerArgs = "runner --log `"$log`""
-    if ($AllowBypass) { $runnerArgs += " --allow-bypass" }
+    if ($NoBypass) { $runnerArgs += " --no-bypass" }
     $action = New-ScheduledTaskAction -Execute "conhost.exe" `
         -Argument "--headless `"$(Join-Path $bin 'crew.exe')`" $runnerArgs" -WorkingDirectory $HOME
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME

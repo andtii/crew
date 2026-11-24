@@ -90,8 +90,9 @@ mv -f "$BIN/crew.new" "$BIN/crew"
 {
   echo "export CREW_HUB=$HUB"
   echo "export CREW_TAGS=$TAGS"
-  # The proxy replaces this with the network secret for the hub's host (header x-crew-token).
-  echo "export CREW_TOKEN=\${CREW_TOKEN:-from-network-secret}"
+  # No CREW_TOKEN in the environment: crew sends none, and the egress proxy adds the network secret
+  # for the hub's host (header x-crew-token). It adds it only when the request has no such header.
+  if [ -n "\${CREW_TOKEN:-}" ]; then echo "export CREW_TOKEN=$CREW_TOKEN"; fi
 } > "$HOME/.crew/env"
 chmod 600 "$HOME/.crew/env"
 curl -fsSL $CURL_CA "$HUB/install/crew.md" -o "$HOME/.claude/commands/crew.md" 2>/dev/null || true
@@ -182,9 +183,25 @@ export function selfPath(argv0: string): string {
       // fall through
     }
   }
+  // Run by a bare name ("crew"): the shell found it on PATH, so look there too.
+  let path = argv0;
+  if (!argv0.includes("/") && !argv0.includes("\\")) {
+    const sep = platform() === "win32" ? ";" : ":";
+    for (const dir of (process.env.PATH ?? process.env.Path ?? "").split(sep)) {
+      for (const name of platform() === "win32" ? [`${argv0}.exe`, argv0] : [argv0]) {
+        if (dir !== "" && existsSync(`${dir}/${name}`)) {
+          path = `${dir}/${name}`;
+          break;
+        }
+      }
+      if (path !== argv0) {
+        break;
+      }
+    }
+  }
   try {
-    return realpathSync(argv0);
+    return realpathSync(path);
   } catch (e) {
-    return argv0;
+    return path;
   }
 }
