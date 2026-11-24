@@ -1,0 +1,91 @@
+// Keeping the coordinator running while nobody is there: a Windows Update restart, a crash or a
+// runner restart ends it, and nobody may be around to start it again. When the coordinator setup
+// says keep (the dashboard's "Keep it running"), the hub brings it back: it resumes the last
+// coordinator (the same conversation, all its context) once that one's runner is up again, else
+// starts a fresh one from the setup. One you stopped yourself stays stopped. At most 3 tries an
+// hour; the alerts say when there has been no coordinator for a while.
+
+import { Store, Session, OPERATOR } from "./store";
+import { coordinatorOf, ended, say, spawnSession, runner } from "./fleet";
+
+const HOUR: i64 = 3600000;
+const RUNNER_LIVE_MS: i64 = 90000;
+const MAX_TRIES: i64 = 3;
+
+export const RESUME_TEXT = "[crew] The machine or runner restarted and crew resumed you as the coordinator. Start crew watch with the Monitor tool again, run crew todo for what you still have to follow up, check what your workers are doing (crew sessions), and carry on.";
+
+function lastCoordinator(st: Store): Session | null {
+  let out: Session | null = null;
+  for (const s of st.sessions) {
+    if ((s.role ?? "") === "coordinator") {
+      out = s;
+    }
+  }
+  return out;
+}
+
+function runnerUp(st: Store, name: string, now: i64): bool {
+  const r = runner(st, name);
+  return r != null && now - r.lastSeen < RUNNER_LIVE_MS;
+}
+
+// Every 30 s. Returns what it did ("" = nothing).
+export function keepCoordinator(st: Store, now: i64): string {
+  const setup = st.s.coordinator;
+  if (setup == null || !(setup.keep ?? false) || coordinatorOf(st) != null) {
+    return "";
+  }
+  const last = lastCoordinator(st);
+  // Stopped on purpose (crew stop, the dashboard's Stop): it stays stopped.
+  if (last != null && last.status === "exited" && last.exit === "stopped") {
+    return "";
+  }
+  // A coordinator on its way out (handing over, stopping) is still there.
+  if (last != null && !ended(last)) {
+    return "";
+  }
+  const tries = (st.s.keeperTries ?? []).filter((t) => now - t < HOUR);
+  if (tries.length >= MAX_TRIES) {
+    st.s.keeperTries = tries;
+    return "";
+  }
+  // Resume the last one where it ran, once its runner is back: same conversation, same context.
+  if (last != null && last.claudeId !== "" && runnerUp(st, last.runner, now)) {
+    tries.push(now);
+    st.s.keeperTries = tries;
+    try {
+      say(st, OPERATOR, last.id, RESUME_TEXT, now);
+      st.emit(now, "coordinator", "crew", null, 0, `resumed the coordinator ${last.id} (${last.agent}) on ${last.runner}: it had ${last.status}${last.exit !== "" ? ` (${last.exit})` : ""}`);
+      return `resumed ${last.id}`;
+    } catch (e) {
+      // can't resume it: a fresh one below
+    }
+  }
+  // Else a fresh one from the setup, on its runner (when that one is up).
+  if (!runnerUp(st, setup.runner, now)) {
+    return "";
+  }
+  tries.push(now);
+  st.s.keeperTries = tries;
+  try {
+    const s = spawnSession(st, OPERATOR, setup.runner, null, setup.dir, setup.prompt, "", "", "coordinator", now, setup.profile, true, "coordinator", setup.tags, "", true);
+    st.emit(now, "coordinator", "crew", null, 0, `started a new coordinator ${s.id} on ${s.runner}: none was running${last != null ? ` (${last.id} ${last.status})` : ""}`);
+    return `started ${s.id}`;
+  } catch (e) {
+    st.emit(now, "coordinator", "crew", null, 0, `could not start a coordinator: ${e.message}`);
+    return `failed: ${e.message}`;
+  }
+}
+
+// For the alerts: kept, but none running for this long (ms), else 0.
+export function coordinatorDownFor(st: Store, now: i64): i64 {
+  const setup = st.s.coordinator;
+  if (setup == null || !(setup.keep ?? false) || coordinatorOf(st) != null) {
+    return 0;
+  }
+  const last = lastCoordinator(st);
+  if (last != null && last.status === "exited" && last.exit === "stopped") {
+    return 0;
+  }
+  return last != null ? now - last.updated : 0;
+}

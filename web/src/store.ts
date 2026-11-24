@@ -395,7 +395,7 @@ export const coordinator = computed(() => {
 });
 
 // The start form, filled from how the last one was started.
-export const co = signal({ open: false, on: '', dir: '', profile: 'any', prompt: '', tags: 'maintainer,github', busy: false });
+export const co = signal({ open: false, on: '', dir: '', profile: 'any', prompt: '', tags: 'maintainer,github', busy: false, keep: true });
 
 export function openCoordinatorForm() {
     const s = st.coordinatorSetup;
@@ -405,6 +405,7 @@ export function openCoordinatorForm() {
     co.profile = s?.profile || 'any';
     co.prompt = s?.prompt ?? '/maintain';
     co.tags = (s?.tags ?? ['maintainer', 'github']).join(',');
+    co.keep = s ? (s.keep ?? false) : true;
     co.open = true;
 }
 
@@ -415,7 +416,7 @@ export async function startCoordinator(ev?: Event) {
     try {
         const s = await rpc<Session>('spawn', {
             on: co.on, dir: co.dir, profile: co.profile, text: co.prompt, title: 'coordinator',
-            role: 'coordinator', tags: co.tags.split(',').map((t) => t.trim()).filter((t) => t !== ''), force: true,
+            role: 'coordinator', tags: co.tags.split(',').map((t) => t.trim()).filter((t) => t !== ''), force: true, keep: co.keep,
         });
         co.open = false;
         st.error = '';

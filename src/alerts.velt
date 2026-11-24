@@ -5,6 +5,7 @@
 // condition that comes back within 30 minutes reopens its alert without notifying again. Machine
 // readings must hold for two looks in a row, so a spike is not an alert.
 
+import { coordinatorDownFor } from "./keeper";
 import { Store, Alert, Session, Runner, OPERATOR } from "./store";
 import { ended, usedOf, roomOf } from "./fleet";
 import { extraCa } from "./cloud";
@@ -61,6 +62,15 @@ function machineConds(r: Runner, now: i64, out: Cond[]): void {
 // What is wrong right now.
 export function conditions(st: Store, now: i64): Cond[] {
   const out: Cond[] = [];
+  // A coordinator kept running, but none is: a person should know (the keeper is trying).
+  const down = coordinatorDownFor(st, now);
+  if (down >= 5 * MIN) {
+    out.push({
+      key: "coordinator:down", severity: down >= 30 * MIN ? "critical" : "warning", sustain: false,
+      title: "No coordinator running",
+      text: `None for ${Math.round((down as f64) / 60000.0)} min; crew tries to resume or start one (at most 3 times an hour). Dashboard: Coordinator, or crew coordinator.`,
+    });
+  }
   // A decision waiting for a person: the alert (and its push) is how they hear about it away.
   for (const q of st.s.questions ?? []) {
     if (q.status === "open" && (q.to ?? "") === "") {

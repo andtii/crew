@@ -1,0 +1,78 @@
+import { emptyState, Store, OPERATOR } from "../src/store";
+import { runnerJoin, spawnSession, report, takeCommands, coordinatorOf, stop } from "../src/fleet";
+import { keepCoordinator, RESUME_TEXT } from "../src/keeper";
+import { conditions } from "../src/alerts";
+
+const MIN: i64 = 60000;
+
+function setUp(): Store {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 0);
+  return st;
+}
+
+// After a reboot the runner comes back without the coordinator: the hub resumes it (the same
+// Claude conversation), once its runner is up.
+export function test_resumes_the_coordinator_after_a_restart() {
+  const st = setUp();
+  const c = spawnSession(st, OPERATOR, "pc", null, "C:/Dev/velt", "/maintain", "", "", "coordinator", 0, "", true, "coordinator", [], "", true);
+  takeCommands(st, "pc");
+  report(st, "pc", c.id, [], "working", "claude-1", -1.0, "", "", 1 * MIN);
+  // The machine restarts: the runner comes back holding nothing.
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 10 * MIN);
+  assertEq(st.sessions[0].status, "lost");
+  assert(coordinatorOf(st) == null);
+  assertEq(keepCoordinator(st, 10 * MIN), `resumed ${c.id}`);
+  const cmd = takeCommands(st, "pc")[0];
+  assertEq(`${cmd.kind}:${cmd.resume}`, "start:claude-1");
+  assertEq(cmd.text, RESUME_TEXT);
+  assertEq(coordinatorOf(st)?.id ?? "", c.id);
+  assertEq(keepCoordinator(st, 11 * MIN), "");
+}
+
+// One you stopped stays stopped; with keep off nothing happens; a runner not yet back is waited for.
+export function test_what_it_leaves_alone() {
+  const st = setUp();
+  const c = spawnSession(st, OPERATOR, "pc", null, "", "/maintain", "", "", "coordinator", 0, "", true, "coordinator", [], "", true);
+  report(st, "pc", c.id, [], "working", "claude-1", -1.0, "", "", 1 * MIN);
+  stop(st, OPERATOR, c.id, 2 * MIN);
+  report(st, "pc", c.id, [], "exited", "", -1.0, "", "", 3 * MIN);
+  assertEq(keepCoordinator(st, 4 * MIN), "");
+  // Started again, then lost while its runner is down: wait for the runner.
+  const c2 = spawnSession(st, OPERATOR, "pc", null, "", "/maintain", "", "", "coordinator", 5 * MIN, "", true, "coordinator", [], "", true);
+  report(st, "pc", c2.id, [], "working", "claude-2", -1.0, "", "", 5 * MIN);
+  report(st, "pc", c2.id, [], "lost", "", -1.0, "the runner restarted", "", 6 * MIN);
+  assertEq(keepCoordinator(st, 20 * MIN), "");
+  // Keep off: nothing.
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 21 * MIN);
+  const setup = st.s.coordinator;
+  if (setup != null) {
+    setup.keep = false;
+  }
+  assertEq(keepCoordinator(st, 21 * MIN), "");
+}
+
+// Nothing to resume: a fresh one from the setup; at most 3 tries an hour; an alert while none runs.
+export function test_fresh_start_limit_and_alert() {
+  const st = setUp();
+  const c = spawnSession(st, OPERATOR, "pc", null, "C:/Dev/velt", "/maintain", "", "", "coordinator", 0, "", true, "coordinator", [], "", true);
+  report(st, "pc", c.id, [], "failed", "", -1.0, "exit code 1", "", 1 * MIN);
+  assertEq(keepCoordinator(st, 2 * MIN).startsWith("started s"), true);
+  const fresh = coordinatorOf(st);
+  assertEq(fresh?.dir ?? "", "C:/Dev/velt");
+  assertEq((fresh?.tags ?? []).join(","), "maintainer,github");
+  assertEq(st.s.coordinator?.keep ?? false, true);
+  // It keeps failing: three tries in the hour, then it waits, and the alert says so.
+  for (let i: i64 = 0; i < 3; i++) {
+    const cur = coordinatorOf(st);
+    if (cur != null) {
+      report(st, "pc", cur.id, [], "failed", "", -1.0, "exit code 1", "", (3 + i) * MIN);
+    }
+    runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], (3 + i) * MIN);
+    keepCoordinator(st, (3 + i) * MIN);
+  }
+  assertEq(coordinatorOf(st) == null, true);
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 20 * MIN);
+  assertEq(keepCoordinator(st, 20 * MIN), "");
+  assert(conditions(st, 20 * MIN).some((x) => x.key === "coordinator:down"));
+}

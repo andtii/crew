@@ -168,7 +168,7 @@ export type Question = {
 export type Memory = { name: string; text: string; updated: i64; by: string };
 
 // How the last coordinator was started, so the dashboard starts the next one the same way.
-export type CoordinatorSetup = { runner: string; dir: string; profile: string; prompt: string; tags: string[] };
+export type CoordinatorSetup = { runner: string; dir: string; profile: string; prompt: string; tags: string[]; keep?: bool };
 
 // A Claude Code session a runner started for the crew.
 export type Session = {
@@ -283,6 +283,7 @@ export type State = {
   logins?: LoginRecord[];
   nextLogin?: i64;
   coordinator?: CoordinatorSetup;
+  keeperTries?: i64[]; // when the hub last brought the coordinator back (keeper.velt)
   memories?: Memory[];
   questions?: Question[];
   nextQuestion?: i64;

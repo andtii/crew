@@ -22,6 +22,7 @@ import { PrState, QuestionOption } from "./store";
 import { ask, answer, getQuestion, decideDue, escalate } from "./questions";
 import { todosFor, todoDone, remind } from "./todos";
 import { tidy, tidiedText } from "./housekeeping";
+import { keepCoordinator } from "./keeper";
 
 export { say } from "./log";
 
@@ -296,7 +297,15 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
     case "runner-join":
       return ok(runnerJoin(st, need(r.as, "runner name"), r.host ?? "", r.os ?? "", r.roots ?? [], r.bypass ?? false, r.ids ?? [], now, r.profiles ?? [], r.profileInfo ?? []));
     case "spawn":
-      return ok(summary(spawnSession(st, need(r.as, "name"), orNull(r.on), orNull(r.os), r.dir ?? "", r.text ?? "", r.mode ?? "", r.model ?? "", r.title ?? "", now, r.profile ?? "", r.force ?? false, r.role ?? "", r.tags ?? [])));
+      return ok(summary(spawnSession(st, need(r.as, "name"), orNull(r.on), orNull(r.os), r.dir ?? "", r.text ?? "", r.mode ?? "", r.model ?? "", r.title ?? "", now, r.profile ?? "", r.force ?? false, r.role ?? "", r.tags ?? [], "", r.keep ?? false)));
+    case "coordinator-keep": {
+      const c = st.s.coordinator;
+      if (c == null) {
+        throw new CrewError(404, "no coordinator was started yet: start one first (crew spawn --coordinator, or the dashboard)");
+      }
+      c.keep = r.keep ?? false;
+      return ok(c);
+    }
     case "sessions": {
       const all = r.all ?? false;
       return ok(st.sessions.filter((x) => all || !["exited", "failed", "lost"].includes(x.status)).map((x) => summary(x)));
@@ -843,6 +852,9 @@ async function watchdog(store: shared<Mutex<Store>>, logPath: string): Promise<v
         s.dirty = true;
       }
       if (remind(s, nowMs()) > 0) {
+        s.dirty = true;
+      }
+      if (keepCoordinator(s, nowMs()) !== "") {
         s.dirty = true;
       }
     });

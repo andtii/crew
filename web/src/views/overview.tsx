@@ -218,6 +218,15 @@ function CoordinatorCard() {
                 <span class={`status s-${c.status}`}>{c.status}</span>
                 <b>{c.id}</b> <span class="dim">{c.agent}</span> on {c.runner}/{c.profile || 'default'}
                 {c.continues && <span class="dim"> · continues {c.continues}</span>}
+                {setup && (
+                    <button
+                        class={`chip keep ${setup.keep ? 'on' : ''}`}
+                        title={setup.keep ? 'crew brings it back after a reboot or crash. Click to stop that.' : 'Click so crew brings it back after a reboot or crash'}
+                        onClick={() => act('coordinator-keep', { keep: !setup.keep })}
+                    >
+                        {setup.keep ? 'kept running' : 'not kept running'}
+                    </button>
+                )}
                 <span class="dim"> · {ago(c.updated, now.value)} ago</span>
             </div>
             {st.coordinatorTodos.length > 0 ? (
@@ -264,6 +273,9 @@ function CoordinatorCard() {
                 <label class="wide">
                     Tags
                     <input model={() => co.tags} />
+                </label>
+                <label class="wide check">
+                    <input type="checkbox" model={() => co.keep} /> Keep it running: after a reboot (Windows Update), a crash or a runner restart, crew resumes it, or starts a new one
                 </label>
                 <div class="row-gap wide">
                     <button class="btn primary" type="submit" disabled={co.busy || !co.on || !co.prompt.trim()}>
