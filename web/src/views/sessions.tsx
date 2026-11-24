@@ -240,20 +240,92 @@ const LineView = (l: Line) => {
 
 const STEP_KINDS = ['tool', 'tool-result', 'tool-error', 'system'];
 
-type Item = { steps: false; line: Line } | { steps: true; lines: Line[]; key: number };
+type Item = { steps: false; agent: false; line: Line } | { steps: true; agent: false; lines: Line[]; key: number } | { steps: false; agent: true; line: Line };
 
+// The session's own lines grouped: runs of steps into one line each, a subagent's start into its
+// card (its own lines, marked with its call id, go inside the card).
 function group(lines: Line[]): Item[] {
     const out: Item[] = [];
     for (const l of lines) {
+        if (l.sub) continue;
         const last = out[out.length - 1];
-        if (STEP_KINDS.includes(l.kind)) {
+        if (l.kind === 'agent') {
+            out.push({ steps: false, agent: true, line: l });
+        } else if (STEP_KINDS.includes(l.kind) && !(l.ref && isAgentResult(lines, l))) {
             if (last && last.steps) last.lines.push(l);
-            else out.push({ steps: true, lines: [l], key: l.n });
-        } else {
-            out.push({ steps: false, line: l });
+            else out.push({ steps: true, agent: false, lines: [l], key: l.n });
+        } else if (!(l.ref && isAgentResult(lines, l))) {
+            out.push({ steps: false, agent: false, line: l });
         }
     }
     return out;
+}
+
+// A subagent's result is shown in its card, not as a step of the session.
+function isAgentResult(lines: Line[], l: Line): boolean {
+    return (l.kind === 'tool-result' || l.kind === 'tool-error') && lines.some((x) => x.kind === 'agent' && x.ref === l.ref);
+}
+
+type AgentState = { status: 'running' | 'done' | 'failed' | 'background'; result: string; lines: Line[]; steps: number };
+
+function agentState(lines: Line[], a: Line): AgentState {
+    const own = lines.filter((l) => l.sub === a.ref);
+    const res = lines.find((l) => !l.sub && (l.kind === 'tool-result' || l.kind === 'tool-error') && l.ref === a.ref);
+    const bg = a.text.endsWith('(background)');
+    // A background subagent's call returns at once ("launched"); it has ended when a later line of
+    // the session names its call id (Claude Code's notification when it completes).
+    const ended = bg && res ? tr.lines.find((l) => !l.sub && l.n > res.n && l !== res && l.text.includes(a.ref ?? '\u0000')) : undefined;
+    const status = !res ? 'running' : res.kind === 'tool-error' ? 'failed' : bg ? (ended ? 'done' : 'background') : 'done';
+    const result = bg ? (ended ? ended.text : '') : res ? res.text : '';
+    return { status, result, lines: own, steps: own.filter((l) => l.kind === 'tool' || l.kind === 'agent').length };
+}
+
+const AGENT_STATUS: Record<string, string> = { running: 'running', done: 'done', failed: 'failed', background: 'in the background' };
+
+// What the session is told when you stop one of its subagents: Claude Code takes no outside call
+// to stop one subagent, so the session does it (TaskStop for a background one).
+function stopAgentText(a: Line): string {
+    return `Stop the subagent "${a.text}" now (its call ${a.ref}). If it runs in the background, stop it with TaskStop; otherwise wind it down without waiting for its result. Then tell me what it had done.`;
+}
+
+function AgentCard(cur: Session, a: Line, live: boolean) {
+    const st0 = agentState(tr.lines, a);
+    const running = st0.status === 'running' || st0.status === 'background';
+    return (
+        <li key={`agent-${a.n}`} id={`agent-${a.ref}`} class={`ln ln-agent ag-${st0.status}`}>
+            <details>
+                <summary>
+                    {running && live ? <span class="spin" aria-hidden="true" /> : <span class="ag-icon" aria-hidden="true">{Icon(st0.status === 'failed' ? 'x' : 'check', 13)}</span>}
+                    <span class="ag-kind">subagent</span>
+                    <span class="ag-title">{a.text.replace(/ \(background\)$/, '')}</span>
+                    <span class={`chip ag-chip ag-${st0.status}`}>{AGENT_STATUS[st0.status]}</span>
+                    <span class="dim step-count">{plural(st0.steps, 'step')}</span>
+                </summary>
+                <div class="ag-body">
+                    {st0.lines.length === 0 && <div class="dim">No steps shown yet{st0.status === 'background' ? ' (it reports when it ends)' : ''}.</div>}
+                    <ol class="transcript nested">
+                        {group(st0.lines.map((l) => ({ ...l, sub: undefined }))).map((it) =>
+                            it.agent ? LineView(it.line) : it.steps ? StepsView(it.lines, it.key, false) : LineView(it.line),
+                        )}
+                    </ol>
+                    {st0.result && (
+                        <div class="ag-result">
+                            <span class="dim">Result:</span> {Markdown(st0.result)}
+                        </div>
+                    )}
+                </div>
+            </details>
+            {running && live && (
+                <button
+                    class="btn sm ghost ag-stop"
+                    title="Claude Code can't stop one subagent from outside: this asks the session to stop it"
+                    onClick={() => act('say', { session: cur.id, text: stopAgentText(a) })}
+                >
+                    Stop it
+                </button>
+            )}
+        </li>
+    );
 }
 
 // A tool line is "Name: what" (a subagent's has a "[name] " prefix).
@@ -354,7 +426,9 @@ function Transcript(cur: Session) {
     return (
         <ol class="transcript" aria-label="Transcript">
             {tr.lines.length === 0 && <li class="dim ln">No transcript yet.</li>}
-            {items.map((it, i) => (it.steps ? StepsView(it.lines, it.key, working && i === items.length - 1) : LineView(it.line)))}
+            {items.map((it, i) =>
+                it.agent ? AgentCard(cur, it.line, !ended(cur)) : it.steps ? StepsView(it.lines, it.key, working && i === items.length - 1) : LineView(it.line),
+            )}
             {working && (
                 <li class="ln working" aria-live="polite">
                     <span class="spin" aria-hidden="true" /> Working… ({elapsed(now.value - since)} · {plural(cur.steps ?? 0, 'step')})
@@ -388,6 +462,35 @@ function ContextBar(cur: Session) {
                     <div class={`ctx-fill ${level}`} style={`width:${pct}%`} />
                 </div>
             )}
+        </div>
+    );
+}
+
+// Claude's own subagents in this session (its Agent/Task tool), with where each is.
+function SubagentStrip(cur: Session) {
+    const agents = tr.lines.filter((l) => l.kind === 'agent' && !l.sub);
+    if (agents.length === 0) return null;
+    const live = !ended(cur);
+    return (
+        <div class="pane-strip sub-strip">
+            <span class="subhead inline">Subagents</span>
+            {agents.map((a) => {
+                const s0 = agentState(tr.lines, a);
+                return (
+                    <div key={a.n} class="worker">
+                        <a class="linkish" href={`#agent-${a.ref}`} onClick={(e: Event) => { e.preventDefault(); document.getElementById(`agent-${a.ref}`)?.scrollIntoView({ block: 'center' }); }}>
+                            {a.text.replace(/ \(background\)$/, '')}
+                        </a>
+                        <span class={`chip ag-chip ag-${s0.status}`}>{AGENT_STATUS[s0.status]}</span>
+                        <span class="dim">{plural(s0.steps, 'step')}</span>
+                        {live && (s0.status === 'running' || s0.status === 'background') && (
+                            <button class="btn sm ghost" onClick={() => act('say', { session: cur.id, text: stopAgentText(a) })}>
+                                Stop it
+                            </button>
+                        )}
+                    </div>
+                );
+            })}
         </div>
     );
 }
@@ -446,15 +549,42 @@ function Detail(cur: Session, workers: Session[]) {
             </div>
 
             {workers.length > 0 && (
-                <div class="pane-strip">
-                    <span class="subhead inline">Workers</span>
+                <div class="pane-strip sub-strip">
+                    <span class="subhead inline">Workers it started</span>
                     {workers.map((w) => (
-                        <button key={w.id} class="btn sm" onClick={() => go('sessions', w.id)}>
-                            <span class="mono dim">{w.id}</span> {w.title} <span class="dim">{w.status} · {money(w.cost)}</span>
-                        </button>
+                        <div key={w.id} class="worker">
+                            <button class="linkish" onClick={() => go('sessions', w.id)}>
+                                <span class="mono dim">{w.id}</span> {w.title}
+                            </button>
+                            <span class={`chip st-${w.status}`}>{STATUS_TEXT[w.status] ?? w.status}</span>
+                            <span class="dim">{w.profile || 'default'} · {money(w.cost)}{(w.context ?? 0) > 0 ? ` · ${tok(w.context ?? 0)}` : ''}</span>
+                            {!ended(w) && (
+                                <span class="worker-ctl">
+                                    <button
+                                        class="btn sm ghost"
+                                        onClick={() => {
+                                            const text = prompt(`Message to ${w.id}`);
+                                            if (text && text.trim()) act('say', { session: w.id, text });
+                                        }}
+                                    >
+                                        Message
+                                    </button>
+                                    {w.status === 'working' && (
+                                        <button class="btn sm ghost" onClick={() => act('interrupt', { session: w.id })} title="Stop its current turn">
+                                            Interrupt
+                                        </button>
+                                    )}
+                                    <button class="btn sm ghost" onClick={() => confirm(`Stop ${w.id}?`) && act('stop', { session: w.id })}>
+                                        Stop
+                                    </button>
+                                </span>
+                            )}
+                        </div>
                     ))}
                 </div>
             )}
+
+            {SubagentStrip(cur)}
 
             {handoffs.map((h) => (
                 <details key={h.id} class="pane-strip handoff">

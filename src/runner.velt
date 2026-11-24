@@ -189,7 +189,7 @@ async function pump(me: string, log: string, id: string, child: ChildProcess, pr
         tokens.spent += f.context + f.output;
       }
       for (const o of f.lines) {
-        out.push({ kind: o.kind, text: o.text });
+        out.push({ kind: o.kind, text: o.text, sub: o.sub ?? "", ref: o.ref ?? "" });
       }
       if (f.claudeId !== "") {
         claudeId = f.claudeId;

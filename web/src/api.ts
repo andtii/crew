@@ -129,7 +129,9 @@ export type LoginRecord = {
     updated: number;
 };
 
-export type Line = { n: number; at: number; kind: string; text: string };
+// sub: the subagent a line belongs to (its Agent/Task call id); ref: a tool call's id, or the
+// call a result answers.
+export type Line = { n: number; at: number; kind: string; text: string; sub?: string; ref?: string };
 
 export type Session = {
     id: string;

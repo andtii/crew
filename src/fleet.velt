@@ -17,7 +17,7 @@ const RUNNER_LIVE_MS: i64 = 90000;
 const MAX_LINES = 400;
 const MAX_SESSIONS = 60;
 
-export type LineIn = { kind: string; text: string };
+export type LineIn = { kind: string; text: string; sub?: string; ref?: string };
 
 export function endedStatus(status: string): bool {
   return status === "exited" || status === "failed" || status === "lost";
@@ -50,8 +50,15 @@ function queue(st: Store, s: Session, kind: string, text: string, resume: string
   });
 }
 
-function addLine(s: Session, now: i64, kind: string, text: string): void {
-  s.lines.push({ n: s.nextLine, at: now, kind, text });
+function addLine(s: Session, now: i64, kind: string, text: string, sub: string = "", ref: string = ""): void {
+  const l: Line = { n: s.nextLine, at: now, kind, text };
+  if (sub !== "") {
+    l.sub = sub.clone();
+  }
+  if (ref !== "") {
+    l.ref = ref.clone();
+  }
+  s.lines.push(l);
   s.nextLine++;
   if (s.lines.length > MAX_LINES) {
     s.lines = s.lines.slice(s.lines.length - MAX_LINES);
@@ -129,6 +136,25 @@ export function runnerJoin(st: Store, name: string, host: string, os: string, ro
     st.emit(now, "session.exited", agent, by, 0, `${s.id} lost: the runner restarted${s.claudeId !== "" ? ` (crew say ${s.id} ... resumes it)` : ""}`);
   }
   st.setCommands(st.commands.filter((c) => c.runner !== name || c.kind === "start" || live.includes(c.session)));
+  // A start that was handed out but whose "started" never arrived (the hub went down between):
+  // running on the runner means working; not there, and no start waiting, means start it again.
+  const restart: i64[] = [];
+  for (let i: i64 = 0; i < st.sessions.length; i++) {
+    const s = st.sessions[i];
+    if (s.runner !== name || s.status !== "queued") {
+      continue;
+    }
+    if (live.includes(s.id)) {
+      s.status = "working";
+      s.updated = now;
+    } else if (!st.commands.some((c) => c.session === s.id && c.kind === "start")) {
+      restart.push(i);
+    }
+  }
+  for (const i of restart) {
+    const s = st.sessions[i].clone();
+    queue(st, s, "start", s.lines.length > 0 && s.lines[0].kind === "user" ? s.lines[0].text : "", s.claudeId);
+  }
   return r;
 }
 
@@ -736,8 +762,8 @@ export function report(st: Store, runnerName: string, id: string, lines: LineIn[
   }
   let limit = "";
   for (const l of lines) {
-    addLine(s, now, l.kind, l.text);
-    if (l.kind === "tool") {
+    addLine(s, now, l.kind, l.text, l.sub ?? "", l.ref ?? "");
+    if (l.kind === "tool" || l.kind === "agent") {
       s.steps = (s.steps ?? 0) + 1;
     }
     if (l.kind === "limit") {
