@@ -1,5 +1,5 @@
 import { defineApp, component, computed } from 'sigx';
-import { rpc, OPERATOR, MODES, ended, type Agent, type Task, type CrewEvent, type Snapshot, type Runner, type Session, type Line, type ProfileRow, type UsageWindow, type Alert, type MachineStats, type HandoffRecord, type LoginRecord } from './api';
+import { rpc, OPERATOR, MODES, ended, type Agent, type Task, type CrewEvent, type Snapshot, type Runner, type Session, type Line, type ProfileRow, type UsageWindow, type Alert, type MachineStats, type HandoffRecord, type LoginRecord, type PrRow, PR_STATUSES } from './api';
 import './style.css';
 
 // ---------- helpers ----------
@@ -47,6 +47,9 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         profiles: [] as ProfileRow[],
         alerts: [] as Alert[],
         handoffs: [] as HandoffRecord[],
+        prs: [] as PrRow[],
+        prsSyncedAt: 0,
+        prsSyncNote: '',
         notify: false, // browser notifications for new alerts
         publicUrl: '',
         session: '', // session id shown in the transcript pane
@@ -107,6 +110,9 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
         st.profiles = s.profiles ?? [];
         st.alerts = s.alerts ?? [];
         st.handoffs = s.handoffs ?? [];
+        st.prs = s.prs ?? [];
+        st.prsSyncedAt = s.prsSyncedAt ?? 0;
+        st.prsSyncNote = s.prsSyncNote ?? '';
         st.publicUrl = s.publicUrl ?? '';
         return s.last;
     }
@@ -516,6 +522,36 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                                 {st.runners.filter((r) => r.machine).map((r) => Machine(r.name, r.machine as MachineStats))}
                             </tbody>
                         </table>
+                    )}
+                    {st.prs.length > 0 && (
+                        <div class="row">
+                            <h2>Pull requests</h2>
+                            <span class="dim right">
+                                {st.prsSyncedAt > 0 ? `read from GitHub ${ago(st.prsSyncedAt, now.value)} ago` : 'from webhooks'}
+                                {st.prsSyncNote && ` · ${st.prsSyncNote}`}
+                            </span>
+                        </div>
+                    )}
+                    {st.prs.length > 0 && (
+                        <div class="prboard">
+                            {PR_STATUSES.map((status) => (
+                                <div key={status} class="prcol">
+                                    <div class="prhead">
+                                        {status} <span class="dim">{st.prs.filter((p) => p.status === status).length}</span>
+                                    </div>
+                                    {st.prs
+                                        .filter((p) => p.status === status)
+                                        .sort((a, b) => a.since - b.since)
+                                        .map((p) => (
+                                            <div key={p.number} class={`pr ${p.due && now.value - p.since > 24 * 3600000 ? 'late' : ''}`}>
+                                                <a href={ghUrl(p.number)} target="_blank" rel="noreferrer">#{p.number}</a>{' '}
+                                                <span class="age">{ago(p.since, now.value)}</span> {p.title}
+                                                {p.mark && <div class="pill">{p.mark}</div>}
+                                            </div>
+                                        ))}
+                                </div>
+                            ))}
+                        </div>
                     )}
                     {st.profiles.length > 0 && (
                         <div class="row">

@@ -174,7 +174,31 @@ export type Snapshot = {
     alerts: Alert[];
     handoffs: HandoffRecord[];
     publicUrl: string;
+    prs?: PrRow[];
+    prsSyncedAt?: number;
+    prsSyncNote?: string;
 };
+
+// The hub's PR ledger: one row per open PR with what is due.
+export type PrRow = {
+    number: number;
+    title: string;
+    author: string;
+    draft: boolean;
+    status: string;
+    since: number;
+    due: boolean;
+    mark: string;
+    markBy: string;
+    verdict: string;
+    verdictBy: string;
+    verdictAt: number;
+    pushedAt: number;
+    head: string;
+};
+
+// The PR board's columns, in the order they need attention.
+export const PR_STATUSES = ['RE-REVIEW DUE', 'REVIEW DUE', 'APPROVED, STALE', 'APPROVED, NOT LANDED', 'WAITING AUTHOR', 'DRAFT'];
 
 export const OPERATOR = 'operator';
 

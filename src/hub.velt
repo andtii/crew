@@ -15,6 +15,9 @@ import { cloudScript, extraCa } from "./cloud";
 import { platform, arch } from "velt/os";
 import { evaluate, worthPushing, push, ack, Notice } from "./alerts";
 import { setting } from "./client";
+import { exec } from "velt/process/child";
+import { ledgerEvent, prRows, markPr, parseSyncPage, mergeSync, dueText, SYNC_QUERY } from "./prs";
+import { PrState } from "./store";
 
 export { say } from "./log";
 
@@ -59,6 +62,7 @@ export type Rpc = {
   force?: bool;
   link?: string;
   url?: string;
+  due?: bool;
 };
 
 type Reply = { status: number; body: string };
@@ -146,6 +150,9 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
         profiles: profileRows(st, now),
         alerts: (st.s.alerts ?? []).filter((x) => x.resolvedAt === 0 || now - x.resolvedAt < 3600000),
         handoffs: (st.s.handoffs ?? []).slice((st.s.handoffs ?? []).length > 20 ? (st.s.handoffs ?? []).length - 20 : 0),
+        prs: prRows(st, false),
+        prsSyncedAt: st.s.prsSyncedAt ?? 0,
+        prsSyncNote: st.s.prsSyncNote ?? "",
         publicUrl: st.publicUrl,
       });
     }
@@ -200,6 +207,17 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
       return ok(getLogin(st, need(r.session, "sign-in")));
     case "login-report":
       return ok(loginReport(st, need(r.as, "runner name"), need(r.session, "sign-in"), r.status ?? "", r.url ?? "", r.text ?? "", now));
+    case "prs":
+      return ok({ prs: prRows(st, r.due ?? false), syncedAt: st.s.prsSyncedAt ?? 0, note: st.s.prsSyncNote ?? "", repo });
+    case "pr-mark":
+      try {
+        return ok(markPr(st, need(r.as, "name"), r.id ?? 0, r.text ?? "", now));
+      } catch (e) {
+        throw new CrewError(404, e.message);
+      }
+    case "prs-sync":
+      st.s.prsSyncWanted = true;
+      return ok({ ok: true, repo });
     case "probe-usage":
       return ok({ asked: probeUsage(st, orNull(r.on), now) });
     case "profile-usage": {
@@ -311,7 +329,7 @@ async function saver(store: shared<Mutex<Store>>, path: string, logPath: string)
 }
 
 // The RPCs that only read: they don't make the saver write the state.
-const READS = ["who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts", "handoffs", "login"];
+const READS = ["who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts", "handoffs", "login", "prs"];
 
 // The longest a long poll waits: a client asking for more gets an empty answer after this.
 const MAX_WAIT_S: i64 = 60;
@@ -400,13 +418,21 @@ export async function startHub(port: number, dataPath: string, token: string, gh
       if (!verify(ghSecret, body, req.headers.get("x-hub-signature-256"))) {
         return new Response("bad signature\n", { status: 401 });
       }
-      const line = describe(req.headers.get("x-github-event") ?? "", body);
-      if (line != null) {
-        store.with((s) => {
-          s.emit(nowMs(), "gh", "github", null, 0, line);
-          s.dirty = true;
-        });
-      }
+      const event = req.headers.get("x-github-event") ?? "";
+      const line = describe(event, body);
+      store.with((s) => {
+        const now = nowMs();
+        if (line != null) {
+          s.emit(now, "gh", "github", null, 0, line);
+        }
+        // The PR ledger remembers what the line only mentions; a push that makes a re-review due
+        // is said as well.
+        const due = ledgerEvent(s, event, body, now);
+        if (due != null) {
+          s.emit(now, "gh", "github", null, 0, due);
+        }
+        s.dirty = true;
+      });
       return new Response("ok\n");
     }
     if (path !== "/rpc") {
@@ -526,11 +552,115 @@ export async function startHub(port: number, dataPath: string, token: string, gh
   });
   spawn(saver(store.clone(), dataPath, logPath));
   spawn(watchdog(store.clone(), logPath));
+  spawn(prLoop(store.clone(), repo, logPath));
   if (tunnel.mode !== "") {
     spawn(runTunnel(tunnel.mode, server.port, tunnel.publicUrl, store.clone(), logPath));
   }
   spawn(answerDiscovery(server.port, logPath));
   return server;
+}
+
+// ---- the PR ledger (prs.velt) ----
+
+function hours(name: string, dflt: f64): i64 {
+  const v = parseFloat(setting(name));
+  return ((isNaN(v) || v <= 0.0 ? dflt : v) * 3600000.0) as i64;
+}
+
+// Reads the open PRs from GitHub (gh's login on this machine) into the ledger, when the GraphQL
+// rate limit left is at least CREW_PR_SYNC_MIN (default 500): the account shares 5,000 an hour
+// with the sessions. Returns how it went ("" = fine).
+async function syncPrs(store: shared<Mutex<Store>>, repo: string): Promise<string> {
+  const cut = repo.indexOf("/");
+  if (cut <= 0) {
+    return "no repository (crew hub --repo owner/name)";
+  }
+  const min = parseInt(setting("CREW_PR_SYNC_MIN"), 10) || 500;
+  try {
+    const rl = await exec("gh", ["api", "rate_limit", "--jq", ".resources.graphql.remaining"]);
+    if (!rl.ok) {
+      return `gh: ${rl.stderr.trim().split("\n")[0]}`;
+    }
+    const left = parseInt(rl.stdout.trim(), 10);
+    if (!isNaN(left) && left < min) {
+      return `skipped: ${left} GraphQL points left (CREW_PR_SYNC_MIN ${min})`;
+    }
+    const open: PrState[] = [];
+    let cursor = "";
+    // Up to 20 pages (1,000 PRs) an hour; past that the read is partial and removes nothing.
+    for (let page = 0; page < 20; page++) {
+      const args = ["api", "graphql", "-f", `query=${SYNC_QUERY}`, "-f", `owner=${repo.slice(0, cut)}`, "-f", `name=${repo.slice(cut + 1)}`];
+      if (cursor !== "") {
+        args.push("-f", `cursor=${cursor}`);
+      }
+      const r = await exec("gh", args);
+      if (!r.ok) {
+        return `gh api graphql: ${r.stderr.trim().split("\n")[0]}`;
+      }
+      const p = parseSyncPage(r.stdout, nowMs());
+      for (const x of p.prs) {
+        open.push(x);
+      }
+      cursor = p.next;
+      if (cursor === "") {
+        break;
+      }
+    }
+    const complete = cursor === "";
+    const got = open.length;
+    store.with((s) => {
+      mergeSync(s, open, nowMs(), complete);
+      s.dirty = true;
+    });
+    return complete ? "" : `partial: the first ${got} open PRs (closed ones beyond them stay until a webhook says)`;
+  } catch (e) {
+    return `cannot run gh: ${e.message}`;
+  }
+}
+
+// Every minute: a sync from GitHub when one is due (at start, every CREW_PR_SYNC_HOURS, default 1,
+// or when crew prs --sync asks), and every CREW_PR_REMIND_HOURS (default 2) a DUE line to the
+// maintainers listing what has needed action for CREW_PR_DUE_HOURS (default 1).
+async function prLoop(store: shared<Mutex<Store>>, repo: string, logPath: string): Promise<void> {
+  await delay(5000);
+  let started = true;
+  while (true) {
+    const now = nowMs();
+    const syncEvery = hours("CREW_PR_SYNC_HOURS", 1.0);
+    // Due by the clock, unless the last try failed less than 15 minutes ago (gh logged out, say):
+    // then the next try waits, instead of a gh call and a log line every minute.
+    const wanted: bool = store.with((s) => (s.s.prsSyncWanted ?? false) || (now - (s.s.prsSyncedAt ?? 0) >= syncEvery && now - (s.s.prsSyncTriedAt ?? 0) >= 900000));
+    if (repo !== "" && (started || wanted)) {
+      const note = await syncPrs(store.clone(), repo);
+      const n: i64 = store.with((s) => {
+        s.s.prsSyncWanted = false;
+        s.s.prsSyncNote = note;
+        s.s.prsSyncTriedAt = nowMs();
+        if (note === "" || note.startsWith("partial")) {
+          s.s.prsSyncedAt = nowMs();
+        }
+        s.dirty = true;
+        return (s.s.prs ?? []).length as i64;
+      });
+      say(logPath, note === "" ? `prs: synced ${repo}, ${n} open` : `prs: ${note}`);
+    }
+    started = false;
+    const remindEvery = hours("CREW_PR_REMIND_HOURS", 2.0);
+    const dueMs = hours("CREW_PR_DUE_HOURS", 1.0);
+    store.with((s) => {
+      const t = nowMs();
+      if (t - (s.s.prsRemindedAt ?? 0) < remindEvery) {
+        return;
+      }
+      const text = dueText(s, t, dueMs);
+      if (text !== "") {
+        s.emit(t, "pr.due", "github", null, 0, text);
+        s.s.prsRemindedAt = t;
+        s.dirty = true;
+      }
+    });
+    await delay(60000);
+  }
 }
 
 // Every 30 s: the alerts (alerts.velt). What is worth a person's attention goes to the webhooks
