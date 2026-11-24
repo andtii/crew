@@ -164,7 +164,7 @@ export type Session = {
 };
 
 // How the last coordinator was started (the dashboard starts the next one the same way).
-export type CoordinatorSetup = { runner: string; dir: string; profile: string; prompt: string; tags: string[] };
+export type CoordinatorSetup = { runner: string; dir: string; profile: string; prompt: string; tags: string[]; keep?: boolean };
 
 // A decision a session needs from a person: held until answered (or decided with its
 // recommendation at decideAt, when the session asked for that).

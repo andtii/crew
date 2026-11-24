@@ -483,3 +483,8 @@ input.full { width: 100%; }
 .todos > summary { cursor: pointer; }
 .todos ol { margin: 6px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; }
 .pr-waiting { color: var(--warn); }
+
+/* The coordinator: kept running across reboots, or not. */
+.coord-form .check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); }
+.chip.keep { border: 1px solid var(--line); cursor: pointer; background: var(--chip); color: var(--dim); }
+.chip.keep.on { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, var(--line)); }

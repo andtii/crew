@@ -338,6 +338,39 @@ ended. crew then writes the notes from the end of its transcript, what it held a
 worked (the successor is told to check git there first), and kills it. A plain `relieve` of such a
 session does the same. The dashboard has Relieve and Hand over now buttons.
 
+## Running unattended (away from the machine)
+
+For a hub, runner and coordinator that keep going while nobody is at the machine:
+
+1. **Start with Windows, signed in or not.** Install with `-Unattended`:
+
+   ```powershell
+   pwsh -File install.ps1 -Tags windows,maintainer,github -RunHub -Repo owner/name -RunRunner -Roots C:\Dev `
+     -Token <secret> -Tunnel token -TunnelToken <token> -PublicUrl https://crew.example.com -Unattended
+   ```
+
+   It asks for your Windows **account password** (not your PIN) once and gives it to Task
+   Scheduler, which runs the tasks as you at startup (a minute after boot) and at logon, and starts
+   a hub or runner that died again every minute. A stored password rather than "S4U" because the
+   tasks need what Windows keeps for you (gh's GitHub login for the PR ledger). Check it took:
+   `Get-ScheduledTask crew-hub | Select-Object -ExpandProperty Triggers` lists a boot trigger,
+   and `(Get-ScheduledTask crew-hub).Principal.LogonType` says `Password`. Then restart the
+   machine, don't sign in, and open the dashboard from your phone.
+2. **Keep the coordinator running.** Start it from the dashboard with *Keep it running* ticked (or
+   `crew coordinator keep on`). After a reboot, a crash or a runner restart the hub resumes the last
+   coordinator (the same conversation, all its context) once its runner is back, else starts a new
+   one from the setup; one you stopped yourself stays stopped. At most 3 tries an hour, and a *No
+   coordinator running* alert after 5 minutes without one.
+3. **Hear about problems.** Set `CREW_ALERT_WEBHOOK` (an ntfy topic for your phone, Slack, ...):
+   alerts reach you, including a coordinator down, a profile signed out or at its limit, and
+   questions waiting for you. Sign a profile in again from anywhere with the dashboard's Sign in.
+4. **Outside crew** (Windows and the machine):
+   - Power: never sleep or hibernate (`powercfg /change standby-timeout-ac 0`,
+     `powercfg /change hibernate-timeout-ac 0`); in the BIOS, power on after a power loss.
+   - Windows Update will still restart the machine; that's what step 1 is for. To be safe for a
+     trip, *Pause updates* (Settings, Windows Update) covers up to five weeks.
+   - The tunnel runs inside the hub (cloudflared is its child), so it comes back with the hub.
+
 ## Housekeeping
 
 The hub keeps its state in one file and writes it on every change, so it drops what nobody needs,

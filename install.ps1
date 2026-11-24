@@ -4,6 +4,7 @@
 #   pwsh -File install.ps1 -Tags windows,maintainer,github [-Hub host:4747] [-Token secret]
 #   pwsh -File install.ps1 ... -RunHub [-HubData <file>] [-Repo owner/name] [-Tunnel quick|token|<name>]
 #   pwsh -File install.ps1 ... -RunRunner [-Roots C:\code,D:\work] [-NoBypass] [-Profiles name=dir,...] [-DefaultProfile name]
+#   ... -Unattended   the hub and runner start with Windows, signed in or not (asks your password once)
 # -RunHub also makes this machine the hub: it builds the dashboard (web/dist) and registers a
 # scheduled task, `crew-hub`, that starts the hub at logon, and starts it now. -RunRunner registers
 # `crew-runner`, which starts Claude Code sessions for the crew in the -Roots directories.
@@ -25,7 +26,10 @@ param(
     [string]$Profiles = "",
     [string]$DefaultProfile = "",
     [string]$AlertWebhook = "",
-    [string]$MaxSessions = ""
+    [string]$MaxSessions = "",
+    # The hub and runner start when Windows starts, whether or not anyone signs in (a Windows
+    # Update restart while you're away), as you, with your password stored for the tasks.
+    [switch]$Unattended
 )
 $ErrorActionPreference = "Stop"
 $repo = $PSScriptRoot
@@ -79,6 +83,45 @@ if ($RunRunner) {
 }
 [IO.File]::WriteAllText($envFile, (($lines -join "`n") + "`n"))
 
+# The password the tasks run with when -Unattended: asked once, given to Task Scheduler, which
+# keeps it (not this script, nor any file). Your account password, not a Windows Hello PIN.
+$taskCred = $null
+if ($Unattended -and ($RunHub -or $RunRunner)) {
+    Write-Host "-Unattended: the crew tasks will start with Windows, signed in or not, as $env:USERDOMAIN\$env:USERNAME."
+    Write-Host "Task Scheduler needs your account password for that (not your PIN); it keeps it, crew doesn't."
+    $taskCred = Get-Credential -UserName "$env:USERDOMAIN\$env:USERNAME" -Message "Your Windows account password, for the crew tasks"
+    if (-not $taskCred) { throw "-Unattended needs your account password" }
+}
+
+# Registers (and starts) a crew task. At logon, or with -Unattended at startup too, as you whether
+# signed in or not; every minute after that a hub or runner that died is started again (a run
+# still going makes a repeat do nothing).
+function Register-CrewTask($name, $action) {
+    $repeat = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1)).Repetition
+    $logon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $logon.Repetition = $repeat
+    $triggers = @($logon)
+    if ($Unattended) {
+        $boot = New-ScheduledTaskTrigger -AtStartup
+        $boot.Delay = "PT1M"   # the network and services first
+        $boot.Repetition = $repeat
+        $triggers = @($boot, $logon)
+    }
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 `
+        -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable -MultipleInstances IgnoreNew
+    # Normal priority: a task's default (7, below normal) starves the hub while builds keep the
+    # machine busy, so it took minutes to start and to answer.
+    $settings.Priority = 4
+    if ($Unattended) {
+        Register-ScheduledTask -TaskName $name -Action $action -Trigger $triggers -Settings $settings `
+            -User $taskCred.UserName -Password $taskCred.GetNetworkCredential().Password -RunLevel Limited -Force | Out-Null
+    } else {
+        Register-ScheduledTask -TaskName $name -Action $action -Trigger $triggers -Settings $settings -Force | Out-Null
+    }
+    Start-ScheduledTask -TaskName $name
+}
+
 if ($RunHub) {
     Write-Host "building the dashboard (npm run build in web)..."
     Push-Location (Join-Path $repo "web")
@@ -96,16 +139,6 @@ if ($RunHub) {
     $hubArgs += " --log `"$log`""
     $action = New-ScheduledTaskAction -Execute "conhost.exe" `
         -Argument "--headless `"$(Join-Path $bin 'crew.exe')`" $hubArgs"
-    # At logon, and every 5 minutes: while the hub runs the task is running and a repeat does
-    # nothing (IgnoreNew); a hub that died is back within 5 minutes.
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-    $trigger.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)).Repetition
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 `
-        -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-        -MultipleInstances IgnoreNew
-    # Normal priority: a task's default (7, below normal) starves the hub while builds keep the
-    # machine busy, so it took minutes to start and to answer.
-    $settings.Priority = 4
     $old = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($old -and $old.State -eq "Running") { Stop-ScheduledTask -TaskName $taskName }
     # Stopping the task ends its PowerShell, not the crew.exe it started; a hub left running (or
@@ -115,12 +148,12 @@ if ($RunHub) {
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Start-Sleep 1
     if (Test-Path $log) { Move-Item $log "$log.1" -Force }   # each install starts a fresh log
-    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
-    Start-ScheduledTask -TaskName $taskName
+    Register-CrewTask $taskName $action
     Start-Sleep 3
     # The hub's own machine reaches it locally, whatever CREW_HUB other machines use.
     if ($Hub -eq "") { $env:CREW_HUB = "127.0.0.1:4747" }
-    Write-Host "hub registered as scheduled task '$taskName' (starts at logon; log: $log, state: $HubData)"
+    $when = if ($Unattended) { "starts with Windows, signed in or not" } else { "starts at logon" }
+    Write-Host "hub registered as scheduled task '$taskName' ($when; log: $log, state: $HubData)"
 }
 
 if ($RunRunner) {
@@ -130,19 +163,12 @@ if ($RunRunner) {
     if ($NoBypass) { $runnerArgs += " --no-bypass" }
     $action = New-ScheduledTaskAction -Execute "conhost.exe" `
         -Argument "--headless `"$(Join-Path $bin 'crew.exe')`" $runnerArgs" -WorkingDirectory $HOME
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-    $trigger.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)).Repetition
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 `
-        -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-        -MultipleInstances IgnoreNew
-    $settings.Priority = 4
     $old = Get-ScheduledTask -TaskName $runnerTask -ErrorAction SilentlyContinue
     if ($old -and $old.State -eq "Running") { Stop-ScheduledTask -TaskName $runnerTask }
     Get-CimInstance Win32_Process -Filter "Name = 'crew.exe'" |
         Where-Object { $_.CommandLine -match '"?crew(\.exe)?"?\s+runner(\s|$)' } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    Register-ScheduledTask -TaskName $runnerTask -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
-    Start-ScheduledTask -TaskName $runnerTask
+    Register-CrewTask $runnerTask $action
     $where = if ($Roots -ne "") { $Roots } else { $HOME }
     Write-Host "runner registered as scheduled task '$runnerTask' (log: $log); sessions may start in: $where"
 }
