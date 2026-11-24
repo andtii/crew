@@ -1,0 +1,275 @@
+// What needs the operator right now, then how the crew is doing.
+
+import type { Alert, CrewEvent } from '../api';
+import {
+    st,
+    ui,
+    now,
+    go,
+    agents,
+    activeAlerts,
+    unackedAlerts,
+    activeSessions,
+    duePrs,
+    openTasks,
+    claimedTasks,
+    liveRunners,
+    ackAlert,
+    ackAll,
+    pickSession,
+    type View,
+} from '../store';
+import { ago, liveness, dueSummary, money } from '../util';
+import { Icon, Card, Link, Ago, Header } from '../ui';
+
+// Where an alert is fixed, from its key (see src/alerts.velt).
+function alertTarget(a: Alert): { view: View; label: string; arg: string } {
+    const [kind, rest = ''] = a.key.split(':');
+    if (kind === 'mem' || kind === 'disk' || kind === 'cpu' || kind === 'runner') return { view: 'fleet', label: 'See machine', arg: '' };
+    if (kind === 'limit' || kind === 'usage' || kind === 'login' || kind === 'capacity') return { view: 'fleet', label: 'See profiles', arg: '' };
+    if (kind === 'stuck' || kind === 'ended' || kind === 'waiting') return { view: 'sessions', label: 'Open session', arg: rest };
+    if (kind === 'orphans') return { view: 'sessions', label: 'See sessions', arg: '' };
+    return { view: 'overview', label: '', arg: '' };
+}
+
+const SEV: Record<string, string> = { critical: 'Critical', warning: 'Warning', info: 'Info' };
+
+const AlertRow = (a: Alert) => {
+    const t = alertTarget(a);
+    return (
+        <div key={a.id} class={`alert ${a.acked ? 'acked' : ''}`}>
+            <span class={`sev sev-${a.severity}`}>
+                <span class="sev-dot" />
+                {SEV[a.severity] ?? a.severity}
+            </span>
+            <div class="alert-body">
+                <div class="alert-title">{a.title}</div>
+                <div class="alert-text">{a.text}</div>
+            </div>
+            <span class="dim nowrap" title={new Date(a.firstAt).toLocaleString()}>
+                {ago(a.firstAt, now.value)} ago{a.count > 1 ? ` · ${a.count}×` : ''}
+            </span>
+            {t.label && Link(t.view, t.label, t.arg)}
+            {a.acked ? (
+                <span class="dim nowrap">acknowledged</span>
+            ) : (
+                <button class="btn sm" onClick={() => ackAlert(a.id)} title="Quiet until it resolves or gets worse">
+                    Ack
+                </button>
+            )}
+        </div>
+    );
+};
+
+function eventLine(e: CrewEvent): { who: string; text: string; link?: { view: View; label: string; arg: string } } {
+    if (e.kind === 'gh') {
+        const due = dueSummary(e.text);
+        if (due) return { who: 'github', text: due, link: { view: 'prs', label: 'Open queue', arg: '' } };
+        return { who: 'github', text: e.text.split('\n')[0] };
+    }
+    const what = e.kind.replace('task.', '');
+    const text = `${what}${e.task > 0 ? ` #${e.task}` : ''}${e.to ? ` → ${e.to}` : ''}: ${e.text.split('\n')[0]}`;
+    if (e.task > 0) return { who: e.from, text, link: { view: 'tasks', label: 'Open task', arg: String(e.task) } };
+    if (e.kind.startsWith('session')) {
+        const id = /\bs\d+\b/.exec(e.text)?.[0];
+        if (id) return { who: e.from, text, link: { view: 'sessions', label: 'Open session', arg: id } };
+    }
+    return { who: e.from, text };
+}
+
+export function Overview() {
+    const alerts = activeAlerts.value;
+    const live = agents.value.filter((a) => liveness(a, now.value) === 'live');
+    const sessions = activeSessions.value;
+    const today = st.sessions.filter((s) => now.value - s.created < 86400000);
+    const spent = today.reduce((n, s) => n + s.cost, 0);
+    const waiting = sessions.filter((s) => s.status === 'idle');
+    const due = duePrs.value;
+    const late = [...due].sort((a, b) => a.since - b.since);
+    const stale = st.runners.filter((r) => r.machine && now.value - r.machine.at > 120000);
+    const ready = st.profiles.filter((p) => p.state === 'ready');
+    const PR_GROUPS: [string, string][] = [
+        ['RE-REVIEW DUE', 'Re-review due'],
+        ['REVIEW DUE', 'Review due'],
+        ['APPROVED, STALE', 'Approved, pushed since'],
+        ['APPROVED, NOT LANDED', 'Approved, not landed'],
+    ];
+    const sortedAgents = [...agents.value].sort((a, b) => b.lastSeen - a.lastSeen).slice(0, 8);
+
+    return (
+        <div class="stack">
+            {Header(
+                'Overview',
+                'What needs you right now, then how the crew is doing.',
+                <button class="btn primary" onClick={() => { ui.task = 0; ui.compose = true; go('tasks'); }}>
+                    {Icon('plus', 16)} New task
+                </button>,
+            )}
+
+            {Card(
+                {
+                    title: 'Needs attention',
+                    count: unackedAlerts.value.length,
+                    id: 'attn',
+                    right: unackedAlerts.value.length > 1 && (
+                        <button class="btn sm ghost" onClick={ackAll}>
+                            Acknowledge all
+                        </button>
+                    ),
+                },
+                alerts.length === 0 ? (
+                    <div class="empty-row">{Icon('check', 18)} All clear. New alerts show up here first.</div>
+                ) : (
+                    <div>{alerts.map(AlertRow)}</div>
+                ),
+            )}
+
+            <div class="tiles">
+                <a class="tile" href="#/sessions" onClick={(e: Event) => { e.preventDefault(); go('sessions'); }}>
+                    <span class="tile-label">Sessions</span>
+                    <span class="tile-value">
+                        {sessions.length} <small>running</small>
+                    </span>
+                    <span class="tile-sub">
+                        {waiting.length > 0 ? `${waiting.map((s) => s.id).join(', ')} waiting for you · ` : ''}
+                        {today.length} today · {money(spent)}
+                    </span>
+                </a>
+                <a class="tile" href="#/tasks" onClick={(e: Event) => { e.preventDefault(); go('tasks'); }}>
+                    <span class="tile-label">Tasks</span>
+                    <span class="tile-value">
+                        {openTasks.value.length} <small>open</small>
+                    </span>
+                    <span class="tile-sub">
+                        {claimedTasks.value.length} in progress · {st.tasks.filter((t) => t.status === 'done').length} done
+                    </span>
+                </a>
+                <a class="tile" href="#/prs" onClick={(e: Event) => { e.preventDefault(); go('prs'); }}>
+                    <span class="tile-label">Pull requests</span>
+                    <span class={`tile-value ${due.length > 0 ? 'warn' : ''}`}>
+                        {due.length} <small>due</small>
+                    </span>
+                    <span class="tile-sub">
+                        of {st.prs.length} open{late.length > 0 ? ` · oldest ${ago(late[0].since, now.value)}` : ''}
+                    </span>
+                </a>
+                <a class="tile" href="#/fleet" onClick={(e: Event) => { e.preventDefault(); go('fleet'); }}>
+                    <span class="tile-label">Fleet</span>
+                    <span class="tile-value">
+                        {live.length} <small>of {agents.value.length} agents live</small>
+                    </span>
+                    <span class={`tile-sub ${stale.length > 0 || (st.profiles.length > 0 && ready.length === 0) ? 'bad' : ''}`}>
+                        {liveRunners.value.length} runners · {ready.length} of {st.profiles.length} profiles ready
+                        {stale.length > 0 ? ` · ${stale.map((r) => r.name).join(', ')} stale` : ''}
+                    </span>
+                </a>
+            </div>
+
+            <div class="two">
+                {Card(
+                    { title: 'Agents', id: 'ov-agents', right: Link('fleet', 'Open fleet') },
+                    sortedAgents.length === 0 ? (
+                        <div class="empty-row">Nobody yet. In a session: crew join &lt;name&gt; --tags …</div>
+                    ) : (
+                        <div>
+                            {sortedAgents.map((a) => (
+                                <a
+                                    key={a.name}
+                                    class="list-row"
+                                    href="#/tasks"
+                                    title={`Show ${a.name}'s tasks`}
+                                    onClick={(e: Event) => { e.preventDefault(); ui.filter = a.name; go('tasks'); }}
+                                >
+                                    <span class={`dot ${liveness(a, now.value)}`} />
+                                    <span class="grow">
+                                        <span class="mono strong">{a.name}</span>
+                                        <span class="dim sm"> {a.host}</span>
+                                        <span class="ellipsis dim block">{a.status || 'idle'}</span>
+                                    </span>
+                                    {Ago(a.lastSeen)}
+                                </a>
+                            ))}
+                        </div>
+                    ),
+                )}
+
+                {Card(
+                    {
+                        title: 'Review queue',
+                        id: 'ov-prs',
+                        right: (
+                            <span class="row-gap">
+                                {st.prsSyncedAt > 0 && <span class="dim sm">from GitHub {ago(st.prsSyncedAt, now.value)} ago</span>}
+                                {Link('prs', 'Open queue')}
+                            </span>
+                        ),
+                    },
+                    st.prs.length === 0 ? (
+                        <div class="empty-row">No pull requests tracked{st.repo ? '' : ' (no repository configured)'}.</div>
+                    ) : (
+                        <div>
+                            <div class="buckets">
+                                {PR_GROUPS.map(([status, label]) => {
+                                    const n = st.prs.filter((p) => p.status === status && p.due).length;
+                                    const pct = due.length > 0 ? Math.round((n / due.length) * 100) : 0;
+                                    return (
+                                        <a key={status} class="bucket" href="#/prs" onClick={(e: Event) => { e.preventDefault(); go('prs'); }}>
+                                            <span>{label}</span>
+                                            <span class="meter-bar">
+                                                <span class={`meter-fill b-${status.replace(/[^A-Z]+/g, '-').toLowerCase()}`} style={`width:${pct}%`} />
+                                            </span>
+                                            <span class="strong num">{n}</span>
+                                        </a>
+                                    );
+                                })}
+                            </div>
+                            {late.length > 0 && <div class="subhead">Waiting longest</div>}
+                            {late.slice(0, 3).map((p) => (
+                                <a key={p.number} class="list-row" href="#/prs" onClick={(e: Event) => { e.preventDefault(); go('prs'); }}>
+                                    <span class="mono accent">#{p.number}</span>
+                                    <span class="grow ellipsis">{p.title}</span>
+                                    <span class={`strong sm ${now.value - p.since > 86400000 ? 'bad' : 'dim'}`}>{ago(p.since, now.value)}</span>
+                                </a>
+                            ))}
+                        </div>
+                    ),
+                )}
+            </div>
+
+            {Card(
+                { title: 'Recent activity', id: 'ov-act', right: <span class="dim sm">newest first</span> },
+                st.events.length === 0 ? (
+                    <div class="empty-row">Nothing yet.</div>
+                ) : (
+                    <ol class="feed">
+                        {[...st.events].reverse().slice(0, 60).map((e) => {
+                            const l = eventLine(e);
+                            return (
+                                <li key={e.seq} class={`ev ev-${e.kind.replace('.', '-')}`}>
+                                    <span class="dim num" title={new Date(e.at).toLocaleString()}>{ago(e.at, now.value)}</span>
+                                    <span class="mono strong ellipsis">{l.who}</span>
+                                    <span class="ev-text">
+                                        {l.text}{' '}
+                                        {l.link && (
+                                            <a
+                                                href={`#/${l.link.view}`}
+                                                onClick={(ev: Event) => {
+                                                    ev.preventDefault();
+                                                    if (l.link!.view === 'sessions' && l.link!.arg) pickSession(l.link!.arg);
+                                                    go(l.link!.view, l.link!.arg);
+                                                }}
+                                            >
+                                                {l.link.label}
+                                            </a>
+                                        )}
+                                    </span>
+                                </li>
+                            );
+                        })}
+                    </ol>
+                ),
+            )}
+        </div>
+    );
+}
+

@@ -1,0 +1,97 @@
+// Small pieces every view uses.
+
+import { ghByRef, ghUrl, now, go, type View } from './store';
+import { heat, ago } from './util';
+
+const PATHS: Record<string, string> = {
+    overview: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+    sessions: 'M3 4h18v16H3zM7 9l3 3-3 3M13 15h4',
+    tasks: 'M3 4h5v16H3zM10 4h5v11h-5zM17 4h4v7h-4z',
+    prs: 'M6 3.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5zM6 15.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5zM18 15.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5zM6 8.5v7M18 15.5V10a3 3 0 0 0-3-3h-4M13 4.5 10.5 7 13 9.5',
+    fleet: 'M3 4h18v7H3zM3 13h18v7H3zM7 7.5h.01M7 16.5h.01',
+    plus: 'M12 5v14M5 12h14',
+    bell: 'M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.94 1.94 0 0 0 3.4 0',
+    check: 'M20 6 9 17l-5-5',
+    x: 'M6 6l12 12M18 6 6 18',
+    chevron: 'm9 6 6 6-6 6',
+    arrow: 'M5 12h14M13 6l6 6-6 6',
+    refresh: 'M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5',
+    menu: 'M4 6h16M4 12h16M4 18h16',
+    link: 'M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7',
+    external: 'M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5',
+};
+
+export const Icon = (name: keyof typeof PATHS | string, size = 18) => (
+    <svg class="ic" width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
+        <path d={PATHS[name] ?? ''} />
+    </svg>
+);
+
+// A "#n" with the latest GitHub line about it (PUSH, MERGED, QUEUE FAIL…).
+export const Ref = (n: number) => {
+    const g = ghByRef.value.get(n);
+    const label = g ? g.text.split('#')[0].trim() : '';
+    const url = ghUrl(n);
+    return (
+        <a key={n} class={`ref ${g ? 'ref-gh' : ''}`} href={url || undefined} target="_blank" rel="noreferrer" title={g?.text ?? ''}>
+            #{n}
+            {label && <span class="ref-state">{label}</span>}
+        </a>
+    );
+};
+
+export const Meter = (label: string, frac: number, title = '', text = '') => {
+    const pct = Math.max(0, Math.min(100, Math.round(frac * 100)));
+    return (
+        <div class="meter" title={title}>
+            <span class="meter-label">{label}</span>
+            <span class="meter-bar">
+                <span class={`meter-fill ${heat(pct)}`} style={`width:${pct}%`} />
+            </span>
+            <span class={`meter-pct ${heat(pct)}`}>{text || `${pct}%`}</span>
+        </div>
+    );
+};
+
+// A section card: a titled box with an optional link or control on the right.
+export const Card = (props: { title: string; count?: string | number; right?: any; id?: string; class?: string }, body: any) => (
+    <section class={`card ${props.class ?? ''}`} aria-labelledby={props.id}>
+        <div class="card-head">
+            <h2 id={props.id}>
+                {props.title} {props.count !== undefined && props.count !== '' && <span class="count">{props.count}</span>}
+            </h2>
+            {props.right}
+        </div>
+        {body}
+    </section>
+);
+
+export const Link = (view: View, label: string, arg = '') => (
+    <a
+        href={`#/${view}${arg ? `/${encodeURIComponent(arg)}` : ''}`}
+        class="more"
+        onClick={(e: Event) => {
+            e.preventDefault();
+            go(view, arg);
+        }}
+    >
+        {label} →
+    </a>
+);
+
+export const Ago = (ms: number, suffix = '') => (
+    <span class="dim nowrap" title={ms > 0 ? new Date(ms).toLocaleString() : ''}>
+        {ago(ms, now.value)}
+        {suffix}
+    </span>
+);
+
+export const Header = (title: string, sub: string, right?: any) => (
+    <header class="page-head">
+        <div class="page-title">
+            <h1>{title}</h1>
+            <p>{sub}</p>
+        </div>
+        {right}
+    </header>
+);
