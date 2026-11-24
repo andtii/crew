@@ -1,4 +1,5 @@
-import { findProfiles, loginOf, writeProfileFile, readProfileFile, pickDefault } from "../src/profiles";
+import { findProfiles, loginOf, writeProfileFile, readProfileFile, pickDefault, parseAuthStatus, withAuth, AuthStatus } from "../src/profiles";
+import { ProfileInfo } from "../src/store";
 import { mkdirSync, writeFileSync } from "velt/fs";
 import { tmpdir } from "velt/os";
 
@@ -12,12 +13,15 @@ export function test_profiles_found_in_home() {
   mkdirSync(`${home}/.config`, { recursive: true });
   writeFileSync(`${home}/.claude.json`, "{}");
   writeFileSync(`${home}/.claude-notes`, "a file");
+  mkdirSync(`${home}/.claude-work.lock`, { recursive: true }); // Claude Code's, while it writes a login
   const ps = findProfiles("", home);
   assertEq(ps.map((p) => p.name).join(","), "default,personal,work");
   assertEq(ps[0].dir, "");
   assertEq(ps[2].dir, `${home}/.claude-work`);
   const listed = findProfiles("a=~/.claude-a,default=/opt/c", home);
-  assertEq(listed.map((p) => `${p.name}:${p.dir}`).join(","), `default:/opt/c,a:${home}/.claude-a`);
+  assertEq(listed.map((p) => `${p.name}:${p.dir}`).join(","), `a:${home}/.claude-a,default:/opt/c`);
+  // Exactly what is listed: your own ~/.claude only when you name it.
+  assertEq(findProfiles("a=~/.claude-a,b=~/.claude-b", home).map((p) => p.name).join(","), "a,b");
 }
 
 // A profile is logged in when Claude Code wrote its account (or credentials) into its directory;
@@ -38,4 +42,24 @@ export function test_logins_and_the_profile_file() {
   const ps = findProfiles("", home, f);
   assertEq(ps.map((p) => `${p.name}:${p.dir}:${p.note}`).join(","), `work:${home}/.claude-work:Max plan`);
   assertEq(pickDefault(ps, "", f), "work");
+}
+
+// `claude auth status --json` decides whether a profile is signed in: the account cached in
+// .claude.json stays after a login lapses.
+export function test_auth_status_overrides_the_cached_account() {
+  const out = parseAuthStatus(`{\n  "loggedIn": false,\n  "authMethod": "none",\n  "loginExpiresAt": null\n}`);
+  assert(out.known);
+  assert(!out.loggedIn);
+  const inn = parseAuthStatus(`{"loggedIn": true, "authMethod": "claude.ai", "loginExpiresAt": "2026-12-17T22:04:19.278Z", "email": "c3@x.net", "orgName": "Org"}`);
+  assert(inn.loggedIn);
+  assertEq(inn.account, "c3@x.net (Org)");
+  assertEq(inn.expires, Date.parse("2026-12-17T22:04:19.278Z") as i64);
+  assert(!parseAuthStatus("error: unknown command 'auth'").known);
+  const cached: ProfileInfo[] = [{ name: "a", note: "", account: "old@x.net", loggedIn: true, limitedUntil: 0, limit: "" }, { name: "b", note: "", account: "b@x.net", loggedIn: true, limitedUntil: 0, limit: "" }];
+  const auth = new Map<string, AuthStatus>();
+  auth.set("a", out);
+  const merged = withAuth(cached, auth);
+  assert(!merged[0].loggedIn);
+  assertEq(merged[0].account, "old@x.net");
+  assert(merged[1].loggedIn);
 }

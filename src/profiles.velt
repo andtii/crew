@@ -38,13 +38,15 @@ export function defaultDirFor(name: string, home: string): string {
 }
 
 // The profiles this machine offers:
-//   `spec` (--profiles / CREW_PROFILES, name=dir,name=dir) if given, plus "default";
+//   `spec` (--profiles / CREW_PROFILES, name=dir,name=dir) if given, exactly those: ~/.claude
+//   (your own login) is offered only when it is listed;
 //   else ~/.crew/profiles.json, exactly as set up with `crew profile add`;
 //   else every Claude Code config directory in the home directory: ~/.claude as "default",
-//   each ~/.claude-<name> as <name>.
+//   each ~/.claude-<name> as <name> (not the ~/.claude-<name>.lock directories Claude Code
+//   makes while it writes a login).
 export function findProfiles(spec: string, home: string, file: ProfileFile | null = null): Profile[] {
-  const out: Profile[] = [{ name: "default", dir: "", note: "" }];
   if (spec.trim() !== "") {
+    const listed: Profile[] = [];
     for (const part of spec.split(",")) {
       const eq = part.indexOf("=");
       if (eq <= 0) {
@@ -52,14 +54,11 @@ export function findProfiles(spec: string, home: string, file: ProfileFile | nul
       }
       const name = part.slice(0, eq).trim();
       const dir = expandIn(part.slice(eq + 1).trim(), home);
-      if (name === "default") {
-        out[0] = { name, dir, note: "" };
-      } else {
-        out.push({ name, dir, note: "" });
-      }
+      listed.push({ name, dir, note: "" });
     }
-    return out;
+    return listed;
   }
+  const out: Profile[] = [{ name: "default", dir: "", note: "" }];
   if (file != null) {
     return file.profiles.map((p) => ({ name: p.name, dir: expandIn(p.dir, home), note: p.note }));
   }
@@ -71,7 +70,7 @@ export function findProfiles(spec: string, home: string, file: ProfileFile | nul
   }
   names.sort();
   for (const n of names) {
-    if (!n.startsWith(".claude-") || n.length <= 8) {
+    if (!n.startsWith(".claude-") || n.length <= 8 || n.endsWith(".lock")) {
       continue;
     }
     const dir = `${home}/${n}`;
@@ -151,5 +150,46 @@ export function describe(profiles: Profile[], home: string, ownConfigDir: string
     const l = loginOf(p, home, ownConfigDir, apiKey);
     const info: ProfileInfo = { name: p.name, note: p.note, account: l.account, loggedIn: l.loggedIn, limitedUntil: 0, limit: "" };
     return info;
+  });
+}
+
+// What `claude auth status --json` says about a config directory: the truth about its login.
+// The account cached in .claude.json stays behind after a login lapses or is revoked, so a profile
+// can look logged in without being able to start anything.
+export type AuthStatus = { known: bool; loggedIn: bool; account: string; expires: i64 };
+
+export function parseAuthStatus(text: string): AuthStatus {
+  const none: AuthStatus = { known: false, loggedIn: false, account: "", expires: 0 };
+  const start = text.indexOf("{");
+  if (start < 0) {
+    return none;
+  }
+  let v = JsonValue.object();
+  try {
+    v = JsonValue.parse(text.slice(start));
+  } catch (e) {
+    return none;
+  }
+  const li = v.get("loggedIn");
+  if (li == null) {
+    return none;
+  }
+  const email = str(v, "email");
+  const org = str(v, "orgName");
+  const account = org !== "" && email !== "" ? `${email} (${org})` : email !== "" ? email : org;
+  const at = str(v, "loginExpiresAt");
+  const expires = at !== "" ? (Date.parse(at) as i64) : 0;
+  return { known: true, loggedIn: li.asBool() ?? false, account, expires };
+}
+
+// The runner's profile info with what `claude auth status` said, where it has said something.
+export function withAuth(info: ProfileInfo[], auth: Map<string, AuthStatus>): ProfileInfo[] {
+  return info.map((p) => {
+    const a = auth.get(p.name);
+    if (a == null || !a.known) {
+      return p;
+    }
+    const out: ProfileInfo = { name: p.name, note: p.note, account: a.account !== "" ? a.account : p.account, loggedIn: a.loggedIn, limitedUntil: p.limitedUntil, limit: p.limit, loginExpires: a.loggedIn ? a.expires : 0 };
+    return out;
   });
 }

@@ -112,6 +112,20 @@ export type ProfileRow = {
     used: number;
     plan: string;
     usageNote: string;
+    loginExpires?: number; // ms, when its login runs out; 0 = unknown
+};
+
+// A remote sign-in (crew profile login): the runner's link, then the code from claude.ai.
+export type LoginRecord = {
+    id: string;
+    runner: string;
+    profile: string;
+    by: string;
+    status: 'starting' | 'open' | 'code' | 'done' | 'failed';
+    url: string;
+    note: string;
+    at: number;
+    updated: number;
 };
 
 export type Line = { n: number; at: number; kind: string; text: string };
@@ -131,6 +145,7 @@ export type Session = {
     claudeId: string;
     cost: number;
     turns: number;
+    steps?: number; // tool calls so far: moves while a turn runs
     exit: string;
     created: number;
     updated: number;

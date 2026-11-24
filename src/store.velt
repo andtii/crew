@@ -90,6 +90,7 @@ export type ProfileInfo = {
   loggedIn: bool;
   limitedUntil: i64; // ms; past = usable
   limit: string; // the last usage limit it hit
+  loginExpires?: i64; // ms, when its login runs out (claude auth status); 0 = unknown
   usage?: UsageWindow[]; // its usage windows, as last reported
   usageAt?: i64; // when (ms); 0 = never
   plan?: string; // the subscription type Claude Code reports (pro, max, team, ...)
@@ -120,7 +121,7 @@ export type Command = {
   n: i64;
   runner: string;
   session: string;
-  kind: string; // start | say | interrupt | stop
+  kind: string; // start | say | interrupt | stop | probe | login | login-code
   text: string;
   dir: string;
   mode: string;
@@ -146,7 +147,8 @@ export type Session = {
   status: string; // queued | starting | working | idle | stopping | exited | failed | lost
   claudeId: string; // Claude Code's session id, once it said
   cost: f64;
-  turns: i64;
+  turns: i64; // turns finished
+  steps?: i64; // tool calls so far, all turns: moves while a turn runs (turns and cost change when it ends)
   exit: string; // why it ended
   created: i64;
   updated: i64;
@@ -172,6 +174,21 @@ export type HandoffRecord = {
   auto: string; // why crew did it for the session, "" when the session did it itself
 };
 
+// A remote sign-in (crew profile login): a runner runs `claude auth login` for one of its
+// profiles with no browser, the sign-in link comes back here, someone opens it on any device and
+// sends back the code claude.ai shows, and the runner types it in.
+export type LoginRecord = {
+  id: string; // l<n>
+  runner: string;
+  profile: string;
+  by: string; // who asked: hears LOGIN lines
+  status: string; // starting | open (link ready, waiting for the code) | code (sent) | done | failed
+  url: string;
+  note: string; // why it failed, or what the runner said
+  at: i64;
+  updated: i64;
+};
+
 export type State = {
   agents: Agent[];
   tasks: Task[];
@@ -189,6 +206,8 @@ export type State = {
   nextAlert?: i64;
   handoffs?: HandoffRecord[];
   nextHandoff?: i64;
+  logins?: LoginRecord[];
+  nextLogin?: i64;
 };
 
 export class CrewError extends Error {

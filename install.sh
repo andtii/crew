@@ -4,7 +4,7 @@
 #   ./install.sh --tags linux,bench [--hub host:4747] [--token secret]
 #   ./install.sh ... --run-hub [--hub-data <file>] [--repo owner/name] [--tunnel quick|token|<name>]
 #       [--tunnel-token <cloudflare tunnel token>] [--public-url https://crew.example.com]
-#   ./install.sh ... --run-runner [--roots ~/code,~/work] [--allow-bypass] [--profiles name=dir,...] [--default-profile name] [--max-sessions n]
+#   ./install.sh ... --run-runner [--roots ~/code,~/work] [--no-bypass] [--profiles name=dir,...] [--default-profile name] [--max-sessions n]
 #   ./install.sh ... --run-hub --alert-webhook https://ntfy.sh/<topic>   (alerts to your phone; Slack/Discord webhooks work too)
 # --run-hub also makes this machine the hub: it builds the dashboard (web/dist) and registers the
 # hub to start at login (a launchd agent on macOS, a systemd user unit on Linux), and starts it now.
@@ -12,16 +12,16 @@
 # agent dev.crew.runner / systemd user unit crew-runner) in the given directories.
 # Run it again after `git pull` to update. Hub, tags and token go in ~/.crew/env, which the hooks read.
 set -euo pipefail
-tags="" hub="" token="" run_hub="" hub_data="" gh_repo="" tunnel="" run_runner="" roots="" bypass="" profiles="" default_profile="" alert_webhook="" max_sessions="" tunnel_token="" public_url=""
+tags="" hub="" token="" run_hub="" hub_data="" gh_repo="" tunnel="" run_runner="" roots="" no_bypass="" profiles="" default_profile="" alert_webhook="" max_sessions="" tunnel_token="" public_url=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --tags) tags=$2; shift 2;; --hub) hub=$2; shift 2;; --token) token=$2; shift 2;;
     --run-hub) run_hub=1; shift;; --hub-data) hub_data=$2; shift 2;; --repo) gh_repo=$2; shift 2;;
     --tunnel) tunnel=$2; shift 2;; --run-runner) run_runner=1; shift;; --roots) roots=$2; shift 2;;
-    --allow-bypass) bypass=1; shift;; --profiles) profiles=$2; shift 2;; --default-profile) default_profile=$2; shift 2;;
+    --no-bypass) no_bypass=1; shift;; --allow-bypass) shift;; --profiles) profiles=$2; shift 2;; --default-profile) default_profile=$2; shift 2;;
     --alert-webhook) alert_webhook=$2; shift 2;; --max-sessions) max_sessions=$2; shift 2;;
     --tunnel-token) tunnel_token=$2; shift 2;; --public-url) public_url=$2; shift 2;;
-    *) echo "usage: $0 [--tags a,b] [--hub host:port] [--token secret] [--run-hub [--hub-data f] [--repo o/n] [--tunnel quick|token|<name>]] [--run-runner [--roots a,b] [--allow-bypass]]" >&2; exit 2;;
+    *) echo "usage: $0 [--tags a,b] [--hub host:port] [--token secret] [--run-hub [--hub-data f] [--repo o/n] [--tunnel quick|token|<name>]] [--run-runner [--roots a,b] [--no-bypass]]" >&2; exit 2;;
   esac
 done
 repo=$(cd "$(dirname "$0")" && pwd)
@@ -135,7 +135,7 @@ fi
 
 if [ -n "$run_runner" ]; then
   args=(runner)
-  [ -n "$bypass" ] && args+=(--allow-bypass)
+  [ -n "$no_bypass" ] && args+=(--no-bypass)
   log=$HOME/.crew/runner.log
   if [ "$(uname)" = Darwin ]; then
     plist=~/Library/LaunchAgents/dev.crew.runner.plist

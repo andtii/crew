@@ -1,4 +1,5 @@
 import { withHooks, cloudScript, cloudLink } from "../src/cloud";
+import { tokenToSend, proxyIn } from "../src/client";
 
 // The hooks go in beside whatever else settings.json holds; an older crew hook is replaced, not
 // doubled.
@@ -30,4 +31,22 @@ export function test_cloud_script_and_link() {
   assert(cloudScript("https://x.y/it's").includes(`'https://x.y/it'\\''s'`));
   assertEq(cloudLink("cse_01ABC"), "https://claude.ai/code/session_01ABC");
   assertEq(cloudLink("cloud"), "");
+}
+
+// In a cloud container the proxy adds x-crew-token only to requests without one, so the setup
+// script writes no stand-in token and the client never sends one.
+export function test_cloud_token_left_to_the_proxy() {
+  const s = cloudScript("https://crew.example.com");
+  assert(!s.includes("from-network-secret"));
+  assert(s.includes(`if [ -n "\${CREW_TOKEN:-}" ]; then echo "export CREW_TOKEN=$CREW_TOKEN"; fi`));
+  assertEq(tokenToSend("from-network-secret"), "");
+  assertEq(tokenToSend(""), "");
+  assertEq(tokenToSend("abc123"), "abc123");
+}
+
+// Behind a proxy crew talks through curl, which uses it (velt's fetch would go around it).
+export function test_proxy_sends_crew_through_curl() {
+  assert(proxyIn((n) => n === "HTTPS_PROXY" ? "http://proxy:3128" : ""));
+  assert(proxyIn((n) => n === "https_proxy" ? "http://proxy:3128" : ""));
+  assert(!proxyIn((n) => ""));
 }
