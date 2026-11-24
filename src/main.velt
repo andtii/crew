@@ -16,6 +16,7 @@ import { mkdirSync, realpathSync, readDirSync, statSync } from "velt/fs";
 import { exec } from "velt/process/child";
 import { Session, Runner, Alert, HandoffRecord, LoginRecord, Memory, Question } from "./store";
 import { optionOf, durationMs } from "./questions";
+import { Todo } from "./todos";
 import { HttpServer } from "http-server";
 import { sessionStart, sessionEnd, sessionStop } from "./session";
 import { Agent, Task, Event, seen } from "./store";
@@ -38,7 +39,7 @@ Hub (one per network; clients find it by UDP broadcast, or set CREW_HUB=host:por
     token = CREW_TUNNEL_TOKEN from the Cloudflare dashboard, <name> = a locally managed named tunnel
   GitHub events: POST /hook/github (secret CREW_GITHUB_SECRET), shown to agents tagged "github":
     gh webhook forward --repo=<owner/repo> --url=http://<hub>:4747/hook/github --secret=$CREW_GITHUB_SECRET \
-      --events=pull_request,issue_comment,issues,pull_request_review,workflow_run
+      --events=pull_request,issue_comment,issues,pull_request_review,pull_request_review_comment,workflow_run
 
 Who you are (stored per directory; or --as <name> / CREW_AS):
   crew join [name] [--tags a,b]   register this session (default name: <host>-<dir>)
@@ -148,6 +149,12 @@ Decisions (a session asks, a person answers, maybe much later):
                                   --decide-after: the recommendation stands if nobody answers.
                                   The answer comes to your watch as ANSWER q<n>
   crew escalate <id> ["note"]     pass a question you got on to a person (after 30m it goes anyway)
+
+Loose ends (what you still have to follow up; the hub reminds you with REMIND lines):
+  crew todo                       yours: workers waiting for you, questions to you, results of tasks
+                                  you posted not looked at, tasks nobody took, workers that failed,
+                                  PR comments and reviews from outside the crew not answered
+  crew todo done <key> ["why"]    one you handled some other way: no more reminders for it
   crew questions [--all]          the open ones, with their options
   crew answer <id> <n | text>     answer one: an option's number, or your own words
 
@@ -293,6 +300,7 @@ function showTask(t: Task): void {
 }
 
 type PrList = { prs: PrRow[]; syncedAt: i64; note: string; repo: string };
+type TodoAck = { open: bool };
 
 
 // "17h", "3d", "25m": how long a PR has been in its status.
@@ -351,6 +359,8 @@ function eventLine(e: Event): string {
       return e.text;
     case "question":
       return `QUESTION ${e.text}  (crew questions; crew answer <id> <n|text>)`;
+    case "remind":
+      return `REMIND ${e.text}`;
     case "answer":
       return `ANSWER ${e.text}`;
     case "login.open":
@@ -888,6 +898,23 @@ async function run(argv: string[]): Promise<void> {
           cur = JSON.parse<Question>(await call({ op: "question", as: asFlag ?? "", id: q.id }));
         }
         console.log(`q${q.id}: ${cur.answer}  (${cur.status} by ${cur.answeredBy})`);
+      }
+      return;
+    }
+    case "todo": {
+      // crew todo | crew todo done <key> ["why"]
+      if (a.positionals.length > 1 && a.positionals[1] === "done") {
+        if (a.positionals.length < 3) {
+          throw new UsageError(`crew todo done <key> ["what you did"]  (the keys are in crew todo)`);
+        }
+        const r = JSON.parse<TodoAck>(await call({ op: "todo-done", as: whoAmI(asFlag), title: a.positionals[2], text: a.positionals.slice(3).join(" ") }));
+        console.log(r.open ? `${a.positionals[2]}: done, no more reminders for it` : `${a.positionals[2]} isn't one of your loose ends now (crew todo lists them)`);
+        return;
+      }
+      const ts = JSON.parse<Todo[]>(await call({ op: "todo", as: whoAmI(asFlag) }));
+      if (ts.length === 0) console.log("no loose ends");
+      for (const t of ts) {
+        console.log(`[${t.key}] ${t.text}`);
       }
       return;
     }

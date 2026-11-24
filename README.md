@@ -102,7 +102,7 @@ relays the deliveries (needs repository admin, one forwarder per repository):
 gh extension install cli/gh-webhook
 export CREW_GITHUB_SECRET=$(openssl rand -hex 20)   # the hub needs it too
 gh webhook forward --repo=velt-lang/velt \
-  --events=pull_request,issue_comment,issues,pull_request_review,workflow_run \
+  --events=pull_request,issue_comment,issues,pull_request_review,pull_request_review_comment,workflow_run \
   --url=http://127.0.0.1:4747/hook/github --secret=$CREW_GITHUB_SECRET
 ```
 

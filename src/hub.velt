@@ -7,8 +7,8 @@ import { existsSync, readFileSync, writeFile, rename, renameSync, mkdirSync, rem
 import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe } from "./github";
-import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow, MachineStats } from "./store";
-import { LineIn, runner, profileRows, applyUsage, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, getMemory, setMemory } from "./fleet";
+import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow, MachineStats, Session } from "./store";
+import { LineIn, runner, profileRows, applyUsage, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, getMemory, setMemory, coordinatorOf } from "./fleet";
 import { say } from "./log";
 import { runTunnel } from "./tunnel";
 import { cloudScript, extraCa } from "./cloud";
@@ -20,6 +20,7 @@ import { exec } from "velt/process/child";
 import { ledgerEvent, prRows, markPr, parseSyncPage, mergeSync, dueText, SYNC_QUERY } from "./prs";
 import { PrState, QuestionOption } from "./store";
 import { ask, answer, getQuestion, decideDue, escalate } from "./questions";
+import { todosFor, todoDone, remind } from "./todos";
 
 export { say } from "./log";
 
@@ -131,8 +132,22 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
       const all = r.all ?? false;
       return ok(st.s.tasks.filter((t) => all || t.status === "open" || t.status === "claimed"));
     }
-    case "show":
-      return ok(st.task(needId(r)));
+    case "show": {
+      const t = st.task(needId(r));
+      // Its poster has looked at a finished task: that loose end is done.
+      const who = r.as ?? "";
+      if (who !== "" && (t.status === "done" || t.status === "failed") && !(t.seenBy ?? []).includes(who)) {
+        const seen = t.seenBy ?? [];
+        seen.push(who.clone());
+        t.seenBy = seen;
+        st.dirty = true;
+      }
+      return ok(t);
+    }
+    case "todo":
+      return ok(todosFor(st, need(r.as, "name"), now));
+    case "todo-done":
+      return ok({ open: todoDone(st, need(r.as, "name"), need(r.title, "key"), r.text ?? "", now) });
     case "claim":
       return ok(st.claim(need(r.as, "name"), r.id ?? 0, now));
     case "note":
@@ -163,6 +178,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
         alerts: (st.s.alerts ?? []).filter((x) => x.resolvedAt === 0 || now - x.resolvedAt < 3600000),
         handoffs: (st.s.handoffs ?? []).slice((st.s.handoffs ?? []).length > 20 ? (st.s.handoffs ?? []).length - 20 : 0),
         coordinatorSetup: st.s.coordinator ?? null,
+        coordinatorTodos: coordinatorOf(st) != null ? todosFor(st, (coordinatorOf(st) as Session).agent, now) : [],
         memories: st.s.memories ?? [],
         contextLimit: st.contextLimit,
         questions: (st.s.questions ?? []).filter((q) => q.status === "open" || now - q.answeredAt < 86400000),
@@ -400,7 +416,7 @@ async function saver(store: shared<Mutex<Store>>, path: string, logPath: string)
 }
 
 // The RPCs that only read: they don't make the saver write the state.
-const READS = ["who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts", "handoffs", "login", "prs", "memory", "memories", "questions", "question"];
+const READS = ["who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts", "handoffs", "login", "prs", "memory", "memories", "questions", "question", "todo"];
 
 // The longest a long poll waits: a client asking for more gets an empty answer after this.
 const MAX_WAIT_S: i64 = 60;
@@ -458,6 +474,9 @@ export async function startHub(port: number, dataPath: string, token: string, gh
   mkdirSync(dirname(dataPath), { recursive: true });
   const initial = new Store(load(dataPath, logPath));
   initial.noAutoHandoff = setting("CREW_AUTO_HANDOFF") === "0";
+  if ((initial.s.prsMarkerSince ?? 0) === 0) {
+    initial.s.prsMarkerSince = nowMs();
+  }
   const limit = parseInt(setting("CREW_CONTEXT_LIMIT"), 10);
   if (!isNaN(limit) && limit >= 0) {
     initial.contextLimit = limit as i64;
@@ -499,6 +518,7 @@ export async function startHub(port: number, dataPath: string, token: string, gh
       }
       const event = req.headers.get("x-github-event") ?? "";
       const line = describe(event, body);
+      const self = setting("CREW_GITHUB_SELF");
       store.with((s) => {
         const now = nowMs();
         if (line != null) {
@@ -506,7 +526,7 @@ export async function startHub(port: number, dataPath: string, token: string, gh
         }
         // The PR ledger remembers what the line only mentions; a push that makes a re-review due
         // is said as well.
-        const due = ledgerEvent(s, event, body, now);
+        const due = ledgerEvent(s, event, body, now, self);
         if (due != null) {
           s.emit(now, "gh", "github", null, 0, due);
         }
@@ -668,6 +688,7 @@ async function syncPrs(store: shared<Mutex<Store>>, repo: string): Promise<strin
     if (!isNaN(left) && left < min) {
       return `skipped: ${left} GraphQL points left (CREW_PR_SYNC_MIN ${min})`;
     }
+    const since: i64 = store.with((s) => s.s.prsMarkerSince ?? 0);
     const open: PrState[] = [];
     let cursor = "";
     // Up to 20 pages (1,000 PRs) an hour; past that the read is partial and removes nothing.
@@ -680,7 +701,7 @@ async function syncPrs(store: shared<Mutex<Store>>, repo: string): Promise<strin
       if (!r.ok) {
         return `gh api graphql: ${r.stderr.trim().split("\n")[0]}`;
       }
-      const p = parseSyncPage(r.stdout, nowMs());
+      const p = parseSyncPage(r.stdout, nowMs(), setting("CREW_GITHUB_SELF"), since);
       for (const x of p.prs) {
         open.push(x);
       }
@@ -758,6 +779,9 @@ async function watchdog(store: shared<Mutex<Store>>, logPath: string): Promise<v
     const min = minSetting !== "" ? minSetting : "warning";
     store.with((s) => {
       if (decideDue(s, nowMs()) > 0) {
+        s.dirty = true;
+      }
+      if (remind(s, nowMs()) > 0) {
         s.dirty = true;
       }
     });

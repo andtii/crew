@@ -1,0 +1,120 @@
+import { emptyState, Store, OPERATOR } from "../src/store";
+import { runnerJoin, spawnSession, report, say } from "../src/fleet";
+import { ask, optionOf, answer } from "../src/questions";
+import { ledgerEvent, prRows, CREW_MARK } from "../src/prs";
+import { todosFor, todoDone, remind } from "../src/todos";
+
+const MIN: i64 = 60000;
+
+function keys(st: Store, who: string, now: i64): string {
+  return todosFor(st, who, now).map((t) => t.key).join(" ");
+}
+
+// The coordinator's loose ends come from the state, and each goes when what it is about changes.
+export function test_loose_ends_and_when_they_go() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const c = spawnSession(st, OPERATOR, "mac", null, "", "/maintain", "", "", "", 0, "", false, "coordinator");
+  st.touch(c.agent, 0);
+  const w = spawnSession(st, c.agent, "mac", null, "", "work", "", "", "worker", 0);
+  report(st, "mac", w.id, [{ kind: "assistant", text: "done, what next?" }], "idle", "c1", 0.1, "", "", 1 * MIN);
+  // A worker waiting: after 15 minutes.
+  assertEq(keys(st, c.agent, 10 * MIN), "");
+  assertEq(keys(st, c.agent, 17 * MIN), `idle:${w.id}`);
+  say(st, c.agent, w.id, "next: tests", 18 * MIN);
+  assertEq(keys(st, c.agent, 19 * MIN), "");
+  // A question to it, after 10 minutes; answering ends it.
+  const q = ask(st, w.agent, "Rebase or merge?", [optionOf("Rebase"), optionOf("Merge")], 1, 0, 20 * MIN);
+  assertEq(keys(st, c.agent, 31 * MIN), `q:${q.id}`);
+  answer(st, c.agent, q.id, 1, "", 32 * MIN);
+  // A task it posted: finished and not looked at; unclaimed for 30 minutes.
+  const t1 = st.post(c.agent, "lint", "", null, null, [], 33 * MIN);
+  const t2 = st.post(c.agent, "docs", "", null, null, [], 33 * MIN);
+  st.claim(w.agent, t1.id, 34 * MIN);
+  st.finish(w.agent, t1.id, "done", "clean", 35 * MIN);
+  assertEq(keys(st, c.agent, 64 * MIN), `open:${t2.id} task:${t1.id}`);
+  st.task(t1.id).seenBy = [c.agent];
+  assertEq(keys(st, c.agent, 64 * MIN), `open:${t2.id}`);
+  // Said handled: gone.
+  assert(todoDone(st, c.agent, `open:${t2.id}`, "left for later", 65 * MIN));
+  assertEq(keys(st, c.agent, 66 * MIN), "");
+  // A worker that failed.
+  report(st, "mac", w.id, [], "failed", "", -1.0, "exit code 1", "", 70 * MIN);
+  assertEq(keys(st, c.agent, 71 * MIN), `ended:${w.id}:failed`);
+}
+
+// PR comments and reviews from outside the crew wait for an answer; the crew's own (marked) don't,
+// and a crew reply after one answers it. Only the coordinator is reminded of them.
+export function test_pr_comments_from_others() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const c = spawnSession(st, OPERATOR, "mac", null, "", "/maintain", "", "", "", 0, "", false, "coordinator");
+  const pr = `{"action":"opened","number":7,"pull_request":{"number":7,"title":"Fix","user":{"login":"dev"},"head":{"sha":"a"},"created_at":"2026-11-24T10:00:00Z"}}`;
+  ledgerEvent(st, "pull_request", pr, 0);
+  const comment = (body: string, at: string, who: string): string =>
+    `{"action":"created","issue":{"number":7,"title":"Fix","pull_request":{"url":"x"}},"comment":{"user":{"login":"${who}"},"body":${JSON.stringify(body)},"created_at":"${at}"}}`;
+  const t0 = Date.parse("2026-11-24T11:00:00Z") as i64;
+  // The crew's own comment, from the shared account: not a loose end.
+  ledgerEvent(st, "issue_comment", comment(`Looking at it.\n${CREW_MARK}`, "2026-11-24T11:00:00Z", "andtii"), t0);
+  assertEq(keys(st, c.agent, t0 + 30 * MIN), "");
+  // A person asks, from the same account: it is.
+  ledgerEvent(st, "issue_comment", comment("Why not keep the old flag?", "2026-11-24T11:05:00Z", "andtii"), t0 + 5 * MIN);
+  const k = todosFor(st, c.agent, t0 + 20 * MIN);
+  assertEq(k.length, 1);
+  assert(k[0].text.includes("comment by andtii") && k[0].text.includes("Why not keep the old flag?"));
+  assert(prRows(st, false)[0].waiting.includes("Why not keep the old flag?"));
+  // An inline review comment from Copilot, then the crew answers: answered.
+  ledgerEvent(st, "pull_request_review_comment", `{"action":"created","pull_request":{"number":7},"comment":{"user":{"login":"Copilot"},"body":"Off by one here.","created_at":"2026-11-24T11:10:00Z"}}`, t0 + 10 * MIN);
+  assert(todosFor(st, c.agent, t0 + 25 * MIN)[0].text.includes("review comment by Copilot"));
+  ledgerEvent(st, "issue_comment", comment(`Kept it; fixed the off-by-one.\n${CREW_MARK}`, "2026-11-24T11:30:00Z", "andtii"), t0 + 30 * MIN);
+  assertEq(keys(st, c.agent, t0 + 60 * MIN), "");
+  // CREW_GITHUB_SELF: a separate crew account needs no marker.
+  ledgerEvent(st, "issue_comment", comment("ok", "2026-11-24T12:00:00Z", "crew-bot"), t0 + 60 * MIN, "crew-bot");
+  assertEq(keys(st, c.agent, t0 + 90 * MIN), "");
+  // Not the coordinator: not reminded of PR comments.
+  ledgerEvent(st, "issue_comment", comment("ping?", "2026-11-24T12:10:00Z", "dev"), t0 + 70 * MIN);
+  assertEq(todosFor(st, "someone-else", t0 + 90 * MIN).length, 0);
+}
+
+// REMIND: at once the first time, then when the list changed and 20 minutes passed, or every 2 hours.
+export function test_reminders() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const c = spawnSession(st, OPERATOR, "mac", null, "", "/maintain", "", "", "", 0, "", false, "coordinator");
+  const w = spawnSession(st, c.agent, "mac", null, "", "work", "", "", "worker", 0);
+  report(st, "mac", w.id, [], "idle", "c1", 0.1, "", "", 0);
+  const sent = (now: i64): i64 => {
+    st.touch(c.agent, now);
+    return remind(st, now);
+  };
+  assertEq(sent(16 * MIN), 1);
+  const e = st.s.events[st.s.events.length - 1];
+  assertEq(`${e.kind}:${e.to ?? ""}`, `remind:${c.agent}`);
+  assert(e.text.includes(`1 loose end: 1) ${w.id} (worker) has waited`));
+  assertEq(sent(17 * MIN), 0);
+  // Changed (a task unclaimed) but within 20 minutes: wait; after: say it.
+  st.post(c.agent, "docs", "", null, null, [], 0);
+  assertEq(sent(31 * MIN), 0);
+  assertEq(sent(37 * MIN), 1);
+  // Unchanged: again after 2 hours.
+  assertEq(sent(100 * MIN), 0);
+  assertEq(sent(158 * MIN), 1);
+  // An agent not seen for a while isn't reminded.
+  assertEq(remind(st, 400 * MIN), 0);
+}
+
+// Comments from before crew marked its own count as answered: they can't be told apart.
+export function test_comments_before_the_marker_count_as_answered() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const c = spawnSession(st, OPERATOR, "mac", null, "", "/maintain", "", "", "", 0, "", false, "coordinator");
+  const t0 = Date.parse("2026-11-24T11:00:00Z") as i64;
+  st.s.prsMarkerSince = t0;
+  ledgerEvent(st, "pull_request", `{"action":"opened","number":8,"pull_request":{"number":8,"title":"x","user":{"login":"dev"},"head":{"sha":"a"}}}`, 0);
+  const comment = (body: string, at: string): string =>
+    `{"action":"created","issue":{"number":8,"title":"x","pull_request":{"url":"x"}},"comment":{"user":{"login":"andtii"},"body":${JSON.stringify(body)},"created_at":"${at}"}}`;
+  ledgerEvent(st, "issue_comment", comment("old crew note without the marker", "2026-11-24T10:00:00Z"), t0);
+  assertEq(keys(st, c.agent, t0 + 60 * MIN), "");
+  ledgerEvent(st, "issue_comment", comment("a new question", "2026-11-24T11:30:00Z"), t0 + 30 * MIN);
+  assertEq(todosFor(st, c.agent, t0 + 60 * MIN).length, 1);
+}

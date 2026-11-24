@@ -17,7 +17,7 @@ import {
     type Alert,
     type HandoffRecord,
     type LoginRecord,
-    type PrRow, type CoordinatorSetup, type Memory, type Question } from './api';
+    type PrRow, type CoordinatorSetup, type Memory, type Question, type Todo } from './api';
 
 export type View = 'overview' | 'sessions' | 'tasks' | 'prs' | 'fleet';
 export const VIEWS: View[] = ['overview', 'sessions', 'tasks', 'prs', 'fleet'];
@@ -42,6 +42,7 @@ export const st = signal({
     memories: [] as Memory[],
     questions: [] as Question[],
     contextLimit: 500000,
+    coordinatorTodos: [] as Todo[],
     notify: false, // browser notifications for new alerts
     publicUrl: '',
 });
@@ -216,6 +217,7 @@ export async function refresh() {
     st.memories = s.memories ?? [];
     st.questions = s.questions ?? [];
     st.contextLimit = s.contextLimit ?? 500000;
+    st.coordinatorTodos = s.coordinatorTodos ?? [];
     st.publicUrl = s.publicUrl ?? '';
     return s.last;
 }

@@ -213,6 +213,7 @@ export type Snapshot = {
     coordinatorSetup?: CoordinatorSetup | null;
     memories?: Memory[];
     contextLimit?: number;
+    coordinatorTodos?: Todo[];
     questions?: Question[];
     prsSyncedAt?: number;
     prsSyncNote?: string;
@@ -234,7 +235,12 @@ export type PrRow = {
     verdictAt: number;
     pushedAt: number;
     head: string;
+    waiting?: string; // a comment or review from outside the crew it hasn't answered
+    waitingAt?: number;
 };
+
+// A loose end: what an agent still has to follow up (the hub reminds it with REMIND lines).
+export type Todo = { key: string; text: string; since: number };
 
 // The PR board's columns, in the order they need attention.
 export const PR_STATUSES = ['RE-REVIEW DUE', 'REVIEW DUE', 'APPROVED, STALE', 'APPROVED, NOT LANDED', 'WAITING AUTHOR', 'DRAFT'];

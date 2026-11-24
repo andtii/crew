@@ -31,6 +31,7 @@ export type Task = {
   notes: Note[];
   created: i64;
   updated: i64;
+  seenBy?: string[]; // who looked at it (crew show) since it finished: its poster's loose end ends
 };
 
 // `to` null: every agent sees it (filtered by task match for task.new).
@@ -138,6 +139,9 @@ export type Command = {
   tags?: string[]; // a start: the tags the session joins with
   system?: string; // a start: what goes into its system prompt (its memories)
 };
+
+export type TodoDone = { who: string; key: string; at: i64; why: string };
+export type Reminded = { who: string; keys: string; at: i64 };
 
 // A decision a session needs from a person (questions.velt).
 export type QuestionOption = { label: string; description: string };
@@ -249,6 +253,14 @@ export type PrState = {
   markBy: string;
   markAt: i64;
   updated: i64;
+  // The last comment or review from someone outside the crew (a person, Copilot, a bot), and the
+  // last the crew posted (marked <!-- crew -->, or by CREW_GITHUB_SELF): one after the crew's
+  // last word is waiting for an answer.
+  otherAt?: i64;
+  otherBy?: string;
+  otherKind?: string; // comment | review | review comment
+  otherText?: string;
+  crewAt?: i64;
 };
 
 export type State = {
@@ -274,12 +286,18 @@ export type State = {
   memories?: Memory[];
   questions?: Question[];
   nextQuestion?: i64;
+  todoDone?: TodoDone[]; // loose ends an agent said it handled (todos.velt)
+  reminded?: Reminded[]; // the last REMIND per agent
+
   prs?: PrState[];
   prsSyncedAt?: i64; // the last full read from GitHub (ms)
   prsSyncNote?: string; // how it went ("" = fine)
   prsRemindedAt?: i64; // the last DUE reminder
   prsSyncWanted?: bool; // crew prs --sync asked for one now
   prsSyncTriedAt?: i64; // the last try, failed or not
+  // Since when crew comments carry the <!-- crew --> marker (the hub's first start with it):
+  // older comments can't be told apart, so they count as answered.
+  prsMarkerSince?: i64;
 };
 
 export class CrewError extends Error {

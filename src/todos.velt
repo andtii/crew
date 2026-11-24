@@ -1,0 +1,128 @@
+// Loose ends: what an agent (above all the coordinator) still has to follow up, worked out from
+// the hub's state rather than remembered from events. An event is said once; a busy session, a
+// summarised context or a "later" loses it. A loose end stays until what it is about changes (the
+// worker gets a message, the task is looked at, the question is answered, the comment is answered)
+// or the agent says it handled it (crew todo done <key>). The hub reminds the agent of them.
+
+import { Store, Session, OPERATOR } from "./store";
+import { ended, coordinatorOf } from "./fleet";
+import { unanswered } from "./prs";
+import { spoken } from "./questions";
+
+export type Todo = { key: string; text: string; since: i64 };
+
+const MIN: i64 = 60000;
+const IDLE_MS: i64 = 15 * MIN; // a worker waiting for its next message
+const QUESTION_MS: i64 = 10 * MIN; // a question to it, unanswered
+const UNCLAIMED_MS: i64 = 30 * MIN; // a task it posted, nobody took
+const COMMENT_MS: i64 = 10 * MIN; // a PR comment or review from outside the crew, unanswered
+const ENDED_MS: i64 = 24 * 60 * MIN; // a worker that failed or was lost, this recently
+
+function dismissed(st: Store, who: string, key: string): bool {
+  return (st.s.todoDone ?? []).some((d) => d.who === who && d.key === key);
+}
+
+function title(s: Session): string {
+  return s.title.length > 60 ? `${s.title.slice(0, 59)}…` : s.title;
+}
+
+export function todosFor(st: Store, who: string, now: i64): Todo[] {
+  const out: Todo[] = [];
+  if (who === "" || who === OPERATOR) {
+    return out;
+  }
+  for (const s of st.sessions) {
+    if (s.by !== who) {
+      continue;
+    }
+    if (s.status === "idle" && now - s.updated >= IDLE_MS) {
+      out.push({ key: `idle:${s.id}`, since: s.updated, text: `${s.id} (${title(s)}) has waited ${spoken(now - s.updated)} for its next message: crew say ${s.id} "...", or crew stop ${s.id}` });
+    } else if ((s.status === "failed" || s.status === "lost") && now - s.updated < ENDED_MS) {
+      out.push({ key: `ended:${s.id}:${s.status}`, since: s.updated, text: `${s.id} (${title(s)}) ${s.status}${s.exit !== "" ? `: ${s.exit}` : ""}. crew say ${s.id} "..." resumes it; crew todo done ended:${s.id}:${s.status} if it is handled` });
+    }
+  }
+  for (const q of st.s.questions ?? []) {
+    if (q.status === "open" && (q.to ?? "") === who && now - q.at >= QUESTION_MS) {
+      out.push({ key: `q:${q.id}`, since: q.at, text: `q${q.id} from ${q.from} has waited ${spoken(now - q.at)} for your decision: ${q.question.split("\n")[0]} (crew answer ${q.id} <n|text>, or crew escalate ${q.id} "<note>")` });
+    }
+  }
+  for (const t of st.s.tasks) {
+    if (t.from !== who) {
+      continue;
+    }
+    if ((t.status === "done" || t.status === "failed") && !(t.seenBy ?? []).includes(who)) {
+      out.push({ key: `task:${t.id}`, since: t.updated, text: `#${t.id} ${t.status}${t.claimedBy != null ? ` by ${t.claimedBy}` : ""} ${spoken(now - t.updated)} ago and you haven't looked: ${t.title} (crew show ${t.id})` });
+    } else if (t.status === "open" && now - t.created >= UNCLAIMED_MS) {
+      out.push({ key: `open:${t.id}`, since: t.created, text: `#${t.id} unclaimed for ${spoken(now - t.created)}: ${t.title} (nobody matches? crew who; crew assign ${t.id} <agent>, or crew cancel ${t.id})` });
+    }
+  }
+  // GitHub: the coordinator (or a maintainer) answers comments and reviews from outside the crew.
+  const c = coordinatorOf(st);
+  const me = st.s.agents.find((a) => a.name === who);
+  const maintainer = (c != null && c.agent === who) || (c == null && me != null && me.tags.includes("maintainer"));
+  if (maintainer) {
+    for (const p of st.s.prs ?? []) {
+      const at = p.otherAt ?? 0;
+      if (unanswered(p) && now - at >= COMMENT_MS) {
+        out.push({ key: `prc:${p.number}:${at}`, since: at, text: `#${p.number}: ${p.otherKind ?? "comment"} by ${p.otherBy ?? "?"} ${spoken(now - at)} ago, unanswered: ${p.otherText ?? ""} (answer on GitHub ending with <!-- crew -->, or crew todo done prc:${p.number}:${at})` });
+      }
+    }
+  }
+  return out.filter((t) => !dismissed(st, who, t.key)).sort((a, b) => (a.since - b.since) as f64);
+}
+
+// The agent says it handled one outside crew; a key that changes (a new comment, another failure)
+// is a new loose end.
+export function todoDone(st: Store, who: string, key: string, why: string, now: i64): bool {
+  const k = key.trim();
+  const open = todosFor(st, who, now).some((t) => t.key === k || t.key.startsWith(`${k}:`));
+  const keys = todosFor(st, who, now).filter((t) => t.key === k || t.key.startsWith(`${k}:`)).map((t) => t.key);
+  const all = st.s.todoDone ?? [];
+  for (const kk of keys) {
+    all.push({ who, key: kk, at: now, why: why.trim() });
+  }
+  st.s.todoDone = all.length > 500 ? all.slice(all.length - 500) : all;
+  return open;
+}
+
+const REMIND_CHANGED_MS: i64 = 20 * MIN;
+const REMIND_AGAIN_MS: i64 = 120 * MIN;
+const LIVE_MS: i64 = 10 * MIN;
+
+// Every minute: each live agent with loose ends hears about them, as one REMIND line: when the
+// list changed and 20 minutes passed since the last reminder, or every 2 hours regardless.
+// Returns how many were reminded.
+export function remind(st: Store, now: i64): i64 {
+  const sent = st.s.reminded ?? [];
+  const out: string[][] = []; // [agent, keys, text]
+  for (const a of st.s.agents) {
+    if (now - a.lastSeen > LIVE_MS) {
+      continue;
+    }
+    const todos = todosFor(st, a.name, now);
+    if (todos.length === 0) {
+      continue;
+    }
+    const keys = todos.map((t) => t.key).join(" ");
+    const last = sent.find((r) => r.who === a.name);
+    const due = last == null || (keys !== last.keys && now - last.at >= REMIND_CHANGED_MS) || now - last.at >= REMIND_AGAIN_MS;
+    if (!due) {
+      continue;
+    }
+    const lines = todos.slice(0, 8).map((t, i) => `${i + 1}) ${t.text}`);
+    const more = todos.length > 8 ? ` …and ${todos.length - 8} more (crew todo)` : "";
+    out.push([a.name.clone(), keys, `${todos.length} loose end${todos.length === 1 ? "" : "s"}: ${lines.join("  ")}${more}`]);
+  }
+  for (const o of out) {
+    st.emit(now, "remind", "crew", o[0], 0, o[2]);
+    const last = sent.find((r) => r.who === o[0]);
+    if (last == null) {
+      sent.push({ who: o[0], keys: o[1], at: now });
+    } else {
+      last.keys = o[1];
+      last.at = now;
+    }
+  }
+  st.s.reminded = sent;
+  return out.length as i64;
+}
