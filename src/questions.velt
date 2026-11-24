@@ -55,6 +55,10 @@ export function firstDecider(st: Store, who: string, toPerson: bool): string {
     return "";
   }
   const me = st.sessions.find((x) => x.agent === who && !ended(x));
+  // The coordinator asks a person, whoever started it (a person's own session, the CLI).
+  if (me != null && (me.role ?? "") === "coordinator") {
+    return "";
+  }
   if (me != null && me.by !== OPERATOR && me.by !== "" && me.by !== who) {
     return me.by;
   }

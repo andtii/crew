@@ -120,3 +120,11 @@ export function test_coordinator_decides_first() {
   // --person goes straight to a person.
   assertEq(ask(st, w.agent, "Urgent?", [optionOf("x")], 1, 0, 11, true).to ?? "", "");
 }
+
+// A coordinator started by another session (or the CLI) still asks a person, not its starter.
+export function test_coordinator_asks_a_person_whoever_started_it() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const c = spawnSession(st, "mac-test", "mac", null, "", "/crew lead", "", "", "", 0, "", false, "coordinator");
+  assertEq(ask(st, c.agent, "Which one?", [optionOf("a"), optionOf("b")], 1, 0, 1).to ?? "", "");
+}
