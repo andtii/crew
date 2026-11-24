@@ -444,3 +444,4 @@ input.full { width: 100%; }
 .md .md-code .when-open, .md .md-code[open] .when-closed { display: none; }
 .md .md-code[open] .when-open { display: inline; }
 .md .md-code[open] > summary { margin-bottom: 4px; }
+.send-err { margin-top: 6px; font-size: 12px; }

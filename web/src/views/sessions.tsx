@@ -460,6 +460,11 @@ function Detail(cur: Session, workers: Session[]) {
                         {talk.busy ? 'Sending…' : 'Send'}
                     </button>
                 </form>
+                {talk.error && (
+                    <div class="err send-err" role="alert">
+                        Not sent: {talk.error}. Your message is still in the box; Send tries again.
+                    </div>
+                )}
                 <div class="controls">
                     {live && (
                         <div class="ctl-group" role="group" aria-label="This turn">
