@@ -110,7 +110,8 @@ export function Tasks() {
                     ))}
                 </div>
 
-                <aside class="card side-pane">{sel ? TaskDetail(sel) : NewTask()}</aside>
+                {/* Only when there is something to show: a task, or the form you asked for. */}
+                {(sel || ui.compose) && <aside class="card side-pane">{sel ? TaskDetail(sel) : NewTask()}</aside>}
             </div>
         </div>
     );
@@ -130,7 +131,7 @@ function NewTask() {
             <h2>New task</h2>
             <label class="field">
                 Title
-                <input placeholder="e.g. Fix #2041 on Windows" model={() => form.title} />
+                <input placeholder="e.g. Fix #2041 on Windows" model={() => form.title} autofocus />
             </label>
             <label class="field">
                 Brief
@@ -168,9 +169,14 @@ function NewTask() {
                     ? 'No agent matches right now; it waits until one joins.'
                     : `Matches ${matching.length} agent${matching.length === 1 ? '' : 's'}: ${matching.slice(0, 4).map((a) => a.name).join(', ')}${matching.length > 4 ? '…' : ''}`}
             </p>
-            <button class="btn primary full" type="submit">
-                Post task
-            </button>
+            <div class="row-gap">
+                <button class="btn primary grow" type="submit">
+                    Post task
+                </button>
+                <button class="btn ghost" type="button" onClick={() => (ui.compose = false)}>
+                    Cancel
+                </button>
+            </div>
         </form>
     );
 }
