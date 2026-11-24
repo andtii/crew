@@ -104,14 +104,16 @@ function find(st: Store, n: i64): PrState | null {
   return (st.s.prs ?? []).find((p) => p.number === n) ?? null;
 }
 
-// The PR's entry, made when the ledger hasn't seen it yet (a comment before any PR event).
+// The PR's entry, made when the ledger hasn't seen it yet (a comment before any PR event). Its
+// last push is unknown (0) until a pull_request event or a sync says: `now` would read as a push
+// after a verdict whose delivery came late.
 function entry(st: Store, n: i64, now: i64): PrState {
   const have = find(st, n);
   if (have != null) {
     return have;
   }
   const p: PrState = {
-    number: n, title: "", author: "", draft: false, head: "", openedAt: now, readyAt: 0, pushedAt: now,
+    number: n, title: "", author: "", draft: false, head: "", openedAt: now, readyAt: 0, pushedAt: 0,
     verdict: "", verdictAt: 0, verdictBy: "", verdictHead: "", review: "", reviewAt: 0,
     mark: "", markBy: "", markAt: 0, updated: now,
   };
@@ -308,11 +310,14 @@ export function parseSyncPage(text: string, now: i64): SyncPage {
   return { prs: out, next: more ? (prs?.pageInfo?.endCursor ?? "") : "" };
 }
 
-// Merges a full read of the open PRs into the ledger: PRs no longer open go, new ones come, and
-// for the rest the later of what the webhooks and the API know wins. Marks stay.
-export function mergeSync(st: Store, open: PrState[], now: i64): void {
+// Merges a read of the open PRs into the ledger: new ones come, and for the rest the later of
+// what the webhooks and the API know wins; marks stay. Only a `complete` read (every page) removes
+// the PRs it didn't see: a partial one can't tell closed from not fetched.
+export function mergeSync(st: Store, open: PrState[], now: i64, complete: bool = true): void {
   const numbers = open.map((p) => p.number);
-  st.s.prs = (st.s.prs ?? []).filter((p) => numbers.includes(p.number));
+  if (complete) {
+    st.s.prs = (st.s.prs ?? []).filter((p) => numbers.includes(p.number));
+  }
   for (const g of open) {
     const e = find(st, g.number);
     if (e == null) {

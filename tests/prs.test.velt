@@ -117,3 +117,23 @@ export function test_due_reminder() {
   markPr(st, "lead", 5, "train-1120", now);
   assertEq(dueText(st, now, H), "");
 }
+
+// Review feedback: a verdict comment delivered late, for a PR the ledger hadn't seen, is not a
+// push after the verdict; and a partial read from GitHub removes nothing.
+export function test_late_comment_and_partial_sync() {
+  const st = new Store(emptyState());
+  const now = Date.parse("2026-11-20T15:00:00Z") as i64;
+  // Written at 12:00, delivered at 15:00.
+  ledgerEvent(st, "issue_comment", comment(20, "x\nVerdict: CHANGES NEEDED", "2026-11-20T12:00:00Z"), now);
+  assertEq(statusOfPr(st, 20), WAITING_AUTHOR);
+  ledgerEvent(st, "issue_comment", comment(21, "Verdict: APPROVE", "2026-11-20T12:00:00Z"), now);
+  assertEq(statusOfPr(st, 21), APPROVED_NOT_LANDED);
+  markPr(st, "lead", 21, "train-1120", now);
+  const page = parseSyncPage(PAGE, now);
+  mergeSync(st, page.prs, now, false);
+  assertEq(statusOfPr(st, 21), APPROVED_NOT_LANDED);
+  assertEq(prRows(st, false).find((r) => r.number === 21)?.mark ?? "", "train-1120");
+  assertEq(statusOfPr(st, 10), RE_REVIEW_DUE);
+  mergeSync(st, page.prs, now, true);
+  assertEq(statusOfPr(st, 21), "none");
+}

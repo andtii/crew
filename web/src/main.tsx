@@ -534,7 +534,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                     )}
                     {st.prs.length > 0 && (
                         <div class="prboard">
-                            {PR_STATUSES.filter((status) => st.prs.some((p) => p.status === status)).map((status) => (
+                            {PR_STATUSES.map((status) => (
                                 <div key={status} class="prcol">
                                     <div class="prhead">
                                         {status} <span class="dim">{st.prs.filter((p) => p.status === status).length}</span>

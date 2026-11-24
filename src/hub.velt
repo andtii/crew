@@ -587,7 +587,8 @@ async function syncPrs(store: shared<Mutex<Store>>, repo: string): Promise<strin
     }
     const open: PrState[] = [];
     let cursor = "";
-    for (let page = 0; page < 10; page++) {
+    // Up to 20 pages (1,000 PRs) an hour; past that the read is partial and removes nothing.
+    for (let page = 0; page < 20; page++) {
       const args = ["api", "graphql", "-f", `query=${SYNC_QUERY}`, "-f", `owner=${repo.slice(0, cut)}`, "-f", `name=${repo.slice(cut + 1)}`];
       if (cursor !== "") {
         args.push("-f", `cursor=${cursor}`);
@@ -605,11 +606,13 @@ async function syncPrs(store: shared<Mutex<Store>>, repo: string): Promise<strin
         break;
       }
     }
+    const complete = cursor === "";
+    const got = open.length;
     store.with((s) => {
-      mergeSync(s, open, nowMs());
+      mergeSync(s, open, nowMs(), complete);
       s.dirty = true;
     });
-    return "";
+    return complete ? "" : `partial: the first ${got} open PRs (closed ones beyond them stay until a webhook says)`;
   } catch (e) {
     return `cannot run gh: ${e.message}`;
   }
@@ -624,13 +627,16 @@ async function prLoop(store: shared<Mutex<Store>>, repo: string, logPath: string
   while (true) {
     const now = nowMs();
     const syncEvery = hours("CREW_PR_SYNC_HOURS", 1.0);
-    const wanted: bool = store.with((s) => (s.s.prsSyncWanted ?? false) || now - (s.s.prsSyncedAt ?? 0) >= syncEvery);
+    // Due by the clock, unless the last try failed less than 15 minutes ago (gh logged out, say):
+    // then the next try waits, instead of a gh call and a log line every minute.
+    const wanted: bool = store.with((s) => (s.s.prsSyncWanted ?? false) || (now - (s.s.prsSyncedAt ?? 0) >= syncEvery && now - (s.s.prsSyncTriedAt ?? 0) >= 900000));
     if (repo !== "" && (started || wanted)) {
       const note = await syncPrs(store.clone(), repo);
       const n: i64 = store.with((s) => {
         s.s.prsSyncWanted = false;
         s.s.prsSyncNote = note;
-        if (note === "") {
+        s.s.prsSyncTriedAt = nowMs();
+        if (note === "" || note.startsWith("partial")) {
           s.s.prsSyncedAt = nowMs();
         }
         s.dirty = true;

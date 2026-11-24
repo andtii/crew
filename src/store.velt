@@ -235,6 +235,7 @@ export type State = {
   prsSyncNote?: string; // how it went ("" = fine)
   prsRemindedAt?: i64; // the last DUE reminder
   prsSyncWanted?: bool; // crew prs --sync asked for one now
+  prsSyncTriedAt?: i64; // the last try, failed or not
 };
 
 export class CrewError extends Error {
