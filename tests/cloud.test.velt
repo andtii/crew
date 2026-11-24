@@ -14,10 +14,12 @@ export function test_hooks_merge() {
   assert(!after.includes("/old/crew"));
   assert(after.includes(`\\"/usr/local/bin/crew\\" session-start`));
   assert(after.includes(`\\"/usr/local/bin/crew\\" session-end`));
+  assert(after.includes(`\\"/usr/local/bin/crew\\" session-stop`));
   assert(v.get("hooks")?.get("PreToolUse") != null);
   // Again: still one crew hook each.
   const twice = JsonValue.parse(withHooks(after, "/usr/local/bin/crew"));
   assertEq(twice.get("hooks")?.get("SessionEnd")?.len() ?? 0, 1);
+  assertEq(twice.get("hooks")?.get("Stop")?.len() ?? 0, 1);
   assert(withHooks("", "crew").includes(`\\"crew\\" session-start`));
 }
 

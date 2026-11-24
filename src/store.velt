@@ -11,6 +11,7 @@ export type Agent = {
   lastSeen: i64;
   profile?: string; // the Claude Code profile (CLAUDE_CONFIG_DIR) the session runs under
   link?: string; // a cloud session's page on claude.ai
+  lastWatch?: i64; // when its `crew watch` last long-polled; 0 or missing: it never ran one
 };
 
 export type Note = { at: i64; by: string; text: string };

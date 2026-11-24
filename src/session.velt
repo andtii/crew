@@ -1,16 +1,17 @@
 // Claude Code hooks: `crew session-start` joins every new session to the crew and tells Claude
-// how to take part; `crew session-end` leaves. Both always exit 0 and stay quiet when no hub is
-// up, so a session never waits on the crew.
+// how to take part; `crew session-end` leaves; `crew session-stop` keeps Claude going when its
+// `crew watch` has stopped, until it starts it again. All of them always exit 0 and stay quiet
+// when no hub is up, so a session never waits on the crew.
 
 import { readAll, stdin } from "velt/process";
 import { appendFileSync } from "velt/fs";
 import { platform, hostname } from "velt/os";
 import { timeout } from "velt/task";
-import { call, chosenName, hubUrl, sessionName, setting, tagsSetting, profileName } from "./client";
+import { call, chosenName, hubUrl, sessionName, setting, tagsSetting, profileName, readWatch, forgetWatch, WatchBeat } from "./client";
 import { cloudSessionId, cloudLink } from "./cloud";
 import { Agent } from "./store";
 
-type HookInput = { session_id?: string; cwd?: string; source?: string };
+type HookInput = { session_id?: string; cwd?: string; source?: string; stop_hook_active?: bool };
 
 async function input(): Promise<HookInput> {
   if (stdin.isTTY) {
@@ -25,7 +26,7 @@ async function input(): Promise<HookInput> {
 
 const GUIDE = `You are connected to the crew: Claude Code sessions on other machines (macOS, Linux, Windows) that hand tasks to each other through a hub. The human operator watches and steers from a dashboard.
 
-- Start \`crew watch\` with the Monitor tool now; re-arm it whenever it ends (it ends after 29 minutes). It prints one line per event: NEW TASK, NOTE, DONE, FAILED, MSG, and GitHub events if you are tagged github.
+- Start \`crew watch\` with the Monitor tool now, with timeout_ms 1800000 (the most the Monitor allows; its 5-minute default cuts the watch short). It prints one line per event: NEW TASK, NOTE, DONE, FAILED, MSG, and GitHub events if you are tagged github. It ends after 29 minutes with a WATCH ENDED line: start it again then, every time, or the crew stops reaching you.
 - Keep \`crew status "<what you're doing, with #PR and #issue numbers>"\` current; the dashboard links the numbers.
 - Delegate work another machine should do: \`crew post "<title>" --body-file <brief> [--os win32|linux|darwin] [--tags t] [--to name]\`. The brief is all the worker gets.
 - On NEW TASK for you: \`crew show <id>\`, \`crew claim <id>\` if you can do it, \`crew note <id> "<progress or question>"\`, then \`crew done <id> "<result, PR link>"\` or \`crew fail <id> "<why>"\`.
@@ -69,15 +70,52 @@ export async function sessionStart(): Promise<void> {
   }
 }
 
+// The name the hooks act as: the one this session chose with `crew join`, else the derived one.
+function hookName(sid: string): string {
+  const chosen = chosenName(sid);
+  return setting("CREW_NAME") !== "" ? setting("CREW_NAME") : chosen !== "" ? chosen : sessionName(sid);
+}
+
 export async function sessionEnd(): Promise<void> {
   const inp = await input();
-  // A resumed session that chose a name with `crew join` keeps it.
-  const sid = inp.session_id ?? "";
-  const chosen = chosenName(sid);
-  const name = setting("CREW_NAME") !== "" ? setting("CREW_NAME") : chosen !== "" ? chosen : sessionName(sid);
+  const name = hookName(inp.session_id ?? "");
+  forgetWatch(name);
   try {
     await timeout(call({ op: "leave", as: name }), 3000);
   } catch (e) {
     // the hub is gone or never was: nothing to undo
+  }
+}
+
+// A running watch writes its file before every long poll (at most ~30 s apart); older than this
+// it was killed (the Monitor's timeout, TaskStop) without saying so.
+const WATCH_STALE_MS: i64 = 75000;
+
+type StopReply = { decision: string; reason: string };
+
+// What the Stop hook says, from this session's watch file: "" lets Claude stop. A session that
+// never ran a watch isn't asked to (it isn't taking part), and once Claude has been sent back
+// (`again`) it may stop, so the hook can never keep it going in a loop.
+export function stopReason(beat: WatchBeat | null, now: i64, again: bool): string {
+  if (again || beat == null) {
+    return "";
+  }
+  if (beat.running && now - beat.at < WATCH_STALE_MS) {
+    return "";
+  }
+  const mins = (now - beat.at) / 60000;
+  const when = mins < 1 ? "just now" : `${mins} min ago`;
+  return `Your \`crew watch\` stopped (${when}), so new tasks, notes and messages from the crew don't reach you. Start \`crew watch\` again with the Monitor tool (timeout_ms 1800000), then carry on or stop.`;
+}
+
+export async function sessionStop(): Promise<void> {
+  if (setting("CREW_DISABLE") === "1") {
+    return;
+  }
+  const inp = await input();
+  const reason = stopReason(readWatch(hookName(inp.session_id ?? "")), Date.now() as i64, inp.stop_hook_active ?? false);
+  if (reason !== "") {
+    const reply: StopReply = { decision: "block", reason };
+    console.log(JSON.stringify(reply));
   }
 }

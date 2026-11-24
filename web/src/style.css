@@ -120,6 +120,8 @@ input.full { width: 100%; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--gone); flex: 0 0 auto; display: inline-block; }
 .dot.live, .dot.col-finished, .dot.tone-ok { background: var(--ok); }
 .dot.quiet, .dot.col-claimed, .dot.tone-warn { background: var(--warn); }
+/* A stopped watch: hollow, so it reads apart from quiet without relying on colour alone. */
+.dot.lapsed { background: transparent; box-shadow: inset 0 0 0 2px var(--warn); }
 .dot.col-open, .dot.tone-accent { background: var(--accent); }
 .count { color: var(--dim); font-weight: 500; }
 .filter-chip { display: inline-flex; align-items: center; gap: 4px; min-height: 34px; padding: 0 4px 0 12px; border-radius: 999px;
@@ -287,7 +289,7 @@ input.full { width: 100%; }
 .compose-bar label { display: flex; }
 .legend { display: inline-flex; gap: 14px; font-size: 12px; color: var(--dim); }
 .legend > span { display: inline-flex; align-items: center; gap: 6px; }
-.agent-row { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1fr) 90px; gap: 16px; align-items: start; padding: 13px 20px; border-top: 1px solid var(--line-soft); }
+.agent-row { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1fr) 140px; gap: 16px; align-items: start; padding: 13px 20px; border-top: 1px solid var(--line-soft); }
 .agent-headrow { padding: 10px 20px; font-size: 12px; color: var(--dim); font-weight: 600; text-transform: uppercase; letter-spacing: .05em; border-top: 0; }
 .agent-row.gone .agent-name .mono { color: var(--text-2); }
 .agent-name { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }

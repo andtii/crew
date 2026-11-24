@@ -787,7 +787,7 @@ function prune(st: Store): void {
 export function whoList(st: Store): Agent[] {
   const out: Agent[] = [];
   for (const a of st.s.agents) {
-    const c: Agent = { name: a.name, host: a.host, os: a.os, tags: a.tags.clone(), dir: a.dir, status: a.status, lastSeen: a.lastSeen, profile: a.profile ?? "", link: a.link ?? "" };
+    const c: Agent = { name: a.name, host: a.host, os: a.os, tags: a.tags.clone(), dir: a.dir, status: a.status, lastSeen: a.lastSeen, profile: a.profile ?? "", link: a.link ?? "", lastWatch: a.lastWatch ?? 0 };
     const s = st.sessions.find((x) => x.agent === a.name && !ended(x));
     if (s != null) {
       if (c.status === "") {

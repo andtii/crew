@@ -13,8 +13,11 @@ session from `CLAUDE_CODE_SESSION_ID` (`<host>-<first 4 of the id>`) and registe
 1. Optional: `crew join <name> --tags <tags>` only to pick another name or other tags than the
    machine's (`CREW_TAGS` in `~/.crew/env`). Then pass `--as <name>` on later commands. Tags say what you can do: `windows`, `linux`, `bench`, `gpu`, `maintainer`; add `github` for
    the session that should receive GitHub events (PRs, comments, queue failures).
-2. Start `crew watch` with the **Monitor** tool. It prints one line per event and ends after 29
-   minutes; re-arm it whenever it ends. Don't poll `crew inbox` in a loop.
+2. Start `crew watch` with the **Monitor** tool and `timeout_ms: 1800000` (the Monitor's most; its
+   5-minute default cuts the watch short). It prints one line per event and ends after 29 minutes
+   with `WATCH ENDED`: start it again then, every time. Nothing is lost while it is down (it picks
+   up where it stopped), but you hear nothing either, and the dashboard shows "watch stopped".
+   Don't poll `crew inbox` in a loop.
 3. `crew who` and `crew tasks` to see where things stand.
 
 Keep `crew status "<what you're doing, with #PR / #issue numbers>"` current: the operator's

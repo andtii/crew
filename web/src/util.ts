@@ -13,12 +13,18 @@ export function when(ms: number): string {
     return ms > 0 ? new Date(ms).toLocaleString() : '';
 }
 
-export type Liveness = 'live' | 'quiet' | 'gone';
+export type Liveness = 'live' | 'lapsed' | 'quiet' | 'gone';
 
+// 'lapsed': the session ran `crew watch` but it stopped (a running one long-polls every 25 s), so
+// it is there but hears nothing until it starts the watch again. After a day it counts as gone.
 export function liveness(a: Agent, now: number): Liveness {
     const s = (now - a.lastSeen) / 1000;
+    const w = a.lastWatch ?? 0;
+    if (w > 0 && now - w > 90000 && s < 86400) return 'lapsed';
     return s < 120 ? 'live' : s < 1800 ? 'quiet' : 'gone';
 }
+
+export const LIVENESS_TEXT: Record<Liveness, string> = { live: 'Live', lapsed: 'Watch stopped', quiet: 'Quiet', gone: 'Gone' };
 
 const REF = /#(\d+)/g;
 

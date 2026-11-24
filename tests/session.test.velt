@@ -1,0 +1,16 @@
+import { stopReason } from "../src/session";
+
+// The Stop hook sends Claude back only when this session's watch has stopped, and only once.
+export function test_stop_hook_only_for_a_stopped_watch() {
+  const now: i64 = 10000000;
+  // Never ran a watch: not taking part, so not asked.
+  assertEq(stopReason(null, now, false), "");
+  // Running: its file was written moments ago.
+  assertEq(stopReason({ running: true, at: now - 20000 }, now, false), "");
+  // Ended by itself (WATCH ENDED): sent back at once.
+  assert(stopReason({ running: false, at: now - 1000 }, now, false).includes("Start `crew watch` again"));
+  // Killed without a word (the Monitor's timeout): its file went stale.
+  assert(stopReason({ running: true, at: now - 300000 }, now, false).includes("5 min ago"));
+  // Already sent back once this stop: let it stop, never a loop.
+  assertEq(stopReason({ running: false, at: now - 1000 }, now, true), "");
+}

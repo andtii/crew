@@ -16,10 +16,10 @@ import { mkdirSync, realpathSync, readDirSync, statSync } from "velt/fs";
 import { exec } from "velt/process/child";
 import { Session, Runner, Alert, HandoffRecord, LoginRecord } from "./store";
 import { HttpServer } from "http-server";
-import { sessionStart, sessionEnd } from "./session";
+import { sessionStart, sessionEnd, sessionStop } from "./session";
 import { Agent, Task, Event, seen } from "./store";
 import {
-  UsageError, call, hubUrl, profileName, whoAmI, tagsSetting, derivedName, defaultName, rememberName, forgetName, readSeq, writeSeq, home,
+  UsageError, call, hubUrl, profileName, whoAmI, tagsSetting, derivedName, defaultName, rememberName, forgetName, readSeq, writeSeq, home, writeWatch, forgetWatch,
 } from "./client";
 import { cwd } from "velt/process";
 import { setting } from "./client";
@@ -75,6 +75,7 @@ script; every session there joins as cloud-<id> (tag cloud), linked to its claud
   crew dist                       what the hub can hand out
   crew session-start              SessionStart: join as <host>-<dir>-<id>, set CREW_AS, print the guide
   crew session-end                SessionEnd: leave
+  crew session-stop               Stop: keep Claude going until it re-arms a crew watch that stopped
 
 Sessions crew starts by itself (a runner on the machine starts Claude Code; see crew runner):
   crew runner [--name <n>] [--root <dir>,<dir>] [--no-bypass] [--claude <path>] [--log <file>]
@@ -151,7 +152,7 @@ The PR ledger (the hub remembers each open PR's verdict and pushes; needs crew h
 Messages and events:
   crew send <name|all> <text>
   crew inbox                      events since you last looked
-  crew watch [--minutes 29]       one line per event as it happens (for a Monitor)
+  crew watch [--minutes 29]       one line per event as it happens (for a Monitor; ends with WATCH ENDED)
 `;
 
 function parser(): ArgParser {
@@ -978,6 +979,9 @@ async function run(argv: string[]): Promise<void> {
     case "session-end":
       await sessionEnd();
       return;
+    case "session-stop":
+      await sessionStop();
+      return;
     case "hub-url":
       console.log(await hubUrl(a.flag("fresh")));
       return;
@@ -1003,6 +1007,7 @@ async function run(argv: string[]): Promise<void> {
       const me = whoAmI(asFlag);
       const r = JSON.parse<{ released: i64 }>(await call({ op: "leave", as: me }));
       forgetName(me);
+      forgetWatch(me);
       console.log(`${me} left${r.released > 0 ? `; ${r.released} claimed task(s) back to open` : ""}`);
       return;
     }
@@ -1022,7 +1027,10 @@ async function run(argv: string[]): Promise<void> {
         const tags = ag.tags.length > 0 ? ` [${ag.tags.join(",")}]` : "";
         const prof = ag.profile ?? "";
         const where = ag.host !== "" ? `${ag.os}@${ag.host}` : "(not joined)";
-        console.log(`${ag.name}  ${where}${prof !== "" ? `/${prof}` : ""}${tags}  ${st}  seen ${ago(ag.lastSeen)}  ${ag.dir}`);
+        // Its watch long-polled once but not lately: the session is there but hears nothing.
+        const lw = ag.lastWatch ?? 0;
+        const deaf = lw > 0 && (Date.now() as i64) - lw > 90000 ? `  (watch stopped ${ago(lw)})` : "";
+        console.log(`${ag.name}  ${where}${prof !== "" ? `/${prof}` : ""}${tags}  ${st}  seen ${ago(ag.lastSeen)}${deaf}  ${ag.dir}`);
       }
       if (hidden > 0) {
         console.log(`(${hidden} more not seen for an hour: crew who --all)`);
@@ -1117,10 +1125,13 @@ async function run(argv: string[]): Promise<void> {
     }
     case "watch": {
       const me = whoAmI(asFlag);
-      const until = (Date.now() as i64) + ((a.getInt("minutes") ?? 29) * 60000);
+      const minutes = a.getInt("minutes") ?? 29;
+      const until = (Date.now() as i64) + minutes * 60000;
       let since = readSeq(me);
       let failures = 0;
       while ((Date.now() as i64) < until) {
+        // The Stop hook reads this to tell a running watch from one that has stopped.
+        writeWatch(me, true, Date.now() as i64);
         try {
           const p = await poll(me, since, 25);
           failures = 0;
@@ -1136,6 +1147,10 @@ async function run(argv: string[]): Promise<void> {
           await delay(5000);
         }
       }
+      // Claude Code's Monitor allows 30 minutes at most, so the watch ends first and says so: the
+      // line reaches Claude as an event, which is what gets the watch started again.
+      writeWatch(me, false, Date.now() as i64);
+      console.log(`WATCH ENDED after ${minutes} minute${minutes === 1 ? "" : "s"}: start \`crew watch\` again with the Monitor tool (timeout_ms 1800000) to keep hearing the crew.`);
       return;
     }
     default:
