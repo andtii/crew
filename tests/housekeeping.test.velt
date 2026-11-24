@@ -1,0 +1,59 @@
+import { emptyState, Store, OPERATOR } from "../src/store";
+import { runnerJoin, spawnSession, report, LineIn } from "../src/fleet";
+import { tidy } from "../src/housekeeping";
+import { say } from "../src/log";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "velt/fs";
+import { tmpdir } from "velt/os";
+
+const DAY: i64 = 86400000;
+
+// Housekeeping drops what nobody needs (ended sessions and finished tasks after the keep time,
+// long transcripts of ended sessions, agents gone for days) and keeps what is live or referenced.
+export function test_tidy_keeps_what_is_live() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const old = spawnSession(st, OPERATOR, "mac", null, "", "old job", "", "", "", 0);
+  const recent = spawnSession(st, OPERATOR, "mac", null, "", "recent job", "", "", "", 0);
+  const live = spawnSession(st, OPERATOR, "mac", null, "", "live job", "", "", "", 0);
+  const many: LineIn[] = [];
+  for (let i = 0; i < 300; i++) {
+    many.push({ kind: "assistant", text: `line ${i}` });
+  }
+  report(st, "mac", old.id, many, "exited", "c1", 0.1, "", "", 1 * DAY);
+  report(st, "mac", recent.id, many, "exited", "c2", 0.1, "", "", 18 * DAY);
+  report(st, "mac", live.id, many, "working", "c3", -1.0, "", "", 1 * DAY);
+  // Tasks: one finished long ago, one finished lately, one open long ago.
+  const t1 = st.post("lead", "old done", "", null, null, [], 0);
+  st.claim("worker-gone", t1.id, 0);
+  st.finish("worker-gone", t1.id, "done", "ok", 1 * DAY);
+  const t2 = st.post("lead", "recent done", "", null, null, [], 18 * DAY);
+  st.claim("w2", t2.id, 18 * DAY);
+  st.finish("w2", t2.id, "done", "ok", 18 * DAY);
+  const t3 = st.post("lead", "still open", "", "agent-old-but-needed", null, [], 0);
+  // Agents: gone for days, recent, gone but named in an open task.
+  st.touch("agent-gone", 0);
+  st.touch("agent-recent", 19 * DAY);
+  st.touch("agent-old-but-needed", 0);
+  const t = tidy(st, 20 * DAY, 14);
+  assertEq(st.sessions.map((s) => s.id).join(","), `${recent.id},${live.id}`);
+  assertEq(st.sessions[0].lines.length, 100);
+  assertEq(st.sessions[1].lines.length, 301);
+  assertEq(st.s.tasks.map((x) => x.id).join(","), `${t2.id},${t3.id}`);
+  const names = st.s.agents.map((a) => a.name);
+  assert(!names.includes("agent-gone"));
+  assert(names.includes("agent-recent"));
+  assert(names.includes("agent-old-but-needed"));
+  assertEq(`${t.sessions}/${t.tasks}`, "1/1");
+}
+
+// A log over 5 MB moves to <file>.1 and starts again.
+export function test_log_rotates() {
+  const d = `${tmpdir()}/crew-log-${Date.now()}`;
+  mkdirSync(d, { recursive: true });
+  const path = `${d}/hub.log`;
+  writeFileSync(path, "x".repeat(5300000));
+  say(path, "after rotation");
+  assert(existsSync(`${path}.1`));
+  assert(readFileSync(path).includes("after rotation"));
+  assert(readFileSync(path).length < 100);
+}

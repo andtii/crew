@@ -338,6 +338,20 @@ ended. crew then writes the notes from the end of its transcript, what it held a
 worked (the successor is told to check git there first), and kills it. A plain `relieve` of such a
 session does the same. The dashboard has Relieve and Hand over now buttons.
 
+## Housekeeping
+
+The hub keeps its state in one file and writes it on every change, so it drops what nobody needs,
+at start and every hour:
+
+- an ended session's transcript after a day (its last 100 lines stay), the session itself after
+  `CREW_KEEP_DAYS` (default 14);
+- finished tasks (done, failed, cancelled) after `CREW_KEEP_DAYS`, and beyond the newest 500;
+- agents not seen for 3 days that no live session or open task refers to.
+
+Events (2,000), handovers (100), sign-ins (50), answered questions (50) and alerts are capped as
+they come. Logs (`--log`, the runner's too) move to `<file>.1` at 5 MB, and of the state files
+moved aside as unreadable only the newest 3 are kept.
+
 ## Alerts
 
 The hub looks at the crew every 30 seconds and tells you what needs a person, once:

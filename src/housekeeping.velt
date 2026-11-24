@@ -1,0 +1,90 @@
+// Housekeeping: what the hub keeps grows with every session, task and agent, and the whole state
+// is written on every change. At start and every hour it drops what nobody needs any more:
+//   - an ended session's transcript after a day (its last 100 lines stay), the session after
+//     CREW_KEEP_DAYS (14);
+//   - finished tasks (done, failed, cancelled) after CREW_KEEP_DAYS, and beyond the newest 500;
+//   - agents not seen for 3 days that no live session or open task refers to, with their
+//     reminder and loose-end records.
+
+import { Store } from "./store";
+import { ended } from "./fleet";
+
+const DAY: i64 = 86400000;
+const TRIM_AFTER: i64 = DAY;
+const TRIM_TO: i64 = 100;
+const AGENT_GONE: i64 = 3 * DAY;
+const MAX_FINISHED: i64 = 500;
+
+export type Tidied = { sessions: i64; trimmed: i64; tasks: i64; agents: i64 };
+
+function finished(status: string): bool {
+  return status === "done" || status === "failed" || status === "cancelled";
+}
+
+export function tidy(st: Store, now: i64, keepDays: i64): Tidied {
+  const keep = (keepDays > 0 ? keepDays : 14) * DAY;
+  const out: Tidied = { sessions: 0, trimmed: 0, tasks: 0, agents: 0 };
+
+  // Sessions: transcripts of ended ones cut after a day, the sessions dropped after `keep`.
+  for (const s of st.sessions) {
+    if (ended(s) && now - s.updated > TRIM_AFTER && s.lines.length > TRIM_TO) {
+      s.lines = s.lines.slice(s.lines.length - TRIM_TO);
+      out.trimmed++;
+    }
+  }
+  const before = st.sessions.length;
+  const kept = st.sessions.filter((s) => !(ended(s) && now - s.updated > keep));
+  if (kept.length < before) {
+    const ids = kept.map((s) => s.id);
+    st.setSessions(kept);
+    st.s.handoffs = (st.s.handoffs ?? []).filter((h) => ids.includes(h.toSession) || now - h.at <= keep);
+    out.sessions = (before - kept.length) as i64;
+  }
+
+  // Tasks: finished ones after `keep`, and beyond the newest MAX_FINISHED finished.
+  const tasksBefore = st.s.tasks.length;
+  let tasks = st.s.tasks.filter((t) => !(finished(t.status) && now - t.updated > keep));
+  const done = tasks.filter((t) => finished(t.status)).toSorted((a, b) => (b.updated - a.updated) as f64);
+  if (done.length > MAX_FINISHED) {
+    const cut = done[MAX_FINISHED - 1].updated;
+    tasks = tasks.filter((t) => !finished(t.status) || t.updated >= cut);
+  }
+  if (tasks.length < tasksBefore) {
+    st.s.tasks = tasks;
+    out.tasks = (tasksBefore - tasks.length) as i64;
+  }
+
+  // Agents: gone for 3 days, and nothing live refers to them.
+  const live = st.sessions.filter((s) => !ended(s)).map((s) => s.agent);
+  const inTasks: string[] = [];
+  for (const t of st.s.tasks) {
+    if (!finished(t.status)) {
+      inTasks.push(t.from);
+      if (t.to != null) {
+        inTasks.push(t.to ?? "");
+      }
+      if (t.claimedBy != null) {
+        inTasks.push(t.claimedBy ?? "");
+      }
+    }
+  }
+  const agentsBefore = st.s.agents.length;
+  const agents = st.s.agents.filter((a) => now - a.lastSeen <= AGENT_GONE || live.includes(a.name) || inTasks.includes(a.name));
+  if (agents.length < agentsBefore) {
+    const names = agents.map((a) => a.name);
+    st.s.agents = agents;
+    st.s.reminded = (st.s.reminded ?? []).filter((r) => names.includes(r.who));
+    st.s.todoDone = (st.s.todoDone ?? []).filter((d) => names.includes(d.who));
+    out.agents = (agentsBefore - agents.length) as i64;
+  }
+  return out;
+}
+
+export function tidiedText(t: Tidied): string {
+  const parts: string[] = [];
+  if (t.sessions > 0) parts.push(`${t.sessions} ended session(s)`);
+  if (t.trimmed > 0) parts.push(`${t.trimmed} transcript(s) cut to their last ${TRIM_TO} lines`);
+  if (t.tasks > 0) parts.push(`${t.tasks} finished task(s)`);
+  if (t.agents > 0) parts.push(`${t.agents} agent(s) gone for days`);
+  return parts.join(", ");
+}
