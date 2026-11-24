@@ -1,0 +1,80 @@
+import { emptyState, Store } from "../src/store";
+import { ask, answer, decideDue, openQuestions, optionOf, durationMs, spoken } from "../src/questions";
+import { conditions } from "../src/alerts";
+import { claudeArgs } from "../src/claude";
+
+const H: i64 = 3600000;
+
+// A question is held until someone answers; the answer goes to the asker (only), as an ANSWER
+// event; an open question is an alert (the push that reaches a person away); answered, it isn't.
+export function test_held_until_answered() {
+  const st = new Store(emptyState());
+  const q = ask(st, "mac-s8", "Merge #3605 now or wait for #3600?", [optionOf("Merge now: CI is green"), optionOf("Wait: #3600 touches the same files")], 2, 0, 0);
+  assertEq(q.id, 1);
+  assertEq(q.options[1].label, "Wait");
+  assertEq(q.options[1].description, "#3600 touches the same files");
+  assertEq(st.s.events[st.s.events.length - 1].kind, "question");
+  assert(conditions(st, 10).some((c) => c.key === "question:q1" && c.text.includes("Recommended: Wait")));
+  // Hours later: still held (no deciding by itself).
+  assertEq(decideDue(st, 20 * H), 0);
+  assertEq(openQuestions(st).length, 1);
+  answer(st, "operator", 1, 1, "", 21 * H);
+  const e = st.s.events[st.s.events.length - 1];
+  assertEq(`${e.kind}:${e.to ?? ""}`, "answer:mac-s8");
+  assert(e.text.includes("Merge now"));
+  assertEq(openQuestions(st).length, 0);
+  assert(!conditions(st, 22 * H).some((c) => c.key === "question:q1"));
+  let twice = false;
+  try {
+    answer(st, "operator", 1, 2, "", 22 * H);
+  } catch (e2) {
+    twice = e2.status === 409;
+  }
+  assert(twice);
+}
+
+// With --decide-after, nobody answering in time means the recommendation is taken; a free answer
+// in your own words works too.
+export function test_decides_itself_when_asked_to() {
+  const st = new Store(emptyState());
+  ask(st, "lead", "Which branch name?", [optionOf("fix/pool"), optionOf("pool-race")], 1, 8 * H, 0);
+  assertEq(decideDue(st, 7 * H), 0);
+  assertEq(decideDue(st, 8 * H), 1);
+  const q = openQuestions(st);
+  assertEq(q.length, 0);
+  const e = st.s.events[st.s.events.length - 1];
+  assert(e.text.includes("fix/pool (nobody answered in time: your recommendation)"));
+  ask(st, "lead", "Anything else?", [], 0, 0, 1);
+  answer(st, "operator", 2, 0, "Yes: rebase on main first", 2);
+  assert(st.s.events[st.s.events.length - 1].text.includes("Yes: rebase on main first"));
+}
+
+export function test_ask_checks() {
+  const st = new Store(emptyState());
+  let bad = "";
+  try {
+    ask(st, "x", "q?", [optionOf("a")], 0, H, 0);
+  } catch (e) {
+    bad = e.message;
+  }
+  assert(bad.includes("needs a recommendation"));
+  try {
+    ask(st, "x", "q?", [optionOf("a")], 3, 0, 0);
+  } catch (e) {
+    bad = e.message;
+  }
+  assert(bad.includes("1 to 1"));
+  assertEq(durationMs("8h"), 8 * H);
+  assertEq(durationMs("30m"), 1800000);
+  assertEq(durationMs("1d"), 24 * H);
+  assertEq(durationMs("soon"), 0);
+  // Sessions crew starts can't use Claude Code's own picker (nobody answers it headless).
+  assert(claudeArgs("bypassPermissions", "", "").join(" ").includes("--disallowedTools AskUserQuestion"));
+}
+
+export function test_spoken_durations() {
+  assertEq(spoken(600000), "10m");
+  assertEq(spoken(8 * H), "8h");
+  assertEq(spoken(90 * 60000), "1h 30m");
+  assertEq(spoken(30 * H), "1d 6h");
+}

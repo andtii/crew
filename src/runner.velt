@@ -266,7 +266,7 @@ async function reaper(child: ChildProcess): Promise<void> {
 }
 
 function intro(c: Command, runnerName: string): string {
-  return `[crew] crew started you on ${runnerName} for ${c.by}. Your crew name is ${c.agent}: every crew command in your shell acts as you. ${c.by} reads your replies, so end each turn with a short report of what you did and found (with PR and issue numbers). \`crew help\` lists how to delegate to and message other sessions.\n\n`;
+  return `[crew] crew started you on ${runnerName} for ${c.by}. Your crew name is ${c.agent}: every crew command in your shell acts as you. ${c.by} reads your replies, so end each turn with a short report of what you did and found (with PR and issue numbers). \`crew help\` lists how to delegate to and message other sessions.\n\nWhen you need a person to decide something, don't ask in your reply and stop: run \`crew ask "<question>" "<option>: <why>" "<option>: <why>" ... --recommend <n>\` (add \`--decide-after 8h\` when your recommendation may be taken if nobody answers). It is held on the dashboard until someone answers, maybe hours later; carry on with work that doesn't depend on it, and the answer arrives on your watch as ANSWER q<n>.\n\n`;
 }
 
 async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer): Promise<void> {

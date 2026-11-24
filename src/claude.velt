@@ -15,6 +15,9 @@ export function claudeArgs(mode: string, model: string, resume: string, system: 
   if (system !== "") {
     a.push("--append-system-prompt", system);
   }
+  // Nobody can answer Claude Code's own question picker in a headless session: it would end the
+  // turn unanswered. Sessions crew starts ask with `crew ask` (see the intro) instead.
+  a.push("--disallowedTools", "AskUserQuestion");
   if (model !== "") {
     a.push("--model", model);
   }

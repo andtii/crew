@@ -161,6 +161,24 @@ export type Session = {
 // How the last coordinator was started (the dashboard starts the next one the same way).
 export type CoordinatorSetup = { runner: string; dir: string; profile: string; prompt: string; tags: string[] };
 
+// A decision a session needs from a person: held until answered (or decided with its
+// recommendation at decideAt, when the session asked for that).
+export type QuestionOption = { label: string; description: string };
+export type Question = {
+    id: number;
+    from: string;
+    question: string;
+    options: QuestionOption[];
+    recommended: number; // 1-based, 0 none
+    at: number;
+    decideAt: number;
+    status: 'open' | 'answered' | 'decided';
+    answer: string;
+    choice: number;
+    answeredBy: string;
+    answeredAt: number;
+};
+
 // A memory the hub keeps: "coordinator" goes to every coordinator, "crew" to every session.
 export type Memory = { name: string; text: string; updated: number; by: string };
 
@@ -186,6 +204,7 @@ export type Snapshot = {
     prs?: PrRow[];
     coordinatorSetup?: CoordinatorSetup | null;
     memories?: Memory[];
+    questions?: Question[];
     prsSyncedAt?: number;
     prsSyncNote?: string;
 };

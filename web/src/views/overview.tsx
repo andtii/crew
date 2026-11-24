@@ -27,8 +27,12 @@ import {
     MEMORY_NAMES,
     editMemory,
     saveMemory,
+    openQuestions,
+    other,
+    answerQuestion,
     type View,
 } from '../store';
+import { Markdown } from '../markdown';
 import { ago, liveness, LIVENESS_TEXT, dueSummary, money } from '../util';
 import { Icon, Card, Link, Ago, Header } from '../ui';
 
@@ -85,6 +89,84 @@ function eventLine(e: CrewEvent): { who: string; text: string; link?: { view: Vi
         if (id) return { who: e.from, text, link: { view: 'sessions', label: 'Open session', arg: id } };
     }
     return { who: e.from, text };
+}
+
+// Decisions sessions are waiting for: a picker per question, the recommended option first in
+// line; held until someone answers, unless the asker let it decide itself by a time.
+function DecisionsCard() {
+    const open = openQuestions.value;
+    const recent = st.questions.filter((q) => q.status !== 'open').sort((a, b) => b.answeredAt - a.answeredAt).slice(0, 5);
+    if (open.length === 0 && recent.length === 0) return null;
+    return Card(
+        { title: 'Decisions', count: open.length > 0 ? open.length : '', id: 'decisions', class: open.length > 0 ? 'card-urgent' : '' },
+        <div>
+            {open.length === 0 && <div class="empty-row">{Icon('check', 18)} Nothing waiting for you.</div>}
+            {open.map((q) => (
+                <div key={q.id} class="q">
+                    <div class="q-head">
+                        <b>q{q.id}</b> <span class="dim">from {q.from} · {ago(q.at, now.value)} ago</span>
+                        <span class={`dim right ${q.decideAt > 0 ? 'q-timer' : ''}`}>
+                            {q.decideAt > 0
+                                ? q.decideAt > now.value
+                                    ? `decides itself in ${ago(now.value, q.decideAt)}`
+                                    : 'deciding now'
+                                : 'held until you answer'}
+                        </span>
+                    </div>
+                    <div class="q-text">{Markdown(q.question)}</div>
+                    <div class="q-options">
+                        {q.options.map((o, i) => (
+                            <button
+                                key={i}
+                                class={`q-opt ${i + 1 === q.recommended ? 'rec' : ''}`}
+                                disabled={other.busy === q.id}
+                                onClick={() => answerQuestion(q.id, i + 1)}
+                            >
+                                <span class="q-label">
+                                    {o.label}
+                                    {i + 1 === q.recommended && <span class="pill coord">Recommended</span>}
+                                </span>
+                                {o.description && <span class="q-desc">{o.description}</span>}
+                            </button>
+                        ))}
+                    </div>
+                    {other.id === q.id ? (
+                        <form
+                            class="row-gap"
+                            onSubmit={(e: Event) => {
+                                e.preventDefault();
+                                if (other.text.trim()) answerQuestion(q.id, 0, other.text);
+                            }}
+                        >
+                            <input class="full" placeholder="Your answer, in your own words" model={() => other.text} />
+                            <button class="btn primary" type="submit" disabled={other.busy === q.id}>Send</button>
+                            <button class="btn ghost" type="button" onClick={() => (other.id = 0)}>Cancel</button>
+                        </form>
+                    ) : (
+                        <button class="btn sm ghost" onClick={() => { other.id = q.id; other.text = ''; }}>
+                            Other answer…
+                        </button>
+                    )}
+                </div>
+            ))}
+            {recent.length > 0 && (
+                <details class="q-recent">
+                    <summary class="dim">Decided recently ({recent.length})</summary>
+                    {recent.map((q) => (
+                        <div key={q.id} class="q-done">
+                            <b>q{q.id}</b> <span class="dim">{q.from}:</span> {q.question}
+                            <div>
+                                → <b>{q.answer}</b>{' '}
+                                <span class="dim">
+                                    {q.status === 'decided' ? 'decided itself' : `by ${q.answeredBy}`}, {ago(q.answeredAt, now.value)} ago
+                                </span>
+                            </div>
+                        </div>
+                    ))}
+                </details>
+            )}
+        </div>,
+    );
 }
 
 // The coordinator: who it is, or a way to start one (one click when it ran before).
@@ -236,6 +318,8 @@ export function Overview() {
                     {Icon('plus', 16)} New task
                 </button>,
             )}
+
+            {DecisionsCard()}
 
             {CoordinatorCard()}
 

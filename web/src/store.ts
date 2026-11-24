@@ -17,7 +17,7 @@ import {
     type Alert,
     type HandoffRecord,
     type LoginRecord,
-    type PrRow, type CoordinatorSetup, type Memory } from './api';
+    type PrRow, type CoordinatorSetup, type Memory, type Question } from './api';
 
 export type View = 'overview' | 'sessions' | 'tasks' | 'prs' | 'fleet';
 export const VIEWS: View[] = ['overview', 'sessions', 'tasks', 'prs', 'fleet'];
@@ -40,6 +40,7 @@ export const st = signal({
     prsSyncNote: '',
     coordinatorSetup: null as CoordinatorSetup | null,
     memories: [] as Memory[],
+    questions: [] as Question[],
     notify: false, // browser notifications for new alerts
     publicUrl: '',
 });
@@ -212,6 +213,7 @@ export async function refresh() {
     st.prsSyncNote = s.prsSyncNote ?? '';
     st.coordinatorSetup = s.coordinatorSetup ?? null;
     st.memories = s.memories ?? [];
+    st.questions = s.questions ?? [];
     st.publicUrl = s.publicUrl ?? '';
     return s.last;
 }
@@ -425,6 +427,24 @@ export async function startCoordinator(ev?: Event) {
 export async function restartCoordinator() {
     openCoordinatorForm();
     await startCoordinator();
+}
+
+// ---------- decisions ----------
+
+export const openQuestions = computed(() => st.questions.filter((q) => q.status === 'open').sort((a, b) => a.at - b.at));
+export const other = signal({ id: 0, text: '', busy: 0 });
+
+export async function answerQuestion(id: number, choice: number, text = '') {
+    if (other.busy) return;
+    other.busy = id;
+    if (await act('answer', { id, choice, text })) {
+        if (other.id === id) {
+            other.id = 0;
+            other.text = '';
+        }
+        await refresh();
+    }
+    other.busy = 0;
 }
 
 // ---------- memories ----------

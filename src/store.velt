@@ -137,6 +137,23 @@ export type Command = {
   system?: string; // a start: what goes into its system prompt (its memories)
 };
 
+// A decision a session needs from a person (questions.velt).
+export type QuestionOption = { label: string; description: string };
+export type Question = {
+  id: i64;
+  from: string; // the agent asking; the answer goes to it
+  question: string;
+  options: QuestionOption[];
+  recommended: i64; // 1-based, 0 = none
+  at: i64;
+  decideAt: i64; // 0 = held until someone answers; else decided with the recommendation then
+  status: string; // open | answered | decided
+  answer: string;
+  choice: i64; // the option taken (1-based), 0 = a free answer
+  answeredBy: string;
+  answeredAt: i64;
+};
+
 // A memory: a document the hub keeps for sessions to know across sessions, editable by them and
 // on the dashboard. "coordinator" goes to every coordinator, "crew" to every session crew starts.
 export type Memory = { name: string; text: string; updated: i64; by: string };
@@ -246,6 +263,8 @@ export type State = {
   nextLogin?: i64;
   coordinator?: CoordinatorSetup;
   memories?: Memory[];
+  questions?: Question[];
+  nextQuestion?: i64;
   prs?: PrState[];
   prsSyncedAt?: i64; // the last full read from GitHub (ms)
   prsSyncNote?: string; // how it went ("" = fine)
