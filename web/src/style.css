@@ -456,3 +456,24 @@ input.full { width: 100%; }
 .ctx-fill.bad { background: var(--bad); }
 .ctx-mini { font-size: 11px; color: var(--dim); font-variant-numeric: tabular-nums; }
 .ctx-mini.hot { color: var(--warn); font-weight: 600; }
+
+/* Subagents: a card each in the transcript; workers and subagents listed in the detail. */
+.ln-agent { position: relative; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: color-mix(in srgb, var(--accent) 4%, var(--panel)); }
+.ln-agent > details > summary { list-style: none; cursor: pointer; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12.5px; padding-right: 64px; }
+.ln-agent > details > summary::-webkit-details-marker { display: none; }
+.ag-kind { font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--accent); }
+.ag-title { font-weight: 600; }
+.ag-icon { display: inline-flex; color: var(--ok); }
+.ag-failed .ag-icon { color: var(--bad); }
+.ag-chip { font-size: 10.5px; }
+.ag-chip.ag-running, .ag-chip.ag-background { color: var(--warn); }
+.ag-chip.ag-done { color: var(--ok); }
+.ag-chip.ag-failed { color: var(--bad); }
+.ag-body { margin-top: 8px; }
+.transcript.nested { max-height: none; padding: 0 0 0 10px; border-top: 0; border-left: 2px solid var(--line); }
+.ag-result { margin-top: 6px; font-size: 12.5px; }
+.ag-stop { position: absolute; top: 6px; right: 8px; }
+.sub-strip { display: flex; flex-direction: column; gap: 6px; align-items: stretch; }
+.worker { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12.5px; }
+.worker .linkish { background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; font: inherit; text-align: left; }
+.worker-ctl { margin-left: auto; display: inline-flex; gap: 4px; }
