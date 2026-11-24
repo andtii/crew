@@ -372,7 +372,8 @@ function load(p: ProfileRow, rows: ProfileRow[]): f64 {
 // runners that --on and --os allow. A full machine is skipped unless `force`, and even then one
 // with room comes first; a profile that is limited or logged out is never picked.
 export function pickAny(st: Store, on: string | null, os: string | null, now: i64, avoid: string = "", force: bool = false): ProfileRow {
-  const rows = profileRows(st, now).filter((p) => (on == null || p.runner === on) && (os == null || p.os === os) && `${p.runner}/${p.name}` !== avoid);
+  const all = profileRows(st, now);
+  const rows = all.filter((p) => (on == null || p.runner === on) && (os == null || p.os === os) && `${p.runner}/${p.name}` !== avoid);
   // Ready, on a machine with room (or not known to be full); with force, full ones too.
   let ready = rows.filter((p) => p.state === "ready" && p.room !== 0);
   if (ready.length === 0 && force) {
@@ -384,7 +385,8 @@ export function pickAny(st: Store, on: string | null, os: string | null, now: i6
   }
   let best = ready[0];
   for (const p of ready) {
-    if (load(p, rows) < load(best, rows)) {
+    // An account's sessions count wherever they run, also on runners --on/--os left out.
+    if (load(p, all) < load(best, all)) {
       best = p;
     }
   }

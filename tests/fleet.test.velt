@@ -558,3 +558,14 @@ export function test_any_counts_an_account_once() {
   // andy has a session; fresh is the same account, so c3 (none on its account) is less busy.
   assertEq(spawnSession(st, "lead", null, null, "", "two", "", "", "", 2, "any").profile ?? "", "c3");
 }
+
+// Review feedback: `any` counts an account's sessions on every runner, also one --on leaves out.
+export function test_any_counts_the_account_beyond_on() {
+  const st = new Store(emptyState());
+  const acct = (name: string, account: string): ProfileInfo => ({ name, note: "", account, loggedIn: true, limitedUntil: 0, limit: "" });
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0, [], [acct("andy", "a@x"), acct("c3", "c@x")]);
+  runnerJoin(st, "box", "h2", "linux", ["/y"], true, [], 0, [], [acct("andy-box", "a@x")]);
+  const a = spawnSession(st, "lead", "box", null, "", "one", "", "", "", 0, "andy-box");
+  report(st, "box", a.id, [], "working", "", -1.0, "", "", 1);
+  assertEq(spawnSession(st, "lead", "mac", null, "", "two", "", "", "", 2, "any").profile ?? "", "c3");
+}

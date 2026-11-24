@@ -782,7 +782,7 @@ async function run(argv: string[]): Promise<void> {
         if (first) console.log(sessionLine(s));
         first = false;
         for (const l of s.lines) {
-          console.log(`${l.n} ${stamp(l.at).slice(6)} ${l.kind}: ${l.text}`);
+          console.log(`${l.n} ${l.at > 0 ? stamp(l.at).slice(6) : "-"} ${l.kind}: ${l.text}`);
           since = l.n;
         }
         if (!follow) return;

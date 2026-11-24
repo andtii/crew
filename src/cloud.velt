@@ -208,6 +208,7 @@ export function selfPath(argv0: string): string {
 
 // owner/name from a GitHub remote URL (https, ssh or scp-like), or "".
 export function githubRepo(url: string): string {
-  const m = url.trim().match(/github\.com[:/]([^/\s]+)\/([^/\s]+?)(\.git)?\/?$/);
+  // github.com as the host: at the start, or after "//" or "@" (not notgithub.com).
+  const m = url.trim().match(/(?:^|\/\/|@)github\.com[:/]([^/\s]+)\/([^/\s]+?)(\.git)?\/?$/);
   return m != null ? `${m[1]}/${m[2]}` : "";
 }
