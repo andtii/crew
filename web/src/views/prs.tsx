@@ -40,6 +40,11 @@ const Row = (p: PrRow) => {
                         </span>
                     )}
                     {p.mark && <span class="chip st-idle">mark: {p.mark}</span>}
+                    {p.waiting && (
+                        <span class="chip pr-waiting" title={`Not answered by the crew yet: ${p.waiting}`}>
+                            unanswered {p.waiting.split(':')[0]} · {ago(p.waitingAt ?? 0, now.value)}
+                        </span>
+                    )}
                 </span>
             </span>
             <span class={`pr-age ${late ? 'bad' : 'dim'}`} title={`since ${new Date(p.since).toLocaleString()}`}>

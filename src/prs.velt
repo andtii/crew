@@ -55,6 +55,8 @@ export type PrRow = {
   verdictAt: i64;
   pushedAt: i64;
   head: string;
+  waiting: string; // a comment or review from outside the crew it hasn't answered: "review by copilot: …"
+  waitingAt: i64;
 };
 
 export function statusOf(p: PrState): string {
@@ -88,6 +90,8 @@ export function rowOf(p: PrState): PrRow {
     number: p.number, title: p.title, author: p.author, draft: p.draft, status, since: sinceOf(p, status), due,
     mark: p.mark, markBy: p.markBy, verdict: p.verdict, verdictBy: p.verdictBy, verdictAt: p.verdictAt,
     pushedAt: p.pushedAt, head: p.head,
+    waiting: unanswered(p) ? `${p.otherKind ?? "comment"} by ${p.otherBy ?? "?"}: ${p.otherText ?? ""}` : "",
+    waitingAt: unanswered(p) ? (p.otherAt ?? 0) : 0,
   };
 }
 
@@ -142,12 +146,48 @@ type Head = { sha?: string };
 type Pr = { number?: i64; title?: string; merged?: bool; draft?: bool; user?: User; head?: Head; created_at?: string };
 type Issue = { number?: i64; title?: string; user?: User; pull_request?: JsonValue };
 type Comment = { user?: User; body?: string; created_at?: string };
-type Review = { state?: string; user?: User; submitted_at?: string };
+type Review = { state?: string; user?: User; submitted_at?: string; body?: string };
 type Payload = { action?: string; number?: i64; pull_request?: Pr; issue?: Issue; comment?: Comment; review?: Review };
 
 // Takes one webhook delivery into the ledger. Returns a line worth telling the maintainers now
 // (a push that makes a re-review due), or null.
-export function ledgerEvent(st: Store, event: string, body: string, now: i64): string | null {
+// The marker crew sessions end their GitHub comments with: the crew and its people often share one
+// GitHub account, so the login alone can't tell a crew reply from a person's comment.
+export const CREW_MARK = "<!-- crew -->";
+
+export function fromCrew(body: string, login: string, self: string): bool {
+  return body.includes(CREW_MARK) || (self !== "" && login === self);
+}
+
+// Records a comment or review on a PR: the crew's last word, or the last from someone else.
+function heard(e: PrState, body: string, login: string, at: i64, kind: string, self: string, since: i64 = 0): void {
+  // Before crew marked its comments, one can't be told from a person's: count it as answered.
+  if (fromCrew(body, login, self) || at < since) {
+    if (at > (e.crewAt ?? 0)) {
+      e.crewAt = at;
+    }
+    return;
+  }
+  if (at >= (e.otherAt ?? 0)) {
+    e.otherAt = at;
+    e.otherBy = login;
+    e.otherKind = kind;
+    e.otherText = body.split("\n").map((l) => l.trim()).find((l) => l !== "" && !l.startsWith("<!--")) ?? "";
+    if ((e.otherText ?? "").length > 140) {
+      e.otherText = `${(e.otherText ?? "").slice(0, 139)}…`;
+    }
+  }
+}
+
+// A comment or review from outside the crew that came after the crew's last word (its last
+// comment, or its verdict) and is waiting for an answer.
+export function unanswered(e: PrState): bool {
+  const crewLast = (e.crewAt ?? 0) > e.verdictAt ? (e.crewAt ?? 0) : e.verdictAt;
+  return (e.otherAt ?? 0) > 0 && (e.otherAt ?? 0) > crewLast;
+}
+
+export function ledgerEvent(st: Store, event: string, body: string, now: i64, self: string = ""): string | null {
+  const since = st.s.prsMarkerSince ?? 0;
   let p: Payload = {};
   try {
     p = JSON.parse<Payload>(body);
@@ -196,10 +236,6 @@ export function ledgerEvent(st: Store, event: string, body: string, now: i64): s
     if (n <= 0 || i.pull_request == null) {
       return null;
     }
-    const v = verdictOf(p.comment?.body ?? "");
-    if (v === "") {
-      return null;
-    }
     const e = entry(st, n, now);
     if (e.title === "") {
       e.title = i.title ?? "";
@@ -207,10 +243,18 @@ export function ledgerEvent(st: Store, event: string, body: string, now: i64): s
     if (e.author === "") {
       e.author = i.user?.login ?? "";
     }
-    e.verdict = v;
-    e.verdictAt = ms(p.comment?.created_at, now);
-    e.verdictBy = p.comment?.user?.login ?? "";
-    e.verdictHead = e.head;
+    const text = p.comment?.body ?? "";
+    const login = p.comment?.user?.login ?? "";
+    const at = ms(p.comment?.created_at, now);
+    const v = verdictOf(text);
+    if (v !== "") {
+      e.verdict = v;
+      e.verdictAt = at;
+      e.verdictBy = login;
+      e.verdictHead = e.head;
+    } else {
+      heard(e, text, login, at, "comment", self, since);
+    }
     e.updated = now;
     return null;
   }
@@ -223,6 +267,18 @@ export function ledgerEvent(st: Store, event: string, body: string, now: i64): s
     const e = entry(st, n, now);
     e.review = (p.review?.state ?? "").toUpperCase();
     e.reviewAt = ms(p.review?.submitted_at, now);
+    heard(e, p.review?.body ?? "", p.review?.user?.login ?? "", e.reviewAt, `review (${(p.review?.state ?? "").toLowerCase().replace("_", " ")})`, self, since);
+    e.updated = now;
+    return null;
+  }
+  if (event === "pull_request_review_comment" && action === "created") {
+    const pr = p.pull_request ?? {};
+    const n = pr.number ?? 0;
+    if (n <= 0) {
+      return null;
+    }
+    const e = entry(st, n, now);
+    heard(e, p.comment?.body ?? "", p.comment?.user?.login ?? "", ms(p.comment?.created_at, now), "review comment", self, since);
     e.updated = now;
   }
   return null;
@@ -254,6 +310,7 @@ export const SYNC_QUERY = `query($owner: String!, $name: String!, $cursor: Strin
         number title isDraft createdAt headRefOid author { login }
         commits(last: 1) { nodes { commit { committedDate } } }
         comments(last: 30) { nodes { author { login } body createdAt } }
+        reviews(last: 10) { nodes { author { login } body state submittedAt } }
       }
     }
   }
@@ -265,7 +322,9 @@ type GCommit = { commit?: GCommitInner };
 type GCommits = { nodes?: GCommit[] };
 type GComment = { author?: GAuthor | null; body?: string; createdAt?: string };
 type GComments = { nodes?: GComment[] };
-type GPr = { number?: i64; title?: string; isDraft?: bool; createdAt?: string; headRefOid?: string; author?: GAuthor | null; commits?: GCommits; comments?: GComments };
+type GReview = { author?: GAuthor | null; body?: string; state?: string; submittedAt?: string };
+type GReviews = { nodes?: GReview[] };
+type GPr = { number?: i64; title?: string; isDraft?: bool; createdAt?: string; headRefOid?: string; author?: GAuthor | null; commits?: GCommits; comments?: GComments; reviews?: GReviews };
 type GPage = { hasNextPage?: bool; endCursor?: string | null };
 type GPrs = { pageInfo?: GPage; nodes?: GPr[] };
 type GRepo = { pullRequests?: GPrs };
@@ -275,7 +334,7 @@ type GReply = { data?: GData | null };
 export type SyncPage = { prs: PrState[]; next: string };
 
 // One page of SYNC_QUERY's answer as ledger entries (no marks: those are the hub's own).
-export function parseSyncPage(text: string, now: i64): SyncPage {
+export function parseSyncPage(text: string, now: i64, self: string = "", since: i64 = 0): SyncPage {
   const r = JSON.parse<GReply>(text);
   const prs = r.data?.repository?.pullRequests;
   const out: PrState[] = [];
@@ -299,12 +358,21 @@ export function parseSyncPage(text: string, now: i64): SyncPage {
         verdictBy = c.author?.login ?? "";
       }
     }
-    out.push({
+    const e: PrState = {
       number: n, title: g.title ?? "", author: g.author?.login ?? "", draft: g.isDraft ?? false,
       head: g.headRefOid ?? "", openedAt: opened, readyAt: 0, pushedAt: pushed,
       verdict, verdictAt, verdictBy, verdictHead: "", review: "", reviewAt: 0,
       mark: "", markBy: "", markAt: 0, updated: now,
-    });
+    };
+    for (const c of g.comments?.nodes ?? []) {
+      if (verdictOf(c.body ?? "") === "") {
+        heard(e, c.body ?? "", c.author?.login ?? "", ms(c.createdAt, 0), "comment", self, since);
+      }
+    }
+    for (const r of g.reviews?.nodes ?? []) {
+      heard(e, r.body ?? "", r.author?.login ?? "", ms(r.submittedAt, 0), `review (${(r.state ?? "").toLowerCase().replace("_", " ")})`, self, since);
+    }
+    out.push(e);
   }
   const more = prs?.pageInfo?.hasNextPage ?? false;
   return { prs: out, next: more ? (prs?.pageInfo?.endCursor ?? "") : "" };
@@ -340,6 +408,22 @@ export function mergeSync(st: Store, open: PrState[], now: i64, complete: bool =
       e.verdict = g.verdict;
       e.verdictAt = g.verdictAt;
       e.verdictBy = g.verdictBy;
+    }
+    // Comments the cutoff now counts as answered drop out (they were taken before it was set).
+    if ((e.otherAt ?? 0) > 0 && (e.otherAt ?? 0) < (st.s.prsMarkerSince ?? 0)) {
+      e.otherAt = 0;
+      e.otherBy = "";
+      e.otherKind = "";
+      e.otherText = "";
+    }
+    if ((g.otherAt ?? 0) > (e.otherAt ?? 0)) {
+      e.otherAt = g.otherAt;
+      e.otherBy = g.otherBy;
+      e.otherKind = g.otherKind;
+      e.otherText = g.otherText;
+    }
+    if ((g.crewAt ?? 0) > (e.crewAt ?? 0)) {
+      e.crewAt = g.crewAt;
     }
     if (e.openedAt > g.openedAt && g.openedAt > 0) {
       e.openedAt = g.openedAt;

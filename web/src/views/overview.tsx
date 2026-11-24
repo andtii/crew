@@ -213,11 +213,30 @@ function CoordinatorCard() {
             ),
         },
         c ? (
+            <div>
             <div class="coord-row">
                 <span class={`status s-${c.status}`}>{c.status}</span>
                 <b>{c.id}</b> <span class="dim">{c.agent}</span> on {c.runner}/{c.profile || 'default'}
                 {c.continues && <span class="dim"> · continues {c.continues}</span>}
                 <span class="dim"> · {ago(c.updated, now.value)} ago</span>
+            </div>
+            {st.coordinatorTodos.length > 0 ? (
+                <details class="todos">
+                    <summary>
+                        <b>{st.coordinatorTodos.length}</b> loose end{st.coordinatorTodos.length === 1 ? '' : 's'} it hasn't followed up{' '}
+                        <span class="dim">(it is reminded until each is handled)</span>
+                    </summary>
+                    <ol>
+                        {st.coordinatorTodos.map((t) => (
+                            <li key={t.key}>
+                                <span class="dim">{ago(t.since, now.value)}</span> {t.text}
+                            </li>
+                        ))}
+                    </ol>
+                </details>
+            ) : (
+                <div class="todos dim">No loose ends: it is following everything up.</div>
+            )}
             </div>
         ) : co.open ? (
             <form class="coord-form" onSubmit={startCoordinator}>

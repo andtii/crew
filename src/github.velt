@@ -95,6 +95,13 @@ export function describe(event: string, body: string): string | null {
       const i = p.issue ?? {};
       return `NEW ISSUE #${i.number ?? 0}: ${short(i.title)}`;
     }
+    case "pull_request_review_comment": {
+      if (action !== "created") {
+        return null;
+      }
+      const pr = p.pull_request ?? {};
+      return `REVIEW COMMENT #${pr.number ?? 0} by ${login(p.comment?.user)}: ${short(p.comment?.body)}`;
+    }
     case "pull_request_review": {
       if (action !== "submitted") {
         return null;
