@@ -1,5 +1,5 @@
 import { defineApp, component } from 'sigx';
-import { st, ui, go, start, stop, toggleNotify, unackedAlerts, activeSessions, openTasks, duePrs, agents, now, type View } from './store';
+import { st, ui, go, start, stop, toggleNotify, unackedAlerts, activeSessions, openTasks, duePrs, agents, now, coordinator, type View } from './store';
 import { liveness } from './util';
 import { Icon } from './ui';
 import { Overview } from './views/overview';
@@ -17,7 +17,7 @@ const NAV: { view: View; label: string; short: string }[] = [
     { view: 'fleet', label: 'Fleet', short: 'Fleet' },
 ];
 
-// The count beside each item: a badge when it needs you, plain text otherwise.
+// The count beside each item: a badge when it needs you (or nobody handles it), plain text otherwise.
 function badge(v: View): { text: string; tone: string } {
     switch (v) {
         case 'overview': {
@@ -29,7 +29,8 @@ function badge(v: View): { text: string; tone: string } {
         case 'tasks':
             return { text: `${openTasks.value.length} open`, tone: '' };
         case 'prs':
-            return { text: duePrs.value.length ? String(duePrs.value.length) : '', tone: 'warn' };
+            // Due PRs are the coordinator's: a plain count while one runs, a warning when none does.
+            return { text: duePrs.value.length ? `${duePrs.value.length} due` : '', tone: coordinator.value ? '' : 'warn' };
         case 'fleet': {
             const live = agents.value.filter((a) => liveness(a, now.value) === 'live').length;
             return { text: `${live}/${agents.value.length} live`, tone: '' };

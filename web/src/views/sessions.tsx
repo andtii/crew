@@ -10,7 +10,7 @@ const STATUS_TEXT: Record<string, string> = {
     queued: 'Queued',
     starting: 'Starting',
     working: 'Working',
-    idle: 'Idle, waiting for you',
+    idle: 'Idle, waiting for input',
     stopping: 'Stopping',
     exited: 'Exited',
     failed: 'Failed',

@@ -359,7 +359,7 @@ export function Overview() {
                         {sessions.length} <small>running</small>
                     </span>
                     <span class="tile-sub">
-                        {waiting.length > 0 ? `${waiting.map((s) => s.id).join(', ')} waiting for you · ` : ''}
+                        {waiting.length > 0 ? `${waiting.map((s) => s.id).join(', ')} waiting for input · ` : ''}
                         {today.length} today · {money(spent)}
                     </span>
                 </a>
