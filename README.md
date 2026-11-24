@@ -416,10 +416,11 @@ the dashboard (`crew-web.tar.gz`), the `/crew` command and checksums: push a tag
 `.github/workflows/ci.yml` tests every push and pull request on Linux, macOS and Windows.
 
 The hub hands the builds to cloud containers, which can't read a private repository's releases:
-on the hub machine, `crew dist pull` (with your `gh` login; `CREW_RELEASE_REPO`, which
-`install.sh` sets from the checkout's origin) puts the latest release into `~/.crew/dist`, served
-at `/dl/`; `install.sh --run-hub` does it when `gh` is there. A hub on Linux also serves its own
-binary. A container with GitHub access to the repository falls back to `gh release download`.
+on the hub machine, `crew dist pull` (with your `gh` login; the repository from `--repo`,
+`CREW_RELEASE_REPO`, or the origin of the crew checkout you run it in) puts the latest release
+into `~/.crew/dist`, served at `/dl/` with its `SHA256SUMS`; `install.sh --run-hub` does it when
+`gh` is there. A hub on Linux also serves its own binary. A container with GitHub access to the
+repository falls back to `gh release download`.
 
 ## Reaching the hub from anywhere: Cloudflare Tunnel
 

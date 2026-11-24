@@ -1,4 +1,4 @@
-import { withHooks, cloudScript, cloudLink } from "../src/cloud";
+import { withHooks, cloudScript, cloudLink, githubRepo } from "../src/cloud";
 import { tokenToSend, proxyIn } from "../src/client";
 
 // The hooks go in beside whatever else settings.json holds; an older crew hook is replaced, not
@@ -49,4 +49,14 @@ export function test_proxy_sends_crew_through_curl() {
   assert(proxyIn((n) => n === "HTTPS_PROXY" ? "http://proxy:3128" : ""));
   assert(proxyIn((n) => n === "https_proxy" ? "http://proxy:3128" : ""));
   assert(!proxyIn((n) => ""));
+}
+
+// crew dist pull in a checkout: the repository from its origin, however it was cloned.
+export function test_github_repo_from_remote() {
+  assertEq(githubRepo("https://github.com/andtii/crew.git\n"), "andtii/crew");
+  assertEq(githubRepo("git@github.com:velt-lang/velt.git"), "velt-lang/velt");
+  assertEq(githubRepo("ssh://git@github.com/a/b"), "a/b");
+  assertEq(githubRepo("https://gitlab.com/a/b.git"), "");
+  assertEq(githubRepo("git@notgithub.com:owner/repo.git"), "");
+  assertEq(githubRepo("https://notgithub.com/owner/repo"), "");
 }

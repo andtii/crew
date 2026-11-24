@@ -361,7 +361,8 @@ function publicBase(store: shared<Mutex<Store>>, req: Request): string {
 
 // /dl/crew-<os>-<machine>: from the dist directory, else this hub's own binary when it is that one.
 async function download(req: Request, name: string, serve: ServeOptions): Promise<Response> {
-  if (!/^crew-(linux|darwin|win32)-[a-z0-9_]+(\.exe)?$/.test(name)) {
+  // The builds, and the release's checksums of them (`sha256sum -c SHA256SUMS --ignore-missing`).
+  if (!/^crew-(linux|darwin|win32)-[a-z0-9_]+(\.exe)?$/.test(name) && name !== "SHA256SUMS") {
     return new Response("not found\n", { status: 404 });
   }
   if (serve.dist !== "") {
@@ -406,8 +407,10 @@ export async function startHub(port: number, dataPath: string, token: string, gh
         return await serveFile(req, f);
       }
     }
-    if (req.method === "GET" && path.startsWith("/dl/")) {
-      return await download(req, path.slice(4), files);
+    if ((req.method === "GET" || req.method === "HEAD") && path.startsWith("/dl/")) {
+      const res = await download(req, path.slice(4), files);
+      // HEAD: whether it is there (and how big), without the body.
+      return req.method === "HEAD" ? new Response(null, { status: res.status, headers: res.headers }) : res;
     }
     if (path === "/hook/github" && req.method === "POST") {
       // Through a tunnel anyone could post here: only GitHub's signed deliveries count then.

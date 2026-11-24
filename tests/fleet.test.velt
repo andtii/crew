@@ -546,3 +546,26 @@ export function test_who_keeps_the_profile_after_a_status() {
   assertEq(me?.status ?? "", "writing tests");
   assertEq(me?.profile ?? "", "work");
 }
+
+// Two profiles signed in to one account share its usage: `any` counts their sessions together,
+// so it doesn't take the twin of a busy profile over a different account.
+export function test_any_counts_an_account_once() {
+  const st = new Store(emptyState());
+  const acct = (name: string, account: string): ProfileInfo => ({ name, note: "", account, loggedIn: true, limitedUntil: 0, limit: "" });
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0, [], [acct("andy", "a@x"), acct("fresh", "a@x"), acct("c3", "c@x")]);
+  const a = spawnSession(st, "lead", null, null, "", "one", "", "", "", 0, "andy");
+  report(st, "mac", a.id, [], "working", "", -1.0, "", "", 1);
+  // andy has a session; fresh is the same account, so c3 (none on its account) is less busy.
+  assertEq(spawnSession(st, "lead", null, null, "", "two", "", "", "", 2, "any").profile ?? "", "c3");
+}
+
+// Review feedback: `any` counts an account's sessions on every runner, also one --on leaves out.
+export function test_any_counts_the_account_beyond_on() {
+  const st = new Store(emptyState());
+  const acct = (name: string, account: string): ProfileInfo => ({ name, note: "", account, loggedIn: true, limitedUntil: 0, limit: "" });
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0, [], [acct("andy", "a@x"), acct("c3", "c@x")]);
+  runnerJoin(st, "box", "h2", "linux", ["/y"], true, [], 0, [], [acct("andy-box", "a@x")]);
+  const a = spawnSession(st, "lead", "box", null, "", "one", "", "", "", 0, "andy-box");
+  report(st, "box", a.id, [], "working", "", -1.0, "", "", 1);
+  assertEq(spawnSession(st, "lead", "mac", null, "", "two", "", "", "", 2, "any").profile ?? "", "c3");
+}

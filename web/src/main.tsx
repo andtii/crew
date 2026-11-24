@@ -525,7 +525,7 @@ const AppView = component(({ signal, onMounted, onUnmounted }) => {
                     )}
                     {st.prs.length > 0 && (
                         <div class="row">
-                            <h2>Pull requests</h2>
+                            <h2>Pull requests <span class="dim">{st.prs.length} open, {st.prs.filter((p) => p.due).length} due</span></h2>
                             <span class="dim right">
                                 {st.prsSyncedAt > 0 ? `read from GitHub ${ago(st.prsSyncedAt, now.value)} ago` : 'from webhooks'}
                                 {st.prsSyncNote && ` · ${st.prsSyncNote}`}

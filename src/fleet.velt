@@ -353,16 +353,27 @@ function untilText(ms: i64): string {
 }
 
 // How busy a profile is for `--profile any`: its fullest usage window (unknown counts as half
-// used), plus a little per session running on it now.
-function load(p: ProfileRow): f64 {
-  return (p.used >= 0.0 ? p.used : 0.5) + 0.05 * (p.running as f64);
+// used), plus a little per session running on its account now. Two profiles signed in to one
+// account (on one machine or several) share its usage, so their sessions count together.
+function load(p: ProfileRow, rows: ProfileRow[]): f64 {
+  let running = p.running;
+  if (p.account !== "") {
+    running = 0;
+    for (const q of rows) {
+      if (q.account === p.account) {
+        running += q.running;
+      }
+    }
+  }
+  return (p.used >= 0.0 ? p.used : 0.5) + 0.05 * (running as f64);
 }
 
 // For `--profile any`: the ready profile with the most usage left (and fewest sessions), on the
 // runners that --on and --os allow. A full machine is skipped unless `force`, and even then one
 // with room comes first; a profile that is limited or logged out is never picked.
 export function pickAny(st: Store, on: string | null, os: string | null, now: i64, avoid: string = "", force: bool = false): ProfileRow {
-  const rows = profileRows(st, now).filter((p) => (on == null || p.runner === on) && (os == null || p.os === os) && `${p.runner}/${p.name}` !== avoid);
+  const all = profileRows(st, now);
+  const rows = all.filter((p) => (on == null || p.runner === on) && (os == null || p.os === os) && `${p.runner}/${p.name}` !== avoid);
   // Ready, on a machine with room (or not known to be full); with force, full ones too.
   let ready = rows.filter((p) => p.state === "ready" && p.room !== 0);
   if (ready.length === 0 && force) {
@@ -374,7 +385,8 @@ export function pickAny(st: Store, on: string | null, os: string | null, now: i6
   }
   let best = ready[0];
   for (const p of ready) {
-    if (load(p) < load(best)) {
+    // An account's sessions count wherever they run, also on runners --on/--os left out.
+    if (load(p, all) < load(best, all)) {
       best = p;
     }
   }

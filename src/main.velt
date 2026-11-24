@@ -5,7 +5,7 @@ import { platform, hostname } from "velt/os";
 import { readFileSync, existsSync } from "velt/fs";
 import { delay } from "velt/time";
 import { startHub } from "./hub";
-import { installHooks, selfPath, cloudSessionId, cloudLink } from "./cloud";
+import { installHooks, selfPath, cloudSessionId, cloudLink, githubRepo } from "./cloud";
 import { argv as procArgv } from "velt/process";
 import { say } from "./log";
 import { runRunner, defaultRunnerName } from "./runner";
@@ -106,7 +106,8 @@ Profiles on this machine (one per Claude subscription; the runner here offers th
 
   crew spawn <prompt> [--on <runner>] [--os darwin|linux|win32] [--dir <d>] [--mode bypassPermissions|auto|acceptEdits|plan|default]
              [--profile <name>|any] [--model <m>] [--title <t>] [--body-file <f>]
-                                  --profile any: the ready profile with the most usage left
+                                  --profile any: the ready profile with the most usage left, then
+                                  the fewest sessions on its account (a full machine only with --force)
                                   start a session (mode: bypassPermissions unless the runner has --no-bypass,
                                   then auto); you hear SESSION lines on your watch when it waits or ends
   crew sessions [--all]           running sessions (--all: ended ones too)
@@ -230,6 +231,11 @@ function idArg(a: ParsedArgs, at: i64): i64 {
   return n as i64;
 }
 
+// "11-24 09:34:12Z": a time to line things up by (ages alone can't be compared later).
+function stamp(ms: i64): string {
+  return ms > 0 ? `${new Date(ms as f64).toISOString().slice(5, 19).replace("T", " ")}Z` : "-";
+}
+
 function taskLine(t: Task): string {
   const where: string[] = [];
   if (t.to != null) where.push(`to ${t.to}`);
@@ -242,12 +248,13 @@ function taskLine(t: Task): string {
 
 function showTask(t: Task): void {
   console.log(taskLine(t));
+  console.log(`  posted ${stamp(t.created)} by ${t.from}; last change ${stamp(t.updated)}`);
   if (t.body !== "") {
     console.log("");
     console.log(t.body);
   }
   for (const n of t.notes) {
-    console.log(`  - ${n.by} (${ago(n.at)}): ${n.text}`);
+    console.log(`  - ${stamp(n.at)} ${n.by} (${ago(n.at)}): ${n.text}`);
   }
   if (t.result != null) {
     console.log("");
@@ -257,6 +264,7 @@ function showTask(t: Task): void {
 }
 
 type PrList = { prs: PrRow[]; syncedAt: i64; note: string; repo: string };
+
 
 // "17h", "3d", "25m": how long a PR has been in its status.
 function prAge(ms: i64): string {
@@ -774,7 +782,7 @@ async function run(argv: string[]): Promise<void> {
         if (first) console.log(sessionLine(s));
         first = false;
         for (const l of s.lines) {
-          console.log(`${l.n} ${l.kind}: ${l.text}`);
+          console.log(`${l.n} ${l.at > 0 ? stamp(l.at).slice(6) : "-"} ${l.kind}: ${l.text}`);
           since = l.n;
         }
         if (!follow) return;
@@ -911,9 +919,18 @@ async function run(argv: string[]): Promise<void> {
       const dir = a.get("dist") ?? `${home()}/dist`;
       mkdirSync(dir, { recursive: true });
       if (a.positionals.length > 1 && a.positionals[1] === "pull") {
-        const repo = a.get("repo") ?? setting("CREW_RELEASE_REPO");
+        let repo = a.get("repo") ?? setting("CREW_RELEASE_REPO");
         if (repo === "") {
-          throw new UsageError("which repository? --repo owner/name, or CREW_RELEASE_REPO in ~/.crew/env");
+          // In a crew checkout: its GitHub origin.
+          try {
+            const o = await exec("git", ["remote", "get-url", "origin"]);
+            repo = o.ok ? githubRepo(o.stdout) : "";
+          } catch (e) {
+            // no git
+          }
+        }
+        if (repo === "") {
+          throw new UsageError("which repository? --repo owner/name, CREW_RELEASE_REPO in ~/.crew/env, or run it in a crew checkout");
         }
         const args = ["release", "download"];
         const tag = a.get("tag") ?? "";

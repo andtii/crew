@@ -656,6 +656,11 @@ async function readLogin(o: RunnerOptions, ch: ChildProcess, id: string): Promis
   while (true) {
     const chunk = await ch.readStdout();
     if (chunk === "") {
+      // The output ended right after the link (no newline): it is complete now.
+      const last = loginUrl(`${text}\n`);
+      if (!sent && last !== "") {
+        await loginSay(o, id, "open", last, "");
+      }
       return text;
     }
     text += chunk;
