@@ -39,12 +39,19 @@ export function session(st: Store, id: string): Session {
   return s;
 }
 
+// A copy with its own buffer. The command made from a session must not take the session's string:
+// the session's dir was found overwritten (velt-lang/velt#3728) each time a command made from it
+// was handed out and dropped.
+export function ownCopy(x: string): string {
+  return x.split("").join("");
+}
+
 function queue(st: Store, s: Session, kind: string, text: string, resume: string, images: ImageIn[] = []): void {
   const tags = s.tags ?? [];
   const n = st.s.nextCommand ?? 1;
   st.s.nextCommand = n + 1;
   st.commands.push({
-    n, runner: s.runner, session: s.id, kind, text, dir: s.dir, mode: s.mode, model: s.model,
+    n, runner: s.runner, session: s.id, kind, text, dir: ownCopy(s.dir), mode: s.mode, model: s.model,
     resume, profile: s.profile ?? "", agent: s.agent, by: s.by, images, tags,
     system: kind === "start" ? systemFor(st, s.role ?? "") : "",
   });

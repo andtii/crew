@@ -80,6 +80,24 @@ export type Rpc = {
 
 type Reply = { status: number; body: string };
 
+// A string with a buffer of its own, for one that leaves the store's lock: values that share heap
+// strings with the locked state must not be used or dropped outside it (velt-lang/velt#3728).
+function fresh(x: string): string {
+  return x.split("").join("");
+}
+
+// Notices with nothing shared with the state's alerts (a JSON round trip copies every string).
+function copyNotices(ns: Notice[]): Notice[] {
+  if (ns.length === 0) {
+    return [];
+  }
+  try {
+    return JSON.parse<Notice[]>(JSON.stringify(ns));
+  } catch (e) {
+    return [];
+  }
+}
+
 function ok<T>(value: T): Reply {
   return { status: 200, body: JSON.stringify(value) };
 }
@@ -437,7 +455,7 @@ export type ServeOptions = { self: string; dist: string; commandFile: string };
 
 // The hub's address as a client should use it: the tunnel's, else what the request came to.
 function publicBase(store: shared<Mutex<Store>>, req: Request): string {
-  const pub: string = store.with((s) => s.publicUrl);
+  const pub: string = store.with((s) => fresh(s.publicUrl));
   if (pub !== "") {
     return pub;
   }
@@ -574,7 +592,7 @@ export async function startHub(port: number, dataPath: string, token: string, gh
         kind: "new",
         alert: { id: 0, key: "test", severity: "warning", title: "test alert", text: "crew alerts reach you here.", firstAt: nowMs(), lastAt: nowMs(), resolvedAt: 0, acked: false, count: 1 },
       };
-      const link: string = store.with((s) => s.publicUrl);
+      const link: string = store.with((s) => fresh(s.publicUrl));
       const errors = await push(urls, [n], link);
       return jsonResponse(JSON.stringify({ sent: urls.length - errors.length, errors }), errors.length > 0 ? 502 : 200);
     }
@@ -585,25 +603,28 @@ export async function startHub(port: number, dataPath: string, token: string, gh
       const until = nowMs() + (wait > MAX_WAIT_S ? MAX_WAIT_S : wait) * 1000;
       const gone = req.signal;
       while (true) {
-        const cmds: Command[] = store.with((s) => {
+        // Taken and serialized inside the lock: only a fresh string leaves it. A command shares
+        // strings with its session (its dir), and values that share heap strings with the locked
+        // state must not be serialized or dropped outside it (velt-lang/velt#3728: corrupted
+        // strings and crashes, every time a session was sent something). A runner that went
+        // away takes nothing: its commands wait for the next poll.
+        const out: string = store.with((s) => {
           runnerSeen(s, me, nowMs());
+          if (gone.aborted) {
+            return "";
+          }
           const c = takeCommands(s, me);
-          if (c.length > 0) {
-            s.dirty = true;
+          if (c.length === 0) {
+            return "";
           }
-          return c;
+          s.dirty = true;
+          return JSON.stringify(c);
         });
-        if (cmds.length > 0 || nowMs() >= until || gone.aborted) {
-          if (cmds.length > 0 && gone.aborted) {
-            // Nobody to give them to: they wait for the next poll.
-            store.with((s) => {
-              for (const c of cmds) {
-                s.commands.push(c);
-              }
-            });
-            return jsonResponse("[]", 200);
-          }
-          return jsonResponse(JSON.stringify(cmds), 200);
+        if (out !== "") {
+          return jsonResponse(out, 200);
+        }
+        if (nowMs() >= until || gone.aborted) {
+          return jsonResponse("[]", 200);
         }
         await delay(300);
       }
@@ -622,7 +643,8 @@ export async function startHub(port: number, dataPath: string, token: string, gh
       });
       try {
         while (true) {
-          const p: Poll = store.with((s) => {
+          // Serialized inside the lock, as above: the events share their text with the state's.
+          const out: string = store.with((s) => {
             if (me !== "" && me !== OPERATOR) {
               const ag = s.touch(me, nowMs());
               // A long poll is `crew watch`: the dashboard tells a stopped watch from a gone session.
@@ -630,10 +652,11 @@ export async function startHub(port: number, dataPath: string, token: string, gh
                 ag.lastWatch = nowMs();
               }
             }
-            return { events: all ? s.feed(since) : s.eventsFor(me, since), last: s.lastSeq() };
+            const p: Poll = { events: all ? s.feed(since) : s.eventsFor(me, since), last: s.lastSeq() };
+            return p.events.length > 0 || nowMs() >= until || gone.aborted ? JSON.stringify(p) : "";
           });
-          if (p.events.length > 0 || nowMs() >= until || gone.aborted) {
-            return jsonResponse(JSON.stringify(p), 200);
+          if (out !== "") {
+            return jsonResponse(out, 200);
           }
           await delay(300);
         }
@@ -785,8 +808,9 @@ async function watchdog(store: shared<Mutex<Store>>, logPath: string): Promise<v
         s.dirty = true;
       }
     });
-    const out: Notice[] = store.with((s) => evaluate(s, nowMs()));
-    const link: string = store.with((s) => s.publicUrl);
+    // A copy: the notices point at the state's alerts, which must not be used outside the lock.
+    const out: Notice[] = store.with((s) => copyNotices(evaluate(s, nowMs())));
+    const link: string = store.with((s) => fresh(s.publicUrl));
     const send = out.filter((n) => worthPushing(n, min));
     for (const n of out) {
       say(logPath, `alert ${n.kind}: [${n.alert.severity}] ${n.alert.title}`);
