@@ -10,7 +10,7 @@ import { argv as procArgv } from "velt/process";
 import { say } from "./log";
 import { runRunner, defaultRunnerName } from "./runner";
 import { readProfileFile, writeProfileFile, findProfiles, profileFor, pickDefault, defaultDirFor, expandIn, loginOf, Profile, ProfileFile } from "./profiles";
-import { ProfileRow, Handoff } from "./fleet";
+import { ProfileRow, Handoff, kTokens } from "./fleet";
 import { PrRow } from "./prs";
 import { mkdirSync, realpathSync, readDirSync, statSync } from "velt/fs";
 import { exec } from "velt/process/child";
@@ -606,7 +606,8 @@ export function progressText(s: Session): string {
   const cost = s.cost > 0.0 ? `$${Math.round(s.cost * 100.0) / 100.0}${s.status === "working" ? " before this turn" : ""}, ` : "";
   const turns = s.status === "working" ? `turn ${s.turns + 1} running` : `${s.turns} turn${s.turns === 1 ? "" : "s"}`;
   const steps = s.steps ?? 0;
-  return `${cost}${turns}, ${steps} step${steps === 1 ? "" : "s"}`;
+  const ctx = (s.context ?? 0) > 0 ? `, context ${kTokens(s.context ?? 0)}` : "";
+  return `${cost}${turns}, ${steps} step${steps === 1 ? "" : "s"}${ctx}`;
 }
 
 function sessionLine(s: Session): string {

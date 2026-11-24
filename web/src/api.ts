@@ -147,6 +147,9 @@ export type Session = {
     cost: number;
     turns: number;
     steps?: number; // tool calls so far: moves while a turn runs
+    context?: number; // tokens in its context now
+    tokensOut?: number; // output tokens, all turns
+    tokensSpent?: number; // every token sent and written, all turns
     exit: string;
     created: number;
     updated: number;
@@ -207,6 +210,7 @@ export type Snapshot = {
     prs?: PrRow[];
     coordinatorSetup?: CoordinatorSetup | null;
     memories?: Memory[];
+    contextLimit?: number;
     questions?: Question[];
     prsSyncedAt?: number;
     prsSyncNote?: string;

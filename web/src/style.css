@@ -445,3 +445,14 @@ input.full { width: 100%; }
 .md .md-code[open] .when-open { display: inline; }
 .md .md-code[open] > summary { margin-bottom: 4px; }
 .send-err { margin-top: 6px; font-size: 12px; }
+
+/* A session's context against the limit where it hands over. */
+.ctx { margin-top: 10px; display: flex; flex-direction: column; gap: 4px; max-width: 420px; }
+.ctx-label { display: flex; gap: 6px; align-items: baseline; font-size: 12px; }
+.ctx-track { height: 6px; border-radius: 3px; background: var(--chip); overflow: hidden; }
+.ctx-fill { height: 100%; border-radius: 3px; }
+.ctx-fill.ok { background: var(--ok); }
+.ctx-fill.warn { background: var(--warn); }
+.ctx-fill.bad { background: var(--bad); }
+.ctx-mini { font-size: 11px; color: var(--dim); font-variant-numeric: tabular-nums; }
+.ctx-mini.hot { color: var(--warn); font-weight: 600; }

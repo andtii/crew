@@ -114,6 +114,11 @@ export type Frame = {
   cost: f64; // the session's cost so far, or -1
   limitUntil: f64; // a usage limit was hit: when it resets (s since the epoch; 0 unknown), else -1
   usage: UsageWindow[]; // the subscription's usage windows, when this frame reports them
+  // Tokens, from an assistant message's usage (Claude Code repeats one message's usage on each of
+  // its content blocks: count a message id once). context: the prompt it sent (input + cache).
+  msgId: string;
+  context: f64; // -1: none in this frame
+  output: f64;
 };
 
 function window(name: string, w: JsonValue | null): UsageWindow {
@@ -272,7 +277,7 @@ function resultText(v: JsonValue | null): string {
 }
 
 export function parseFrame(line: string): Frame {
-  const f: Frame = { lines: [], claudeId: "", model: "", turnEnded: false, cost: -1.0, limitUntil: -1.0, usage: [] };
+  const f: Frame = { lines: [], claudeId: "", model: "", turnEnded: false, cost: -1.0, limitUntil: -1.0, usage: [], msgId: "", context: -1.0, output: 0.0 };
   const t = line.trim();
   if (t === "" || !t.startsWith("{")) {
     if (t !== "") {
@@ -301,6 +306,14 @@ export function parseFrame(line: string): Frame {
   }
   if (type === "assistant" || type === "user") {
     const msg = v.get("message");
+    // A subagent's messages (parent_tool_use_id set) don't add to this session's context.
+    const u = type === "assistant" && msg != null && pre === "" ? msg.get("usage") : null;
+    if (u != null && u.isObject()) {
+      const n = (k: string): f64 => u.get(k)?.asNumber() ?? 0.0;
+      f.msgId = str(msg, "id");
+      f.context = n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens");
+      f.output = n("output_tokens");
+    }
     const content = msg == null ? null : msg.get("content");
     if (content == null || !content.isArray()) {
       return f;

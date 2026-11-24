@@ -478,7 +478,7 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
   st.s.nextSession = n + 1;
   const id = `s${n}`;
   const s: Session = {
-    id, runner: r.name, os: r.os, dir, by, title: title !== "" ? title : firstLine(prompt, 80),
+    id, runner: r.name, os: r.os, dir: dir.clone(), by, title: title !== "" ? title : firstLine(prompt, 80),
     mode: m, model, profile, agent: `${r.name}-${id}`, status: "queued", claudeId: "", cost: 0.0, turns: 0,
     exit: "", created: now, updated: now, lines: [], nextLine: 1,
   };
@@ -491,7 +491,7 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
     s.tags = joinTags;
   }
   if (role === "coordinator" && replacing === "") {
-    st.s.coordinator = { runner: r.name, dir, profile: asked, prompt, tags: joinTags };
+    st.s.coordinator = { runner: r.name, dir: dir.clone(), profile: asked, prompt: prompt.clone(), tags: joinTags };
   }
   if (prompt.trim() !== "") {
     addLine(s, now, "user", prompt);
@@ -662,7 +662,10 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
   const header = `[crew handoff] You continue the work of ${who}${me != null ? ` (${me.id})` : ""}, which handed over${auto !== "" ? ` (${auto})` : " because its subscription is running low"}. ${by} started that work and hears from you now; end each turn with a short report for them. ` +
     `What you inherit (crew tasks, crew sessions, crew log <id>):\n${lines.length > 0 ? lines.join("\n") : "- no tasks or sessions"}\n\n` +
     `First: start \`crew watch\` with the Monitor tool; then read the notes below and check the branch and working tree before you change anything. When your own profile runs low (USAGE LOW on your watch, or crew usage), wind down and hand over the same way. The notes:\n\n`;
-  const next = spawnSession(st, by, target, os, dir !== "" ? dir : (me != null ? me.dir : ""), `${header}${brief}`,
+  // The successor's folder: the one asked for, else the session's, if it looks like a path at
+  // all (a damaged one would keep it from starting: the runner's first root instead).
+  const inherited = dir !== "" ? dir : (me != null ? plausibleDir(me.dir) : "");
+  const next = spawnSession(st, by, target, os, inherited, `${header}${brief}`,
     mode !== "" ? mode : (me != null ? me.mode : ""), model !== "" ? model : (me != null ? me.model : ""), role, now, profile,
     !keep, me != null ? (me.role ?? "") : "", me != null ? (me.tags ?? []) : [], me != null ? me.id : "");
   next.continues = me != null ? me.id : who;
@@ -725,7 +728,7 @@ export function relieve(st: Store, who: string, id: string, reason: string, forc
 }
 
 // What a runner reports: transcript lines, and the facts that changed ("" / -1 = unchanged).
-export function report(st: Store, runnerName: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, now: i64, profile: string = "", limitUntil: i64 = -1, usage: UsageWindow[] = []): Session {
+export function report(st: Store, runnerName: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, now: i64, profile: string = "", limitUntil: i64 = -1, usage: UsageWindow[] = [], context: i64 = -1, outTokens: i64 = 0, spentTokens: i64 = 0): Session {
   runnerSeen(st, runnerName, now);
   const s = session(st, id);
   if (s.runner !== runnerName) {
@@ -769,12 +772,20 @@ export function report(st: Store, runnerName: string, id: string, lines: LineIn[
   if (cost >= 0.0) {
     s.cost = cost;
   }
+  if (context >= 0) {
+    s.context = context;
+  }
+  s.tokensOut = (s.tokensOut ?? 0) + outTokens;
+  s.tokensSpent = (s.tokensSpent ?? 0) + spentTokens;
+  contextCheck(st, s, now);
   // A session asked to stop or killed keeps that as its reason, whatever its process exited with.
   if (exit !== "" && s.status !== "stopping") {
     s.exit = exit;
   }
   if (dir !== "") {
-    s.dir = dir;
+    // Its own copy: a string from a request body has been seen freed and reused while the state
+    // still held it (velt-lang/velt#3728).
+    s.dir = dir.clone();
   }
   s.updated = now;
   const before = s.status;
@@ -807,7 +818,7 @@ export function summary(s: Session): Session {
   return {
     id: s.id, runner: s.runner, os: s.os, dir: s.dir, by: s.by, title: s.title, mode: s.mode,
     model: s.model, profile: s.profile, agent: s.agent, status: s.status, claudeId: s.claudeId, cost: s.cost,
-    turns: s.turns, steps: s.steps ?? 0, exit: s.exit, created: s.created, updated: s.updated, lines: [], nextLine: s.nextLine,
+    turns: s.turns, steps: s.steps ?? 0, context: s.context ?? 0, tokensOut: s.tokensOut ?? 0, tokensSpent: s.tokensSpent ?? 0, exit: s.exit, created: s.created, updated: s.updated, lines: [], nextLine: s.nextLine,
     continues: s.continues ?? "", relievedAt: s.relievedAt ?? 0, role: s.role ?? "", tags: s.tags ?? [],
   };
 }
@@ -1006,4 +1017,52 @@ export function systemFor(st: Store, role: string): string {
     parts.push("## crew memory: coordinator\n(Empty so far. It is kept on the crew hub for every coordinator after you, across handovers: write down what they must know (conventions, decisions, what is in flight) with `crew memory append coordinator \"<line>\"`.)");
   }
   return parts.join("\n\n");
+}
+
+// "312k", "1.2M": tokens as people read them.
+export function kTokens(n: i64): string {
+  if (n >= 1000000) {
+    return `${Math.round((n as f64) / 100000.0) / 10.0}M`;
+  }
+  return n >= 1000 ? `${Math.round((n as f64) / 1000.0)}k` : `${n}`;
+}
+
+// A session whose context has grown past the limit (CREW_CONTEXT_LIMIT, default 500k) gets slow,
+// costly and worse at its work: it is asked once to wind down and hand over to a fresh session
+// with its notes, as on a usage limit (a coordinator passes its role on). With automatic
+// handovers off (CREW_AUTO_HANDOFF=0) its spawner is only told.
+export function contextCheck(st: Store, s: Session, now: i64): void {
+  const ctx = s.context ?? 0;
+  if (st.contextLimit <= 0 || ctx < st.contextLimit || ended(s) || (s.relievedAt ?? 0) > 0 || s.status === "stopping") {
+    return;
+  }
+  const why = `its context is ${kTokens(ctx)} tokens, over the ${kTokens(st.contextLimit)} limit`;
+  if (st.noAutoHandoff) {
+    if ((s.contextWarned ?? 0) === 0) {
+      s.contextWarned = now;
+      st.emit(now, "session.limit", s.agent, s.by, 0, `${s.id}: ${why} (crew relieve ${s.id} hands it over to a fresh session)`);
+    }
+    return;
+  }
+  try {
+    // Asked to wind down (commit, write its notes, crew handoff), as relieve does; a session that
+    // can't (it went quiet, ended) is handed over by crew from its transcript.
+    relieve(st, OPERATOR, s.id, why, false, "", now);
+    st.emit(now, "session.limit", s.agent, s.by, 0, `${s.id} was asked to hand over: ${why}`);
+  } catch (e) {
+    // no successor can start now: try again on its next report
+  }
+}
+
+// A folder as a runner can use it: absolute, ~-relative or a Windows drive path; else "" (the
+// runner's first root). Guards against a value that got damaged in the hub's memory.
+export function plausibleDir(d: string): string {
+  const t = d.trim();
+  if (t.startsWith("/") || t.startsWith("~")) {
+    return t;
+  }
+  if (t.length >= 3 && t.charAt(1) === ":" && (t.charAt(2) === "\\" || t.charAt(2) === "/")) {
+    return t;
+  }
+  return "";
 }
