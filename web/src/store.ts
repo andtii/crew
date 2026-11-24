@@ -41,6 +41,7 @@ export const st = signal({
     coordinatorSetup: null as CoordinatorSetup | null,
     memories: [] as Memory[],
     questions: [] as Question[],
+    contextLimit: 500000,
     notify: false, // browser notifications for new alerts
     publicUrl: '',
 });
@@ -214,6 +215,7 @@ export async function refresh() {
     st.coordinatorSetup = s.coordinatorSetup ?? null;
     st.memories = s.memories ?? [];
     st.questions = s.questions ?? [];
+    st.contextLimit = s.contextLimit ?? 500000;
     st.publicUrl = s.publicUrl ?? '';
     return s.last;
 }
@@ -396,7 +398,8 @@ export const co = signal({ open: false, on: '', dir: '', profile: 'any', prompt:
 export function openCoordinatorForm() {
     const s = st.coordinatorSetup;
     co.on = s?.runner ?? liveRunners.value[0]?.name ?? '';
-    co.dir = s?.dir ?? '';
+    // A folder that doesn't look like a path (damaged on the hub) is left empty: the runner's first root.
+    co.dir = s?.dir && /^(\/|~|[A-Za-z]:[\\/])/.test(s.dir) ? s.dir : '';
     co.profile = s?.profile || 'any';
     co.prompt = s?.prompt ?? '/maintain';
     co.tags = (s?.tags ?? ['maintainer', 'github']).join(',');

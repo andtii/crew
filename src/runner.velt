@@ -64,6 +64,9 @@ function offer(o: RunnerOptions, auth: Auth): Offer {
 
 type Procs = shared<Mutex<Map<string, ChildProcess>>>;
 
+// A session's tokens since the last report: its context now, and output and all tokens sent since.
+type TokensIn = { context: f64; output: f64; spent: f64 };
+
 export function defaultRunnerName(): string {
   const h = slug(hostname().split(".")[0]);
   return h === "" ? "runner" : h;
@@ -112,10 +115,10 @@ function clip(s: string, max: i64): string {
 
 // Reports to the hub, trying again a few times while it is away; a report it never takes is
 // dropped (the session goes on).
-async function report(me: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, profile: string = "", limitUntil: i64 = -1, usage: UsageWindow[] = []): Promise<void> {
+async function report(me: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, profile: string = "", limitUntil: i64 = -1, usage: UsageWindow[] = [], tokens: TokensIn = { context: -1.0, output: 0.0, spent: 0.0 }): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      await call({ op: "session-out", as: me, session: id, lines, status, claudeId, cost, exit, dir, profile, limitUntil, usage });
+      await call({ op: "session-out", as: me, session: id, lines, status, claudeId, cost, exit, dir, profile, limitUntil, usage, context: tokens.context, outTokens: tokens.output, spentTokens: tokens.spent });
       return;
     } catch (e) {
       if (e.message.includes("no session")) {
@@ -157,6 +160,7 @@ async function killTree(child: ChildProcess, signal: string): Promise<void> {
 // Reads the session's stdout to its end, turning each stream-json line into transcript lines.
 async function pump(me: string, log: string, id: string, child: ChildProcess, procs: Procs, stderrTail: shared<Mutex<string[]>>): Promise<void> {
   let rest = "";
+  let lastMsg = "";
   while (true) {
     let chunk = "";
     try {
@@ -175,8 +179,15 @@ async function pump(me: string, log: string, id: string, child: ChildProcess, pr
     let cost = -1.0;
     let limitUntil: i64 = -1;
     let usage: UsageWindow[] = [];
+    const tokens: TokensIn = { context: -1.0, output: 0.0, spent: 0.0 };
     for (const l of sp.lines) {
       const f = parseFrame(l);
+      if (f.context >= 0.0 && f.msgId !== lastMsg) {
+        lastMsg = f.msgId;
+        tokens.context = f.context;
+        tokens.output += f.output;
+        tokens.spent += f.context + f.output;
+      }
       for (const o of f.lines) {
         out.push({ kind: o.kind, text: o.text });
       }
@@ -196,8 +207,8 @@ async function pump(me: string, log: string, id: string, child: ChildProcess, pr
         status = "idle";
       }
     }
-    if (out.length > 0 || status !== "" || claudeId !== "" || usage.length > 0) {
-      await report(me, id, out, status, claudeId, cost, "", "", "", limitUntil, usage);
+    if (out.length > 0 || status !== "" || claudeId !== "" || usage.length > 0 || tokens.context >= 0.0) {
+      await report(me, id, out, status, claudeId, cost, "", "", "", limitUntil, usage, tokens);
     }
   }
   let code: i64 = -1;

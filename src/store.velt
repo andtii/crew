@@ -181,6 +181,10 @@ export type Session = {
   cost: f64;
   turns: i64; // turns finished
   steps?: i64; // tool calls so far, all turns: moves while a turn runs (turns and cost change when it ends)
+  context?: i64; // tokens in its context now (the last prompt it sent, cache included)
+  tokensOut?: i64; // output tokens, all turns
+  tokensSpent?: i64; // every token sent and written, all turns
+  contextWarned?: i64; // told about its context (automatic handovers off)
   exit: string; // why it ended
   created: i64;
   updated: i64;
@@ -340,6 +344,8 @@ export class Store {
   sustained: string[] = [];
   /// CREW_AUTO_HANDOFF=0 on the hub: sessions at 95% are told, not asked to wind down.
   noAutoHandoff: bool = false;
+  // A session whose context grows past this is asked to hand over to a fresh one (0 = never).
+  contextLimit: i64 = 500000;
   /// Why the last save failed, or "": the hub logs the first failure and the recovery, not each.
   saveError: string = "";
   /// Long polls being answered now (the snapshot shows it).

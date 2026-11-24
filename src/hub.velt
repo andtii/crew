@@ -71,6 +71,9 @@ export type Rpc = {
   recommend?: i64;
   decideAfter?: i64; // ms
   person?: bool; // ask: straight to a person
+  context?: f64;
+  outTokens?: f64;
+  spentTokens?: f64;
   choice?: i64;
 };
 
@@ -161,6 +164,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
         handoffs: (st.s.handoffs ?? []).slice((st.s.handoffs ?? []).length > 20 ? (st.s.handoffs ?? []).length - 20 : 0),
         coordinatorSetup: st.s.coordinator ?? null,
         memories: st.s.memories ?? [],
+        contextLimit: st.contextLimit,
         questions: (st.s.questions ?? []).filter((q) => q.status === "open" || now - q.answeredAt < 86400000),
         prs: prRows(st, false),
         prsSyncedAt: st.s.prsSyncedAt ?? 0,
@@ -271,7 +275,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
     case "stop":
       return ok(summary(stop(st, need(r.as, "name"), need(r.session, "session"), now)));
     case "session-out":
-      return ok(summary(report(st, need(r.as, "runner name"), need(r.session, "session"), r.lines ?? [], r.status ?? "", r.claudeId ?? "", r.cost ?? -1.0, r.exit ?? "", r.dir ?? "", now, r.profile ?? "", r.limitUntil ?? -1, r.usage ?? [])));
+      return ok(summary(report(st, need(r.as, "runner name"), need(r.session, "session"), r.lines ?? [], r.status ?? "", r.claudeId ?? "", r.cost ?? -1.0, r.exit ?? "", r.dir ?? "", now, r.profile ?? "", r.limitUntil ?? -1, r.usage ?? [], (r.context ?? -1.0) as i64, (r.outTokens ?? 0.0) as i64, (r.spentTokens ?? 0.0) as i64)));
     case "send": {
       st.send(need(r.as, "name"), need(r.to, "recipient"), need(r.text, "text"), now);
       return ok({ ok: true });
@@ -454,6 +458,10 @@ export async function startHub(port: number, dataPath: string, token: string, gh
   mkdirSync(dirname(dataPath), { recursive: true });
   const initial = new Store(load(dataPath, logPath));
   initial.noAutoHandoff = setting("CREW_AUTO_HANDOFF") === "0";
+  const limit = parseInt(setting("CREW_CONTEXT_LIMIT"), 10);
+  if (!isNaN(limit) && limit >= 0) {
+    initial.contextLimit = limit as i64;
+  }
   const store = shared(new Mutex<Store>(initial));
   // Bodies up to 24 MB: a message with pasted images (each at most 5 MB as base64).
   const server = await serve({ port, host: "0.0.0.0", maxBodySize: 25165824 }, async (req: Request): Promise<Response> => {

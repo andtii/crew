@@ -1,5 +1,5 @@
 import { emptyState, Store, Session, ProfileInfo, OPERATOR } from "../src/store";
-import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory } from "../src/fleet";
+import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory, plausibleDir } from "../src/fleet";
 import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, usageRequestFrame, parseUsageAnswer, checkImages } from "../src/claude";
 import { readFileSync } from "velt/fs";
 import { quickUrl, tunnelArgs } from "../src/tunnel";
@@ -704,4 +704,49 @@ export function test_handover_needs_no_room() {
   assert(full);
   const h = handoff(st, c.agent, "notes", null, null, "any", "", "", "", false, 4);
   assertEq(h.successor.role ?? "", "coordinator");
+}
+
+// Tokens: an assistant message's usage gives the context (input + cache) and its output.
+export function test_frame_tokens() {
+  const f = parseFrame(`{"type":"assistant","message":{"id":"msg_1","usage":{"input_tokens":2,"cache_creation_input_tokens":13865,"cache_read_input_tokens":11737,"output_tokens":243},"content":[{"type":"text","text":"hi"}]}}`);
+  assertEq(f.msgId, "msg_1");
+  assertEq(f.context, 25604.0);
+  assertEq(f.output, 243.0);
+  // A subagent's message doesn't count for this session's context.
+  const sub = parseFrame(`{"type":"assistant","parent_tool_use_id":"t1","message":{"id":"msg_2","usage":{"input_tokens":900000,"output_tokens":5},"content":[]}}`);
+  assertEq(sub.context, -1.0);
+}
+
+// Over the context limit a session hands over to a fresh one, once; with automatic handovers
+// off its spawner is told instead; tokens add up across reports.
+export function test_context_limit_hands_over() {
+  const st = new Store(emptyState());
+  st.contextLimit = 500000;
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0, [], [info("work", true), info("spare", true)]);
+  const s = spawnSession(st, "lead", "mac", null, "/x/repo", "go", "", "", "", 0, "work");
+  report(st, "mac", s.id, [], "working", "c1", -1.0, "", "", 1, "", -1, [], 300000, 1000, 301000);
+  report(st, "mac", s.id, [], "", "", -1.0, "", "", 2, "", -1, [], 420000, 2000, 422000);
+  assertEq(st.sessions[0].context ?? 0, 420000);
+  assertEq(st.sessions[0].tokensOut ?? 0, 3000);
+  assertEq(st.sessions[0].tokensSpent ?? 0, 723000);
+  assertEq(st.sessions[0].relievedAt ?? 0, 0);
+  report(st, "mac", s.id, [], "", "", -1.0, "", "", 3, "", -1, [], 510000, 100, 510100);
+  assert((st.sessions[0].relievedAt ?? 0) > 0);
+  assert(st.s.events.some((e) => e.kind === "session.limit" && e.text.includes("510k tokens, over the 500k limit")));
+  const st2 = new Store(emptyState());
+  st2.noAutoHandoff = true;
+  runnerJoin(st2, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const s2 = spawnSession(st2, "lead", "mac", null, "", "go", "", "", "", 0);
+  report(st2, "mac", s2.id, [], "working", "c2", -1.0, "", "", 1, "", -1, [], 600000, 0, 600000);
+  assertEq(st2.sessions[0].relievedAt ?? 0, 0);
+  assert(st2.s.events.some((e) => e.kind === "session.limit" && e.to === "lead"));
+}
+
+// A damaged folder isn't handed to a successor: the runner's first root instead.
+export function test_plausible_dir() {
+  assertEq(plausibleDir("/Users/a/work"), "/Users/a/work");
+  assertEq(plausibleDir("~/code"), "~/code");
+  assertEq(plausibleDir("C:\\Dev\\velt"), "C:\\Dev\\velt");
+  assertEq(plausibleDir("Tue, 24 Nov 2026 16:52:35 GM"), "");
+  assertEq(plausibleDir("ndii/.crew-test/hub.json.tmp"), "");
 }

@@ -63,6 +63,11 @@ export function Sessions() {
                     <span class="sess-title">
                         {s.role === 'coordinator' && <span class="pill coord">coordinator</span>} {s.title || '(untitled)'}
                     </span>
+                    {(s.context ?? 0) > 0 && (
+                        <span class={`ctx-mini ${st.contextLimit > 0 && (s.context ?? 0) >= st.contextLimit * 0.8 ? 'hot' : ''}`} title="Tokens in its context now">
+                            {tok(s.context ?? 0)}
+                        </span>
+                    )}
                     <span class="sess-meta">
                         <span class={`chip st-${s.status}`}>{s.status}</span>
                         {s.profile && <span>{s.profile}</span>}
@@ -359,6 +364,34 @@ function Transcript(cur: Session) {
     );
 }
 
+// "312k", "1.2M"
+export function tok(n: number): string {
+    return n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : `${n}`;
+}
+
+// How full the session's context is, against the limit where it hands over to a fresh one.
+function ContextBar(cur: Session) {
+    const ctx = cur.context ?? 0;
+    if (ctx <= 0) return null;
+    const limit = st.contextLimit;
+    const pct = limit > 0 ? Math.min(100, (ctx / limit) * 100) : 0;
+    const level = pct >= 100 ? 'bad' : pct >= 80 ? 'warn' : 'ok';
+    return (
+        <div class="ctx" title={limit > 0 ? `At ${tok(limit)} it hands over to a fresh session with its notes (CREW_CONTEXT_LIMIT)` : 'No context limit set'}>
+            <div class="ctx-label">
+                <span>Context</span>
+                <b>{tok(ctx)}</b>
+                {limit > 0 && <span class="dim">of {tok(limit)}{pct >= 100 ? ': handing over' : ''}</span>}
+            </div>
+            {limit > 0 && (
+                <div class="ctx-track" role="meter" aria-valuemin={0} aria-valuemax={limit} aria-valuenow={ctx} aria-label="Context used">
+                    <div class={`ctx-fill ${level}`} style={`width:${pct}%`} />
+                </div>
+            )}
+        </div>
+    );
+}
+
 function Detail(cur: Session, workers: Session[]) {
     const live = !ended(cur);
     const meta: [string, string][] = [
@@ -371,6 +404,7 @@ function Detail(cur: Session, workers: Session[]) {
         ['Folder', cur.dir],
         ['Cost', money(cur.cost)],
         ['Work', `${cur.turns} turns · ${cur.steps ?? 0} steps`],
+        ['Tokens', `${tok(cur.tokensOut ?? 0)} out · ${tok(cur.tokensSpent ?? 0)} in all`],
         ['Started', new Date(cur.created).toLocaleString()],
     ];
     const handoffs = st.handoffs.filter((h) => h.toSession === cur.id);
@@ -397,6 +431,7 @@ function Detail(cur: Session, workers: Session[]) {
                         </div>
                     ))}
                 </dl>
+                {ContextBar(cur)}
                 {(cur.exit || cur.continues || ((cur.relievedAt ?? 0) > 0 && live)) && (
                     <div class="row-gap wrap sm">
                         {cur.exit && <span class="bad">{cur.exit}</span>}
