@@ -40,7 +40,7 @@ export function Fleet() {
             {Card(
                 {
                     title: 'Agents',
-                    count: `${list.length} · ${live} live${lapsed > 0 ? ` · ${lapsed} watch stopped` : ''}`,
+                    count: `${list.length} · ${live} live${lapsed > 0 ? ` · ${lapsed} watch${lapsed === 1 ? '' : 'es'} stopped` : ''}`,
                     id: 'fl-agents',
                     right: (
                         <span class="legend hide-sm">

@@ -1125,7 +1125,8 @@ async function run(argv: string[]): Promise<void> {
     }
     case "watch": {
       const me = whoAmI(asFlag);
-      const minutes = a.getInt("minutes") ?? 29;
+      const asked = a.getInt("minutes") ?? 29;
+      const minutes = asked < 1 ? 1 : asked;
       const until = (Date.now() as i64) + minutes * 60000;
       let since = readSeq(me);
       let failures = 0;

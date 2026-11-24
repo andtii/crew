@@ -294,7 +294,9 @@ export function readWatch(name: string): WatchBeat | null {
   }
   const t = readFileSync(p).trim();
   const ended = t.startsWith("ended ");
-  return { running: !ended, at: (parseInt(ended ? t.slice(6) : t, 10) || 0) as i64 };
+  const at = (parseInt(ended ? t.slice(6) : t, 10) || 0) as i64;
+  // Empty or garbled (caught mid-write): no answer, rather than "stopped long ago".
+  return at > 0 ? { running: !ended, at } : null;
 }
 
 export function writeWatch(name: string, running: bool, at: i64): void {
