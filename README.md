@@ -136,7 +136,8 @@ crew pr unmark 3391
   `CREW_PR_SYNC_HOURS` (1) the hub reads the open PRs and their last 30 comments with one GraphQL
   query per 50 PRs, through `gh` on its machine, unless fewer than `CREW_PR_SYNC_MIN` (500) points
   are left this hour.
-- The dashboard has a PR board: a column per status, ages in red past a day.
+- The dashboard's Pull requests page groups them by status in that order, each group folds away,
+  and the age of a due one turns red past a day.
 
 ## Sessions crew starts by itself
 
@@ -487,3 +488,9 @@ velt test                                   # store, sessions, stream-json mappi
 crew hub --port 4747 &
 cd web && CREW_HUB=127.0.0.1:4747 npm run dev   # dashboard with hot reload, proxied to the hub
 ```
+
+The dashboard (`web/src`) is one page per job, switched by the URL hash (`#/sessions/s5`,
+`#/tasks/12`): Overview (alerts first, then a summary of everything), Sessions, Tasks, Pull
+requests and Fleet (agents, runners, profiles). `store.ts` holds the hub snapshot and every action;
+`views/*.tsx` only render. Below 1100px the sidebar becomes an icon rail, below 760px a bottom tab
+bar, and Sessions and Tasks show one pane at a time.

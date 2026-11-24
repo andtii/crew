@@ -1,0 +1,391 @@
+// The dashboard's state: one snapshot of the hub, refreshed whenever the feed says something
+// changed, plus what the operator is looking at and typing. Every view reads from here.
+
+import { signal, computed } from 'sigx';
+import {
+    rpc,
+    OPERATOR,
+    ended,
+    type Agent,
+    type Task,
+    type CrewEvent,
+    type Snapshot,
+    type Runner,
+    type Session,
+    type Line,
+    type ProfileRow,
+    type Alert,
+    type HandoffRecord,
+    type LoginRecord,
+    type PrRow,
+} from './api';
+
+export type View = 'overview' | 'sessions' | 'tasks' | 'prs' | 'fleet';
+export const VIEWS: View[] = ['overview', 'sessions', 'tasks', 'prs', 'fleet'];
+
+export const st = signal({
+    agents: [] as Agent[],
+    tasks: [] as Task[],
+    events: [] as CrewEvent[],
+    repo: '',
+    skew: 0, // hub clock minus ours
+    connected: false,
+    error: '',
+    runners: [] as Runner[],
+    sessions: [] as Session[],
+    profiles: [] as ProfileRow[],
+    alerts: [] as Alert[],
+    handoffs: [] as HandoffRecord[],
+    prs: [] as PrRow[],
+    prsSyncedAt: 0,
+    prsSyncNote: '',
+    notify: false, // browser notifications for new alerts
+    publicUrl: '',
+});
+
+// What the operator is looking at.
+export const ui = signal({
+    view: 'overview' as View,
+    task: 0, // task id in the Tasks side panel (0: the new-task form)
+    filter: '', // agent name the task board is narrowed to
+    session: '', // session id in the Sessions detail pane
+    sessFilter: 'all' as 'all' | 'active' | 'ended',
+    spawning: false, // the Sessions pane shows the start form
+    prAll: false, // PRs: every open one, not only what is due
+    prClosed: [] as string[], // PR groups folded away
+    compose: false, // narrow screens: the new-task form instead of the board
+});
+
+export const tr = signal({ id: '', lines: [] as Line[], last: 0 });
+export const sp = signal({ on: '', dir: '', mode: '', model: '', profile: '', prompt: '' });
+export const talk = signal({ text: '' });
+export const form = signal({ title: '', body: '', to: '', os: '', tags: '' });
+export const msg = signal({ to: 'all', text: '' });
+// Signing a profile in again from here: the runner gets a link without opening a browser,
+// you open it (any device), sign in, and paste the code claude.ai shows.
+export const lg = signal({ key: '', id: '', url: '', status: '', note: '', code: '' });
+
+const clock = signal({ now: Date.now() });
+export const now = computed(() => clock.now + st.skew);
+
+// ---------- derived ----------
+
+export const agents = computed(() => st.agents.filter((a) => a.name !== OPERATOR));
+export const activeAlerts = computed(() => {
+    const rank = (a: Alert) => (a.severity === 'critical' ? 2 : a.severity === 'warning' ? 1 : 0);
+    return st.alerts.filter((a) => a.resolvedAt === 0).sort((a, b) => Number(a.acked) - Number(b.acked) || rank(b) - rank(a) || b.lastAt - a.lastAt);
+});
+export const unackedAlerts = computed(() => activeAlerts.value.filter((a) => !a.acked));
+export const liveRunners = computed(() => st.runners.filter((r) => now.value - r.lastSeen < 90000));
+export const activeSessions = computed(() => st.sessions.filter((s) => !ended(s)));
+export const duePrs = computed(() => st.prs.filter((p) => p.due));
+export const openTasks = computed(() => st.tasks.filter((t) => t.status === 'open'));
+export const claimedTasks = computed(() => st.tasks.filter((t) => t.status === 'claimed'));
+export const agentTasks = (name: string) => st.tasks.filter((t) => t.claimedBy === name && t.status === 'claimed');
+
+// Task ids are not PR numbers; a "#n" in a task title could be either. Taken as GitHub refs
+// only when a repo is configured.
+export const ghUrl = (n: number) => (st.repo ? `https://github.com/${st.repo}/issues/${n}` : '');
+export const prUrl = (n: number) => (st.repo ? `https://github.com/${st.repo}/pull/${n}` : '');
+
+// Latest GitHub line per ref, so an agent's PR shows "PUSH", "MERGED", "QUEUE FAIL"...
+export const ghByRef = computed(() => {
+    const m = new Map<number, CrewEvent>();
+    for (const e of st.events) {
+        if (e.kind !== 'gh') continue;
+        for (const x of (e.text.match(/#\d+/g) ?? [])) m.set(Number(x.slice(1)), e);
+    }
+    return m;
+});
+
+// ---------- navigation ----------
+
+function readHash() {
+    const [view, arg] = location.hash.replace(/^#\/?/, '').split('/');
+    ui.view = VIEWS.includes(view as View) ? (view as View) : 'overview';
+    if (ui.view === 'sessions' && arg) pickSession(decodeURIComponent(arg), true);
+    if (ui.view === 'tasks') ui.task = Number(arg) || 0;
+}
+
+export function go(view: View, arg = '') {
+    const h = `#/${view}${arg ? `/${encodeURIComponent(arg)}` : ''}`;
+    if (location.hash === h) readHash();
+    else location.hash = h;
+    window.scrollTo(0, 0);
+}
+
+// ---------- talking to the hub ----------
+
+export async function refresh() {
+    const s = await rpc<Snapshot>('snapshot');
+    st.agents = s.agents;
+    st.tasks = s.tasks;
+    st.events = s.events;
+    st.repo = s.repo;
+    st.skew = s.now - Date.now();
+    st.runners = s.runners ?? [];
+    st.sessions = s.sessions ?? [];
+    st.profiles = s.profiles ?? [];
+    st.alerts = s.alerts ?? [];
+    st.handoffs = s.handoffs ?? [];
+    st.prs = s.prs ?? [];
+    st.prsSyncedAt = s.prsSyncedAt ?? 0;
+    st.prsSyncNote = s.prsSyncNote ?? '';
+    st.publicUrl = s.publicUrl ?? '';
+    return s.last;
+}
+
+let stopped = false;
+async function loop() {
+    let last = 0;
+    while (!stopped) {
+        try {
+            if (!st.connected) last = await refresh();
+            st.connected = true;
+            st.error = '';
+            const p = await rpc<{ events: CrewEvent[]; last: number }>('feed', { since: last, wait: 25 });
+            if (p.events.length > 0) {
+                notifyAlerts(p.events);
+                last = await refresh();
+            }
+        } catch (e) {
+            st.connected = false;
+            st.error = (e as Error).message;
+            await new Promise((r) => setTimeout(r, 3000));
+        }
+    }
+}
+
+// New alerts as browser notifications, when turned on (the page has to be open somewhere).
+function notifyAlerts(evs: CrewEvent[]) {
+    if (!st.notify || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+    for (const e of evs) {
+        if (e.kind !== 'alert' && e.kind !== 'alert.resolved') continue;
+        try {
+            new Notification('crew', { body: e.text, tag: `crew-${e.seq}` });
+        } catch {
+            // not allowed here
+        }
+    }
+}
+
+export async function toggleNotify() {
+    if (st.notify) {
+        st.notify = false;
+    } else if (typeof Notification !== 'undefined') {
+        const p = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+        st.notify = p === 'granted';
+    }
+    save('crew.notify', st.notify ? '1' : '');
+}
+
+function save(key: string, value: string) {
+    try {
+        localStorage.setItem(key, value);
+    } catch {
+        // no storage
+    }
+}
+
+function load(key: string): string {
+    try {
+        return localStorage.getItem(key) ?? '';
+    } catch {
+        return '';
+    }
+}
+
+export async function act(op: string, args: Record<string, unknown>) {
+    try {
+        await rpc(op, args);
+        st.error = '';
+        return true;
+    } catch (e) {
+        st.error = (e as Error).message;
+        return false;
+    }
+}
+
+export async function ackAlert(id: number) {
+    await act('alert-ack', { id });
+    await refresh();
+}
+
+export async function ackAll() {
+    for (const a of unackedAlerts.value) await act('alert-ack', { id: a.id });
+    await refresh();
+}
+
+// ---------- tasks ----------
+
+export async function post(ev: Event) {
+    ev.preventDefault();
+    if (!form.title.trim()) return;
+    const ok = await act('post', {
+        title: form.title,
+        body: form.body,
+        to: form.to,
+        os: form.os,
+        tags: form.tags.split(',').map((t) => t.trim()).filter(Boolean),
+    });
+    if (ok) {
+        form.$set({ title: '', body: '', to: form.to, os: form.os, tags: form.tags });
+        ui.compose = false;
+    }
+}
+
+export async function send(ev: Event) {
+    ev.preventDefault();
+    if (!msg.text.trim()) return;
+    if (await act('send', { to: msg.to, text: msg.text })) msg.text = '';
+}
+
+// ---------- sessions ----------
+
+// The selected session's transcript: new lines every 1.5 s while it runs.
+export async function follow() {
+    const id = ui.session;
+    if (!id) return;
+    if (tr.id !== id) tr.$set({ id, lines: [], last: 0 });
+    try {
+        const s = await rpc<Session>('session', { session: id, since: tr.last });
+        if (tr.id !== id) return;
+        if (s.lines.length > 0) {
+            tr.lines = [...tr.lines, ...s.lines].slice(-400);
+            tr.last = s.lines[s.lines.length - 1].n;
+        }
+    } catch (e) {
+        st.error = (e as Error).message;
+    }
+}
+
+export function backToSessions() {
+    ui.session = '';
+    ui.spawning = false;
+    go('sessions');
+}
+
+export function pickSession(id: string, keep = false) {
+    if (ui.session === id && keep) return;
+    ui.session = id;
+    ui.spawning = false;
+    tr.$set({ id: '', lines: [], last: 0 });
+    follow();
+}
+
+export async function spawnSession(ev: Event) {
+    ev.preventDefault();
+    if (!sp.prompt.trim()) return;
+    try {
+        const s = await rpc<Session>('spawn', { on: sp.on, dir: sp.dir, mode: sp.mode, model: sp.model, profile: sp.profile, text: sp.prompt });
+        sp.prompt = '';
+        st.error = '';
+        await refresh();
+        go('sessions', s.id);
+    } catch (e) {
+        st.error = (e as Error).message;
+    }
+}
+
+export async function sayToSession(ev: Event) {
+    ev.preventDefault();
+    if (!talk.text.trim() || !ui.session) return;
+    if (await act('say', { session: ui.session, text: talk.text })) talk.text = '';
+    follow();
+}
+
+// ---------- profiles ----------
+
+async function pollLogin(id: string, from: string, secs: number) {
+    for (let i = 0; i < secs; i++) {
+        const l = await rpc<LoginRecord>('login', { session: id });
+        lg.status = l.status;
+        lg.url = l.url;
+        lg.note = l.note;
+        if (l.status !== from) return;
+        await new Promise((r) => setTimeout(r, 1000));
+    }
+}
+
+export async function signIn(p: ProfileRow) {
+    try {
+        const l = await rpc<LoginRecord>('profile-login', { on: p.runner, profile: p.name });
+        lg.$set({ key: `${p.runner}/${p.name}`, id: l.id, url: '', status: l.status, note: '', code: '' });
+        await pollLogin(l.id, 'starting', 60);
+        st.error = '';
+    } catch (e) {
+        st.error = (e as Error).message;
+    }
+}
+
+export async function sendCode(ev: Event) {
+    ev.preventDefault();
+    try {
+        await rpc('login-code', { session: lg.id, text: lg.code });
+        await pollLogin(lg.id, 'code', 90);
+        await refresh();
+        st.error = '';
+    } catch (e) {
+        st.error = (e as Error).message;
+    }
+}
+
+export function expiresSoon(p: ProfileRow): boolean {
+    const at = p.loginExpires ?? 0;
+    return p.state !== 'logged out' && at > 0 && at - now.value < 7 * 86400000;
+}
+
+export const checking = signal({ on: false });
+
+export async function checkUsage() {
+    checking.on = true;
+    try {
+        if (!(await act('probe-usage', {}))) return;
+        // The runners answer within a few seconds each; the next snapshots show it.
+        for (let i = 0; i < 12; i++) {
+            await new Promise((r) => setTimeout(r, 2500));
+            await refresh();
+        }
+    } catch (e) {
+        st.error = (e as Error).message;
+    } finally {
+        checking.on = false;
+    }
+}
+
+// ---------- PR groups ----------
+
+export function togglePrGroup(status: string) {
+    ui.prClosed = ui.prClosed.includes(status) ? ui.prClosed.filter((s) => s !== status) : [...ui.prClosed, status];
+    save('crew.prClosed', JSON.stringify(ui.prClosed));
+}
+
+// ---------- lifecycle ----------
+
+let tick: ReturnType<typeof setInterval> | undefined;
+let tail: ReturnType<typeof setInterval> | undefined;
+
+export function start() {
+    stopped = false;
+    st.notify = load('crew.notify') === '1' && typeof Notification !== 'undefined' && Notification.permission === 'granted';
+    try {
+        ui.prClosed = JSON.parse(load('crew.prClosed') || '["WAITING AUTHOR","DRAFT"]');
+    } catch {
+        ui.prClosed = ['WAITING AUTHOR', 'DRAFT'];
+    }
+    readHash();
+    window.addEventListener('hashchange', readHash);
+    loop();
+    tick = setInterval(() => (clock.now = Date.now()), 5000);
+    tail = setInterval(() => {
+        const s = st.sessions.find((x) => x.id === ui.session);
+        if (s && (!ended(s) || tr.id !== s.id)) follow();
+    }, 1500);
+}
+
+export function stop() {
+    stopped = true;
+    window.removeEventListener('hashchange', readHash);
+    clearInterval(tick);
+    clearInterval(tail);
+}
