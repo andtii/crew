@@ -1,7 +1,7 @@
 // The PR ledger: groups in the order they need attention, each one folds away.
 
 import { PR_STATUSES, type PrRow } from '../api';
-import { st, ui, now, duePrs, prUrl, togglePrGroup, refresh } from '../store';
+import { st, ui, now, duePrs, prUrl, togglePrGroup, refresh, coordinator } from '../store';
 import { ago, splitTitle } from '../util';
 import { Icon, Header } from '../ui';
 
@@ -57,7 +57,7 @@ export function Prs() {
             {Header(
                 'Pull requests',
                 st.repo
-                    ? `${due.length} of ${st.prs.length} open pull requests in ${st.repo} need you, in the order to handle them.`
+                    ? `${due.length} of ${st.prs.length} open pull requests in ${st.repo} are due for ${coordinator.value ? `the coordinator (${coordinator.value.id})` : 'the coordinator (none running)'}, in the order to handle them; it gets DUE reminders until each is reviewed, marked or merged.`
                     : 'No repository configured: start the hub with CREW_REPO=owner/name.',
                 <div class="row-gap wrap">
                     <span class="dim sm">
@@ -72,7 +72,7 @@ export function Prs() {
 
             <div class="seg" role="group" aria-label="Show">
                 <button aria-pressed={!ui.prAll ? 'true' : 'false'} class={!ui.prAll ? 'on' : ''} onClick={() => (ui.prAll = false)}>
-                    Needs me {due.length}
+                    Due {due.length}
                 </button>
                 <button aria-pressed={ui.prAll ? 'true' : 'false'} class={ui.prAll ? 'on' : ''} onClick={() => (ui.prAll = true)}>
                     All open {st.prs.length}
