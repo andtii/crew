@@ -339,13 +339,18 @@ export const checking = signal({ on: false });
 
 export async function checkUsage() {
     checking.on = true;
-    await act('probe-usage', {});
-    // The runners answer within a few seconds each; the next snapshots show it.
-    for (let i = 0; i < 12; i++) {
-        await new Promise((r) => setTimeout(r, 2500));
-        await refresh();
+    try {
+        if (!(await act('probe-usage', {}))) return;
+        // The runners answer within a few seconds each; the next snapshots show it.
+        for (let i = 0; i < 12; i++) {
+            await new Promise((r) => setTimeout(r, 2500));
+            await refresh();
+        }
+    } catch (e) {
+        st.error = (e as Error).message;
+    } finally {
+        checking.on = false;
     }
-    checking.on = false;
 }
 
 // ---------- PR groups ----------

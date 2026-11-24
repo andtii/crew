@@ -137,7 +137,7 @@ crew pr unmark 3391
   query per 50 PRs, through `gh` on its machine, unless fewer than `CREW_PR_SYNC_MIN` (500) points
   are left this hour.
 - The dashboard's Pull requests page groups them by status in that order, each group folds away,
-  and ages turn red past a day.
+  and the age of a due one turns red past a day.
 
 ## Sessions crew starts by itself
 

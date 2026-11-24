@@ -18,6 +18,7 @@ const DAY = 86400000;
 
 const Row = (p: PrRow) => {
     const t = splitTitle(p.title);
+    // Red only for what is due on you: an old draft or a PR waiting on its author isn't late.
     const late = p.due && now.value - p.since > DAY;
     return (
         <a key={p.number} class="pr" href={prUrl(p.number) || undefined} target="_blank" rel="noreferrer">
