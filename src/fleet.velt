@@ -3,7 +3,7 @@
 // and synchronous like the rest of the Store, so tests drive it directly.
 
 import { ImageIn, checkImages } from "./claude";
-import { Store, Runner, Session, Command, Line, CrewError, OPERATOR, ProfileInfo, UsageWindow, Task, Agent, LoginRecord } from "./store";
+import { Store, Runner, Session, Command, Line, CrewError, OPERATOR, ProfileInfo, UsageWindow, Task, Agent, LoginRecord, Memory } from "./store";
 
 // Claude Code's permission modes a session can run in. bypassPermissions (the default) only on
 // a runner that allows it: every runner does unless started with --no-bypass.
@@ -40,11 +40,13 @@ export function session(st: Store, id: string): Session {
 }
 
 function queue(st: Store, s: Session, kind: string, text: string, resume: string, images: ImageIn[] = []): void {
+  const tags = s.tags ?? [];
   const n = st.s.nextCommand ?? 1;
   st.s.nextCommand = n + 1;
   st.commands.push({
     n, runner: s.runner, session: s.id, kind, text, dir: s.dir, mode: s.mode, model: s.model,
-    resume, profile: s.profile ?? "", agent: s.agent, by: s.by, images,
+    resume, profile: s.profile ?? "", agent: s.agent, by: s.by, images, tags,
+    system: kind === "start" ? systemFor(st, s.role ?? "") : "",
   });
 }
 
@@ -417,7 +419,27 @@ function pickRunner(st: Store, on: string | null, os: string | null, now: i64, p
   return live[0];
 }
 
-export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64, asked: string = "", force: bool = false): Session {
+// The live coordinator, if there is one: the newest that isn't on its way out (after a handover
+// the old one is still stopping while its successor starts).
+export function coordinatorOf(st: Store): Session | null {
+  let out: Session | null = null;
+  for (const x of st.sessions) {
+    if ((x.role ?? "") === "coordinator" && !ended(x) && x.status !== "stopping") {
+      out = x;
+    }
+  }
+  return out;
+}
+
+export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64, asked: string = "", force: bool = false, role: string = "", tags: string[] = [], replacing: string = ""): Session {
+  if (role !== "" && role !== "coordinator") {
+    throw new CrewError(400, `unknown role ${role} (coordinator)`);
+  }
+  // One coordinator at a time; the one handing over makes room for its successor.
+  const cur = role === "coordinator" ? coordinatorOf(st) : null;
+  if (cur != null && cur.id !== replacing) {
+    throw new CrewError(409, `${cur.id} (${cur.agent}) is the coordinator: stop it or hand it over first`);
+  }
   let profile = asked;
   let target = on;
   if (asked === "any") {
@@ -460,6 +482,17 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
     mode: m, model, profile, agent: `${r.name}-${id}`, status: "queued", claudeId: "", cost: 0.0, turns: 0,
     exit: "", created: now, updated: now, lines: [], nextLine: 1,
   };
+  if (role !== "") {
+    s.role = role;
+  }
+  // A coordinator hears GitHub and the PR ledger's reminders unless told otherwise.
+  const joinTags = role === "coordinator" && tags.length === 0 ? ["maintainer", "github"] : tags;
+  if (joinTags.length > 0) {
+    s.tags = joinTags;
+  }
+  if (role === "coordinator" && replacing === "") {
+    st.s.coordinator = { runner: r.name, dir, profile: asked, prompt, tags: joinTags };
+  }
   if (prompt.trim() !== "") {
     addLine(s, now, "user", prompt);
   }
@@ -605,7 +638,9 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
   let target = on;
   let profile = asked === "" ? "any" : asked;
   if (profile === "any") {
-    const pick = pickAny(st, on, os, now, avoid);
+    // A successor replaces the session handing over (it stops after), so it needs no free room;
+    // with --keep both run, and the room counts.
+    const pick = pickAny(st, on, os, now, avoid, !keep);
     profile = pick.name;
     target = pick.runner;
   }
@@ -628,7 +663,8 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
     `What you inherit (crew tasks, crew sessions, crew log <id>):\n${lines.length > 0 ? lines.join("\n") : "- no tasks or sessions"}\n\n` +
     `First: start \`crew watch\` with the Monitor tool; then read the notes below and check the branch and working tree before you change anything. When your own profile runs low (USAGE LOW on your watch, or crew usage), wind down and hand over the same way. The notes:\n\n`;
   const next = spawnSession(st, by, target, os, dir !== "" ? dir : (me != null ? me.dir : ""), `${header}${brief}`,
-    mode !== "" ? mode : (me != null ? me.mode : ""), model !== "" ? model : (me != null ? me.model : ""), role, now, profile);
+    mode !== "" ? mode : (me != null ? me.mode : ""), model !== "" ? model : (me != null ? me.model : ""), role, now, profile,
+    !keep, me != null ? (me.role ?? "") : "", me != null ? (me.tags ?? []) : [], me != null ? me.id : "");
   next.continues = me != null ? me.id : who;
   for (const x of mine) {
     x.by = next.agent;
@@ -772,7 +808,7 @@ export function summary(s: Session): Session {
     id: s.id, runner: s.runner, os: s.os, dir: s.dir, by: s.by, title: s.title, mode: s.mode,
     model: s.model, profile: s.profile, agent: s.agent, status: s.status, claudeId: s.claudeId, cost: s.cost,
     turns: s.turns, steps: s.steps ?? 0, exit: s.exit, created: s.created, updated: s.updated, lines: [], nextLine: s.nextLine,
-    continues: s.continues ?? "", relievedAt: s.relievedAt ?? 0,
+    continues: s.continues ?? "", relievedAt: s.relievedAt ?? 0, role: s.role ?? "", tags: s.tags ?? [],
   };
 }
 
@@ -903,4 +939,71 @@ export function loginReport(st: Store, runnerName: string, id: string, status: s
   }
   l.updated = now;
   return l;
+}
+
+// ---- memory ----
+
+const MEMORY_MAX: i64 = 32768;
+
+export function getMemory(st: Store, name: string): Memory | null {
+  return (st.s.memories ?? []).find((m) => m.name === name) ?? null;
+}
+
+function nameChar(c: i64, first: bool): bool {
+  const alnum = (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+  return first ? alnum : alnum || c === 46 || c === 95 || c === 45;
+}
+
+function memoryName(name: string): string {
+  const n = name.trim();
+  let ok = n.length > 0 && n.length <= 41;
+  for (let i = 0; ok && i < n.length; i++) {
+    ok = nameChar(n.charCodeAt(i) as i64, i === 0);
+  }
+  if (!ok) {
+    throw new CrewError(400, `a memory name is lowercase letters, digits, . _ - (got '${name}')`);
+  }
+  return n;
+}
+
+// Replaces (or, with `append`, adds a line to) a memory; "" text with replace removes it.
+export function setMemory(st: Store, who: string, name: string, text: string, append: bool, now: i64): Memory | null {
+  const n = memoryName(name);
+  const all = st.s.memories ?? [];
+  let m = all.find((x) => x.name === n) ?? null;
+  const next = append && m != null ? `${m.text.trimEnd()}\n${text.trim()}` : text.trim();
+  if (next.length > MEMORY_MAX) {
+    throw new CrewError(413, `memory ${n} would be ${next.length} characters; keep it under ${MEMORY_MAX} (edit it down: crew memory set ${n} --file ...)`);
+  }
+  if (next === "" && !append) {
+    st.s.memories = all.filter((x) => x.name !== n);
+    return null;
+  }
+  if (m == null) {
+    m = { name: n, text: next, updated: now, by: who };
+    all.push(m);
+  } else {
+    m.text = next;
+    m.updated = now;
+    m.by = who;
+  }
+  st.s.memories = all;
+  return m;
+}
+
+// The system prompt for a session crew starts: its memories as they are now ("crew" for all,
+// "coordinator" for the coordinator), and how to keep them current.
+export function systemFor(st: Store, role: string): string {
+  const parts: string[] = [];
+  const names = role === "coordinator" ? ["crew", "coordinator"] : ["crew"];
+  for (const n of names) {
+    const m = getMemory(st, n);
+    if (m != null && m.text.trim() !== "") {
+      parts.push(`## crew memory: ${n}\n(Kept on the crew hub for every ${n === "coordinator" ? "coordinator, across handovers" : "session crew starts"}. Read it with \`crew memory ${n}\`; when you learn something the next ${n === "coordinator" ? "coordinator" : "session"} must know, or something here is out of date, change it with \`crew memory append ${n} "<line>"\` or \`crew memory set ${n} --file <f>\`.)\n\n${m.text}`);
+    }
+  }
+  if (role === "coordinator" && getMemory(st, "coordinator") == null) {
+    parts.push("## crew memory: coordinator\n(Empty so far. It is kept on the crew hub for every coordinator after you, across handovers: write down what they must know (conventions, decisions, what is in flight) with `crew memory append coordinator \"<line>\"`.)");
+  }
+  return parts.join("\n\n");
 }

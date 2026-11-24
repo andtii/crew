@@ -14,7 +14,7 @@ import { ProfileRow, Handoff } from "./fleet";
 import { PrRow } from "./prs";
 import { mkdirSync, realpathSync, readDirSync, statSync } from "velt/fs";
 import { exec } from "velt/process/child";
-import { Session, Runner, Alert, HandoffRecord, LoginRecord } from "./store";
+import { Session, Runner, Alert, HandoffRecord, LoginRecord, Memory } from "./store";
 import { HttpServer } from "http-server";
 import { sessionStart, sessionEnd, sessionStop } from "./session";
 import { Agent, Task, Event, seen } from "./store";
@@ -139,6 +139,16 @@ Handing over (any session: winds down, writes notes, a fresh one continues):
                                   quiet 20 min, ended): crew hands over for it from its transcript
   crew handoffs [show <id>]       the handoffs, with their notes
 
+The coordinator and memory:
+  crew spawn ... --coordinator    start the coordinator: one at a time, joins as maintainer and
+                                  github (or --tags), passes the role on when it hands over
+  crew coordinator                who it is now
+  crew memory [name]              a memory the hub keeps (default: coordinator). "coordinator" goes
+                                  into every coordinator's system prompt, "crew" into every session's
+  crew memory set <name> <text>|--file f   replace it ("" removes it)
+  crew memory append <name> <text>         add a line
+  crew memories                   the memories there are
+
 The PR ledger (the hub remembers each open PR's verdict and pushes; needs crew hub --repo):
   crew prs [--due] [--sync]       one line per open PR: REVIEW DUE, RE-REVIEW DUE (pushed after
                                   CHANGES NEEDED), WAITING AUTHOR, APPROVED, NOT LANDED, APPROVED,
@@ -193,6 +203,8 @@ function parser(): ArgParser {
     .option("dist", {})
     .option("tag", {})
     .flag("force", {})
+    .flag("coordinator", {})
+    .option("file", {})
     .option("max-sessions", {})
     .option("brief-file", {})
     .option("reason", {})
@@ -763,6 +775,7 @@ async function run(argv: string[]): Promise<void> {
         op: "spawn", as: whoAmI(asFlag), text: prompt, on: a.get("on") ?? "", os: a.get("os") ?? "",
         dir: a.get("dir") ?? "", mode: a.get("mode") ?? "", model: a.get("model") ?? "", title: a.get("title") ?? "",
         profile: a.get("profile") ?? "", force: a.flag("force"),
+        role: a.flag("coordinator") ? "coordinator" : "", tags: tagList(a.get("tags")),
       }));
       console.log(`${s.id} queued on ${s.runner} (mode ${s.mode}${(s.profile ?? "") !== "" ? `, profile ${s.profile ?? ""}` : ""}); it joins the crew as ${s.agent}. Its replies arrive on your watch as SESSION lines; crew log ${s.id} shows it all`);
       return;
@@ -828,6 +841,46 @@ async function run(argv: string[]): Promise<void> {
       console.log(a.flag("now") || (s.continues ?? "") !== ""
         ? `crew handed ${sessionArg(a)} over to ${s.agent} (${s.id} on ${s.runner}/${s.profile ?? ""}) from its transcript`
         : `${s.id} was asked to wind down and hand over; you hear HANDOFF when it has`);
+      return;
+    }
+    case "memory": {
+      // crew memory [name] | crew memory set <name> <text>|--file f | crew memory append <name> <text>
+      const sub = a.positionals.length > 1 ? a.positionals[1] : "coordinator";
+      if (sub === "set" || sub === "append") {
+        if (a.positionals.length < 3) {
+          throw new UsageError(`crew memory ${sub} <name> <text>  (or --file <f>)`);
+        }
+        const name = a.positionals[2];
+        const file = a.get("file");
+        const text = file != null ? readFileSync(file) : a.positionals.slice(3).join(" ");
+        if (sub === "append" && text.trim() === "") {
+          throw new UsageError(`crew memory append ${name} "<a line to add>"`);
+        }
+        const m = JSON.parse<Memory>(await call({ op: "memory-set", as: whoAmI(asFlag), title: name, text, all: sub === "append" }));
+        console.log(m.text === "" ? `memory ${name} removed` : `memory ${name}: ${m.text.split("\n").length} line(s), ${m.text.length} characters`);
+        return;
+      }
+      const m = JSON.parse<Memory>(await call({ op: "memory", as: asFlag ?? "", title: sub }));
+      if (m.text === "") {
+        console.log(`memory ${sub} is empty (crew memory append ${sub} "<line>")`);
+        return;
+      }
+      console.log(`# memory ${m.name}  (changed ${stamp(m.updated)} by ${m.by})\n`);
+      console.log(m.text);
+      return;
+    }
+    case "memories": {
+      const ms = JSON.parse<Memory[]>(await call({ op: "memories", as: asFlag ?? "" }));
+      if (ms.length === 0) console.log(`no memories yet (crew memory append coordinator "<line>")`);
+      for (const m of ms) {
+        console.log(`${m.name}  ${m.text.split("\n").length} line(s), ${m.text.length} chars  changed ${stamp(m.updated)} by ${m.by}`);
+      }
+      return;
+    }
+    case "coordinator": {
+      const ss = JSON.parse<Session[]>(await call({ op: "sessions", as: asFlag ?? "" }));
+      const c = ss.filter((x) => (x.role ?? "") === "coordinator" && x.status !== "stopping");
+      console.log(c.length > 0 ? `coordinator: ${sessionLine(c[c.length - 1])}` : "no coordinator running (crew spawn --coordinator ..., or Start coordinator on the dashboard)");
       return;
     }
     case "prs": {

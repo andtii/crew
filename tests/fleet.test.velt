@@ -1,5 +1,5 @@
-import { emptyState, Store, Session, ProfileInfo } from "../src/store";
-import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin } from "../src/fleet";
+import { emptyState, Store, Session, ProfileInfo, OPERATOR } from "../src/store";
+import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory } from "../src/fleet";
 import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, usageRequestFrame, parseUsageAnswer, checkImages } from "../src/claude";
 import { readFileSync } from "velt/fs";
 import { quickUrl, tunnelArgs } from "../src/tunnel";
@@ -616,4 +616,92 @@ export function test_idle_line_is_this_turns_answer() {
   const line = st.s.events[st.s.events.length - 1].text;
   assert(!line.includes("first answer"));
   assert(line.includes("nothing said this turn yet"));
+}
+
+// The coordinator: one at a time; it joins with maintainer and github; a handover passes the role
+// (and its tags) to the successor, which can start although the old one is still live.
+export function test_coordinator_role_and_handover() {
+  const st = new Store(emptyState());
+  const acct = (name: string, account: string): ProfileInfo => ({ name, note: "", account, loggedIn: true, limitedUntil: 0, limit: "" });
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0, [], [acct("work", "a@x"), acct("spare", "b@x")]);
+  const c = spawnSession(st, OPERATOR, "mac", null, "/x/repo", "/maintain", "", "", "coordinator", 0, "work", false, "coordinator");
+  assertEq(c.role ?? "", "coordinator");
+  assertEq((c.tags ?? []).join(","), "maintainer,github");
+  assertEq((takeCommands(st, "mac")[0].tags ?? []).join(","), "maintainer,github");
+  assertEq(st.s.coordinator?.prompt ?? "", "/maintain");
+  report(st, "mac", c.id, [], "working", "c1", -1.0, "", "", 1);
+  let refused = "";
+  try {
+    spawnSession(st, OPERATOR, "mac", null, "", "/maintain", "", "", "", 2, "spare", false, "coordinator");
+  } catch (e) {
+    refused = e.message;
+  }
+  assert(refused.includes(`${c.id} (${c.agent}) is the coordinator`));
+  // A worker it started, then the handover.
+  const w = spawnSession(st, c.agent, "mac", null, "", "work", "", "", "worker", 3, "spare");
+  const h = handoff(st, c.agent, "notes: #3605 re-review next", null, null, "any", "", "", "", false, 4);
+  const next = h.successor;
+  assertEq(next.role ?? "", "coordinator");
+  assertEq((next.tags ?? []).join(","), "maintainer,github");
+  assertEq(st.sessions.find((x) => x.id === w.id)?.by ?? "", next.agent);
+  assertEq(coordinatorOf(st)?.agent ?? "", next.agent);
+  // The setup is the one you started, not the handover's.
+  assertEq(st.s.coordinator?.prompt ?? "", "/maintain");
+}
+
+// Memories: kept on the hub, edited by sessions and the dashboard, and given to sessions crew
+// starts in their system prompt: "crew" to all, "coordinator" to the coordinator (also its
+// successor after a handover); the first message stays exactly what was asked.
+export function test_memories_reach_the_system_prompt() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0, [], [info("work", true), info("spare", true)]);
+  setMemory(st, "andy", "coordinator", "PRs get reviewed smallest first.", false, 1);
+  setMemory(st, "lead", "coordinator", "Train builder: win-coordinator.", true, 2);
+  setMemory(st, "andy", "crew", "Build with velt build --release.", false, 3);
+  assertEq(getMemory(st, "coordinator")?.text ?? "", "PRs get reviewed smallest first.\nTrain builder: win-coordinator.");
+  const c = spawnSession(st, OPERATOR, "mac", null, "", "/maintain", "", "", "", 4, "work", false, "coordinator");
+  const cmd = takeCommands(st, "mac")[0];
+  assertEq(cmd.text, "/maintain");
+  assert((cmd.system ?? "").includes("Train builder: win-coordinator."));
+  assert((cmd.system ?? "").includes("Build with velt build --release."));
+  const w = spawnSession(st, OPERATOR, "mac", null, "", "work", "", "", "", 5, "spare");
+  const wc = takeCommands(st, "mac")[0];
+  assert((wc.system ?? "").includes("Build with velt build --release."));
+  assert(!(wc.system ?? "").includes("Train builder"));
+  // The coordinator's successor gets the memory as it is then.
+  report(st, "mac", c.id, [], "working", "c1", -1.0, "", "", 6);
+  setMemory(st, c.agent, "coordinator", "#3605 waits on #3600.", true, 7);
+  const h = handoff(st, c.agent, "notes", null, null, "any", "", "", "", false, 8);
+  const sc = takeCommands(st, "mac").filter((x) => x.kind === "start" && x.session === h.successor.id)[0];
+  assert((sc.system ?? "").includes("#3605 waits on #3600."));
+  // Names are checked; "" removes; the size is capped.
+  let bad = false;
+  try {
+    setMemory(st, "x", "Bad Name", "x", false, 9);
+  } catch (e) {
+    bad = e.status === 400;
+  }
+  assert(bad);
+  setMemory(st, "andy", "crew", "", false, 10);
+  assert(getMemory(st, "crew") == null);
+  assertEq(w.id, "s2");
+}
+
+// A handover on a full machine: the successor replaces the session handing over, so it starts
+// without free room; with --keep (both run) the room counts.
+export function test_handover_needs_no_room() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0, [], [info("work", true), info("spare", true)]);
+  const c = spawnSession(st, OPERATOR, "mac", null, "", "/maintain", "", "", "", 0, "work", false, "coordinator");
+  report(st, "mac", c.id, [], "working", "c1", -1.0, "", "", 1);
+  st.runners[0].machine = { at: 2, cores: 10, load1: 90.0, cpu: 0.9, memTotal: 32, memAvail: 4, diskTotal: 1, diskAvail: 1, sessions: 7, sessionsRss: 0, room: 0, maxSessions: 0 };
+  let full = false;
+  try {
+    handoff(st, c.agent, "notes", null, null, "any", "", "", "", true, 3);
+  } catch (e) {
+    full = e.message.includes("machine full");
+  }
+  assert(full);
+  const h = handoff(st, c.agent, "notes", null, null, "any", "", "", "", false, 4);
+  assertEq(h.successor.role ?? "", "coordinator");
 }

@@ -8,8 +8,13 @@ import { existsSync } from "velt/fs";
 import { UsageWindow } from "./store";
 
 // The arguments that start (or resume) a session.
-export function claudeArgs(mode: string, model: string, resume: string): string[] {
+export function claudeArgs(mode: string, model: string, resume: string, system: string = ""): string[] {
   const a = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--permission-mode", mode];
+  // crew's intro and the session's memories: in the system prompt, so the first message stays
+  // what was asked (a slash command such as /maintain still runs).
+  if (system !== "") {
+    a.push("--append-system-prompt", system);
+  }
   if (model !== "") {
     a.push("--model", model);
   }

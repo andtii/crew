@@ -17,6 +17,16 @@ import {
     ackAlert,
     ackAll,
     pickSession,
+    coordinator,
+    co,
+    openCoordinatorForm,
+    startCoordinator,
+    restartCoordinator,
+    act,
+    mem,
+    MEMORY_NAMES,
+    editMemory,
+    saveMemory,
     type View,
 } from '../store';
 import { ago, liveness, LIVENESS_TEXT, dueSummary, money } from '../util';
@@ -77,6 +87,126 @@ function eventLine(e: CrewEvent): { who: string; text: string; link?: { view: Vi
     return { who: e.from, text };
 }
 
+// The coordinator: who it is, or a way to start one (one click when it ran before).
+function CoordinatorCard() {
+    const c = coordinator.value;
+    const setup = st.coordinatorSetup;
+    const runners = liveRunners.value;
+    const profiles = st.profiles.filter((p) => p.runner === co.on);
+    return Card(
+        {
+            title: 'Coordinator',
+            id: 'coord',
+            right: c ? (
+                <div class="row-gap">
+                    <button class="btn sm" onClick={() => go('sessions', c.id)}>Open</button>
+                    <button class="btn sm ghost" title="Wind down and hand over to a fresh coordinator on another subscription" onClick={() => act('relieve', { session: c.id })}>
+                        Hand over
+                    </button>
+                </div>
+            ) : (
+                !co.open && (
+                    <div class="row-gap">
+                        {setup && (
+                            <button class="btn sm primary" disabled={co.busy} onClick={restartCoordinator} title={`On ${setup.runner}${setup.dir ? ` in ${setup.dir}` : ''}: ${setup.prompt}`}>
+                                {co.busy ? 'Starting…' : 'Start again'}
+                            </button>
+                        )}
+                        <button class={`btn sm ${setup ? '' : 'primary'}`} onClick={openCoordinatorForm}>
+                            {setup ? 'Change…' : 'Start coordinator'}
+                        </button>
+                    </div>
+                )
+            ),
+        },
+        c ? (
+            <div class="coord-row">
+                <span class={`status s-${c.status}`}>{c.status}</span>
+                <b>{c.id}</b> <span class="dim">{c.agent}</span> on {c.runner}/{c.profile || 'default'}
+                {c.continues && <span class="dim"> · continues {c.continues}</span>}
+                <span class="dim"> · {ago(c.updated, now.value)} ago</span>
+            </div>
+        ) : co.open ? (
+            <form class="coord-form" onSubmit={startCoordinator}>
+                <label>
+                    Runner
+                    <select model={() => co.on}>
+                        {runners.map((r) => <option key={r.name} value={r.name}>{r.name}</option>)}
+                    </select>
+                </label>
+                <label>
+                    Profile
+                    <select model={() => co.profile}>
+                        <option value="any">any (most usage left)</option>
+                        {profiles.map((p) => <option key={p.name} value={p.name}>{p.name} ({p.state})</option>)}
+                    </select>
+                </label>
+                <label class="wide">
+                    Directory
+                    <input placeholder="the checkout it works in (inside one of the runner's roots)" model={() => co.dir} />
+                </label>
+                <label class="wide">
+                    First message
+                    <input placeholder="/maintain" model={() => co.prompt} />
+                </label>
+                <label class="wide">
+                    Tags
+                    <input model={() => co.tags} />
+                </label>
+                <div class="row-gap wide">
+                    <button class="btn primary" type="submit" disabled={co.busy || !co.on || !co.prompt.trim()}>
+                        {co.busy ? 'Starting…' : 'Start coordinator'}
+                    </button>
+                    <button class="btn ghost" type="button" onClick={() => (co.open = false)}>Cancel</button>
+                </div>
+            </form>
+        ) : (
+            <div class="empty-row">
+                No coordinator running.
+                {setup ? ` Last one: ${setup.runner}${setup.dir ? `, ${setup.dir}` : ''}, "${setup.prompt}".` : ' Start one: it runs your first message (e.g. /maintain), hears GitHub and the PR reminders, and passes the role on when it hands over.'}
+            </div>
+        ),
+    );
+}
+
+// The memories every coordinator (and every session) is given, editable here.
+function MemoryCard() {
+    const names = [...MEMORY_NAMES, ...st.memories.map((m) => m.name).filter((n) => !MEMORY_NAMES.includes(n))];
+    return Card(
+        { title: 'Memory', id: 'memory' },
+        <div>
+            {names.map((name) => {
+                const m = st.memories.find((x) => x.name === name);
+                const who = name === 'coordinator' ? 'every coordinator, across handovers' : name === 'crew' ? 'every session crew starts' : 'sessions that read it (crew memory ' + name + ')';
+                return (
+                    <div key={name} class="mem">
+                        <div class="mem-head">
+                            <b>{name}</b> <span class="dim">for {who}</span>
+                            {m && <span class="dim right">changed {ago(m.updated, now.value)} ago by {m.by}</span>}
+                            {mem.editing !== name && (
+                                <button class="btn sm ghost" onClick={() => editMemory(name)}>{m ? 'Edit' : 'Write'}</button>
+                            )}
+                        </div>
+                        {mem.editing === name ? (
+                            <form onSubmit={saveMemory}>
+                                <textarea class="full mem-text" rows={8} model={() => mem.text} placeholder="What it must know: conventions, decisions, what is in flight…" />
+                                <div class="row-gap">
+                                    <button class="btn primary sm" type="submit" disabled={mem.busy}>{mem.busy ? 'Saving…' : 'Save'}</button>
+                                    <button class="btn ghost sm" type="button" onClick={() => (mem.editing = '')}>Cancel</button>
+                                </div>
+                            </form>
+                        ) : m ? (
+                            <pre class="mem-body">{m.text}</pre>
+                        ) : (
+                            <div class="dim mem-body">Empty.</div>
+                        )}
+                    </div>
+                );
+            })}
+        </div>,
+    );
+}
+
 export function Overview() {
     const alerts = activeAlerts.value;
     const live = agents.value.filter((a) => liveness(a, now.value) === 'live');
@@ -106,6 +236,8 @@ export function Overview() {
                     {Icon('plus', 16)} New task
                 </button>,
             )}
+
+            {CoordinatorCard()}
 
             {Card(
                 {
@@ -274,6 +406,7 @@ export function Overview() {
                     </ol>
                 ),
             )}
+            {MemoryCard()}
         </div>
     );
 }

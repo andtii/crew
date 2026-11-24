@@ -3,12 +3,12 @@
 
 import { serve, serveFile, resolveUnder, HttpServer } from "http-server";
 import { bindUdp } from "velt/net/udp";
-import { existsSync, readFileSync, writeFile, rename, mkdirSync, removeSync } from "velt/fs";
+import { existsSync, readFileSync, writeFile, rename, renameSync, mkdirSync, removeSync } from "velt/fs";
 import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe } from "./github";
 import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow, MachineStats } from "./store";
-import { LineIn, runner, profileRows, applyUsage, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport } from "./fleet";
+import { LineIn, runner, profileRows, applyUsage, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, getMemory, setMemory } from "./fleet";
 import { say } from "./log";
 import { runTunnel } from "./tunnel";
 import { cloudScript, extraCa } from "./cloud";
@@ -65,6 +65,7 @@ export type Rpc = {
   url?: string;
   due?: bool;
   images?: ImageIn[];
+  role?: string;
 };
 
 type Reply = { status: number; body: string };
@@ -152,6 +153,8 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
         profiles: profileRows(st, now),
         alerts: (st.s.alerts ?? []).filter((x) => x.resolvedAt === 0 || now - x.resolvedAt < 3600000),
         handoffs: (st.s.handoffs ?? []).slice((st.s.handoffs ?? []).length > 20 ? (st.s.handoffs ?? []).length - 20 : 0),
+        coordinatorSetup: st.s.coordinator ?? null,
+        memories: st.s.memories ?? [],
         prs: prRows(st, false),
         prsSyncedAt: st.s.prsSyncedAt ?? 0,
         prsSyncNote: st.s.prsSyncNote ?? "",
@@ -209,6 +212,14 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
       return ok(getLogin(st, need(r.session, "sign-in")));
     case "login-report":
       return ok(loginReport(st, need(r.as, "runner name"), need(r.session, "sign-in"), r.status ?? "", r.url ?? "", r.text ?? "", now));
+    case "memory": {
+      const m = getMemory(st, need(r.title, "memory name"));
+      return ok(m ?? { name: r.title ?? "", text: "", updated: 0, by: "" });
+    }
+    case "memories":
+      return ok(st.s.memories ?? []);
+    case "memory-set":
+      return ok(setMemory(st, need(r.as, "name"), need(r.title, "memory name"), r.text ?? "", r.all ?? false, now) ?? { name: r.title ?? "", text: "", updated: now, by: r.as ?? "" });
     case "prs":
       return ok({ prs: prRows(st, r.due ?? false), syncedAt: st.s.prsSyncedAt ?? 0, note: st.s.prsSyncNote ?? "", repo });
     case "pr-mark":
@@ -229,7 +240,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
     case "runner-join":
       return ok(runnerJoin(st, need(r.as, "runner name"), r.host ?? "", r.os ?? "", r.roots ?? [], r.bypass ?? false, r.ids ?? [], now, r.profiles ?? [], r.profileInfo ?? []));
     case "spawn":
-      return ok(summary(spawnSession(st, need(r.as, "name"), orNull(r.on), orNull(r.os), r.dir ?? "", r.text ?? "", r.mode ?? "", r.model ?? "", r.title ?? "", now, r.profile ?? "", r.force ?? false)));
+      return ok(summary(spawnSession(st, need(r.as, "name"), orNull(r.on), orNull(r.os), r.dir ?? "", r.text ?? "", r.mode ?? "", r.model ?? "", r.title ?? "", now, r.profile ?? "", r.force ?? false, r.role ?? "", r.tags ?? [])));
     case "sessions": {
       const all = r.all ?? false;
       return ok(st.sessions.filter((x) => all || !["exited", "failed", "lost"].includes(x.status)).map((x) => summary(x)));
@@ -261,14 +272,39 @@ function handle(st: Store, r: Rpc, now: i64, repo: string): Reply {
   }
 }
 
+function readState(path: string): State {
+  return JSON.parse<State>(readFileSync(path));
+}
+
+// The state at start. An unreadable file is never overwritten: it is moved aside (kept for a
+// look) and the previous good copy (`<path>.prev`, see save) is used, so a bad write costs half a
+// second of changes, not everything.
 function load(path: string, logPath: string): State {
   if (!existsSync(path)) {
-    return emptyState();
+    return existsSync(`${path}.prev`) ? loadPrev(path, logPath, "no state file") : emptyState();
   }
   try {
-    return JSON.parse<State>(readFileSync(path));
+    return readState(path);
   } catch (e) {
-    say(logPath, `ignoring unreadable state ${path}: ${e.message}`);
+    const aside = `${path}.unreadable-${nowMs()}`;
+    try {
+      renameSync(path, aside);
+      say(logPath, `state ${path} is unreadable (${e.message}): moved to ${aside}`);
+    } catch (e2) {
+      say(logPath, `state ${path} is unreadable (${e.message}) and can't be moved aside: ${e2.message}`);
+    }
+    return loadPrev(path, logPath, e.message);
+  }
+}
+
+function loadPrev(path: string, logPath: string, why: string): State {
+  const prev = `${path}.prev`;
+  try {
+    const st = readState(prev);
+    say(logPath, `state taken from ${prev} (${why})`);
+    return st;
+  } catch (e) {
+    say(logPath, `no usable state (${why}; ${prev}: ${e.message}): starting empty`);
     return emptyState();
   }
 }
@@ -279,6 +315,18 @@ export async function save(path: string, text: string): Promise<string> {
   const tmp = `${path}.tmp`;
   try {
     await writeFile(tmp, text);
+    // Read it back before it replaces anything: a state that doesn't parse (bytes damaged on the
+    // way, invalid UTF-8) is not written over the good one.
+    try {
+      readState(tmp);
+    } catch (e) {
+      removeSync(tmp);
+      return `the state did not read back (${e.message}): kept the previous one`;
+    }
+    // The good copy before this one stays as <path>.prev, for load to fall back on.
+    if (existsSync(path)) {
+      await rename(path, `${path}.prev`);
+    }
     await rename(tmp, path);
     return "";
   } catch (e) {
@@ -331,7 +379,7 @@ async function saver(store: shared<Mutex<Store>>, path: string, logPath: string)
 }
 
 // The RPCs that only read: they don't make the saver write the state.
-const READS = ["who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts", "handoffs", "login", "prs"];
+const READS = ["who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts", "handoffs", "login", "prs", "memory", "memories"];
 
 // The longest a long poll waits: a client asking for more gets an empty answer after this.
 const MAX_WAIT_S: i64 = 60;
