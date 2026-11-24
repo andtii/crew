@@ -11,6 +11,7 @@ import { say } from "./log";
 import { runRunner, defaultRunnerName } from "./runner";
 import { readProfileFile, writeProfileFile, findProfiles, profileFor, pickDefault, defaultDirFor, expandIn, loginOf, Profile, ProfileFile } from "./profiles";
 import { ProfileRow, Handoff } from "./fleet";
+import { PrRow } from "./prs";
 import { mkdirSync, realpathSync, readDirSync, statSync } from "velt/fs";
 import { exec } from "velt/process/child";
 import { Session, Runner, Alert, HandoffRecord, LoginRecord } from "./store";
@@ -135,6 +136,14 @@ Handing over (any session: winds down, writes notes, a fresh one continues):
                                   notes, runs crew handoff). --now, or when it can't (at its limit,
                                   quiet 20 min, ended): crew hands over for it from its transcript
   crew handoffs [show <id>]       the handoffs, with their notes
+
+The PR ledger (the hub remembers each open PR's verdict and pushes; needs crew hub --repo):
+  crew prs [--due] [--sync]       one line per open PR: REVIEW DUE, RE-REVIEW DUE (pushed after
+                                  CHANGES NEEDED), WAITING AUTHOR, APPROVED, NOT LANDED, APPROVED,
+                                  STALE, DRAFT; with how long and its mark. --due: what needs action,
+                                  oldest first. --sync: read the open PRs from GitHub now
+  crew pr mark <n> "<text>"       say who/what has it ("train-1124-0954", "held: waits on #3630"):
+  crew pr unmark <n>              marked PRs leave the DUE reminders maintainers get every 2 h
   Sessions on a profile at 95% are asked to wind down by themselves (CREW_AUTO_HANDOFF=0 on the
   hub: only told).
 
@@ -190,7 +199,9 @@ function parser(): ArgParser {
     .flag("no-bypass", {})
     .flag("follow", {})
     .flag("all", {})
-    .flag("fresh", {});
+    .flag("fresh", {})
+    .flag("due", {})
+    .flag("sync", {});
 }
 
 function ago(ms: i64): string {
@@ -245,6 +256,17 @@ function showTask(t: Task): void {
   }
 }
 
+type PrList = { prs: PrRow[]; syncedAt: i64; note: string; repo: string };
+
+// "17h", "3d", "25m": how long a PR has been in its status.
+function prAge(ms: i64): string {
+  const m = ms / 60000;
+  if (m < 60) {
+    return `${m < 0 ? 0 : m}m`;
+  }
+  return m < 2880 ? `${m / 60}h` : `${m / 1440}d`;
+}
+
 function eventLine(e: Event): string {
   const task = e.task > 0 ? ` #${e.task}` : "";
   switch (e.kind) {
@@ -288,6 +310,12 @@ function eventLine(e: Event): string {
       return `HANDOFF ${e.text}`;
     case "runner":
       return `RUNNER ${e.text}`;
+    case "pr.due":
+      return e.text;
+    case "login.open":
+    case "login.done":
+    case "login.failed":
+      return `LOGIN ${e.text}`;
     default:
       return `${e.kind}${task} ${e.from}: ${e.text}`;
   }
@@ -329,7 +357,7 @@ function usageText(p: ProfileRow, now: i64): string {
   // A fixed order (Claude Code reports them in whatever order): the short window first.
   const order = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_fable"];
   const rank = (n: string): i64 => (order.indexOf(n) >= 0 ? order.indexOf(n) : order.length) as i64;
-  const windows = p.usage.slice().sort((x, y) => (rank(x.window) - rank(y.window)) as f64 || x.window.localeCompare(y.window));
+  const windows = p.usage.toSorted((x, y) => (rank(x.window) - rank(y.window)) as f64 || x.window.localeCompare(y.window));
   const parts = windows.map((w) => {
     const reset = w.resetsAt > 0 && w.resetsAt <= now;
     const pct = reset ? "0% (reset)" : w.utilization >= 0.0 ? `${Math.round(w.utilization * 100.0)}%` : "?";
@@ -791,6 +819,44 @@ async function run(argv: string[]): Promise<void> {
       console.log(a.flag("now") || (s.continues ?? "") !== ""
         ? `crew handed ${sessionArg(a)} over to ${s.agent} (${s.id} on ${s.runner}/${s.profile ?? ""}) from its transcript`
         : `${s.id} was asked to wind down and hand over; you hear HANDOFF when it has`);
+      return;
+    }
+    case "prs": {
+      if (a.flag("sync")) {
+        await call({ op: "prs-sync", as: asFlag ?? "" });
+        console.log("asked the hub to read the open PRs from GitHub (a few seconds)...");
+        const before = Date.now() as i64;
+        for (let i = 0; i < 30; i++) {
+          await delay(1000);
+          const r = JSON.parse<PrList>(await call({ op: "prs", as: asFlag ?? "" }));
+          if (r.syncedAt >= before || (r.note !== "" && i > 3)) {
+            break;
+          }
+        }
+      }
+      const r = JSON.parse<PrList>(await call({ op: "prs", as: asFlag ?? "", due: a.flag("due") }));
+      const now = Date.now() as i64;
+      const synced = r.syncedAt > 0 ? `read from GitHub ${ago(r.syncedAt)}` : "not read from GitHub yet";
+      console.log(`${r.repo !== "" ? r.repo : "(no repository: crew hub --repo owner/name)"}: ${r.prs.length} ${a.flag("due") ? "due" : "open"}; ${synced}${r.note !== "" ? ` (${r.note})` : ""}`);
+      for (const p of r.prs) {
+        const age = prAge(now - p.since);
+        const verdict = p.verdict !== "" ? `  ${p.verdict}${p.verdictBy !== "" ? ` by ${p.verdictBy}` : ""} ${prAge(now - p.verdictAt)} ago` : "";
+        console.log(`#${p.number}  ${p.status}  ${age}${verdict}${p.mark !== "" ? `  [${p.mark}]` : ""}  ${p.title}${p.author !== "" ? ` (${p.author})` : ""}`);
+      }
+      return;
+    }
+    case "pr": {
+      const sub = a.positionals.length > 1 ? a.positionals[1] : "";
+      const n = a.positionals.length > 2 ? parseInt(a.positionals[2].replace(/^#/, ""), 10) : NaN;
+      if ((sub !== "mark" && sub !== "unmark") || isNaN(n)) {
+        throw new UsageError(`crew pr mark <n> "<text>" | crew pr unmark <n>`);
+      }
+      const text = sub === "mark" ? a.positionals.slice(3).join(" ") : "";
+      if (sub === "mark" && text.trim() === "") {
+        throw new UsageError(`crew pr mark ${n} "<who/what has it>"`);
+      }
+      await call({ op: "pr-mark", as: whoAmI(asFlag), id: n as i64, text });
+      console.log(sub === "mark" ? `#${n} marked: ${text}` : `#${n} unmarked`);
       return;
     }
     case "handoffs": {

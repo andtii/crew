@@ -1,0 +1,380 @@
+// The PR ledger: what the hub remembers about each open pull request, so a review that is due, a
+// re-review after a push, or an approval nobody landed don't depend on a busy session noticing a
+// one-off webhook line. Fed by the webhooks (ledgerEvent) and by a periodic read of the open PRs
+// from the GitHub API (mergeSync), which fills what missed deliveries left out.
+//
+// The verdict is velt's review convention: an issue comment whose last line is exactly
+// `Verdict: APPROVE` or `Verdict: CHANGES NEEDED`. Statuses come from times: a push after the
+// verdict makes CHANGES NEEDED a RE-REVIEW and an APPROVE stale.
+
+import { Store, PrState } from "./store";
+
+export const APPROVE = "APPROVE";
+export const CHANGES = "CHANGES NEEDED";
+
+// The verdict a comment gives, or "": only its last non-empty line, and only exactly.
+export function verdictOf(body: string): string {
+  const lines = body.split("\n").map((l) => l.trim()).filter((l) => l !== "");
+  if (lines.length === 0) {
+    return "";
+  }
+  const last = lines[lines.length - 1];
+  if (last === `Verdict: ${APPROVE}`) {
+    return APPROVE;
+  }
+  if (last === `Verdict: ${CHANGES}`) {
+    return CHANGES;
+  }
+  return "";
+}
+
+export const REVIEW_DUE = "REVIEW DUE";
+export const RE_REVIEW_DUE = "RE-REVIEW DUE";
+export const WAITING_AUTHOR = "WAITING AUTHOR";
+export const APPROVED_NOT_LANDED = "APPROVED, NOT LANDED";
+export const APPROVED_STALE = "APPROVED, STALE";
+export const DRAFT = "DRAFT";
+
+// Statuses that need someone to act (APPROVED, NOT LANDED only while nobody marked it).
+function needsAction(status: string): bool {
+  return status === REVIEW_DUE || status === RE_REVIEW_DUE || status === APPROVED_NOT_LANDED || status === APPROVED_STALE;
+}
+
+export type PrRow = {
+  number: i64;
+  title: string;
+  author: string;
+  draft: bool;
+  status: string;
+  since: i64; // when it got into this status (ms)
+  due: bool; // needs someone to act now
+  mark: string;
+  markBy: string;
+  verdict: string;
+  verdictBy: string;
+  verdictAt: i64;
+  pushedAt: i64;
+  head: string;
+};
+
+export function statusOf(p: PrState): string {
+  if (p.draft) {
+    return DRAFT;
+  }
+  if (p.verdict === "") {
+    return REVIEW_DUE;
+  }
+  const pushedSince = p.pushedAt > p.verdictAt;
+  if (p.verdict === CHANGES) {
+    return pushedSince ? RE_REVIEW_DUE : WAITING_AUTHOR;
+  }
+  return pushedSince ? APPROVED_STALE : APPROVED_NOT_LANDED;
+}
+
+function sinceOf(p: PrState, status: string): i64 {
+  if (status === RE_REVIEW_DUE || status === APPROVED_STALE) {
+    return p.pushedAt;
+  }
+  if (status === REVIEW_DUE || status === DRAFT) {
+    return p.readyAt > 0 ? p.readyAt : p.openedAt;
+  }
+  return p.verdictAt;
+}
+
+export function rowOf(p: PrState): PrRow {
+  const status = statusOf(p);
+  const due = needsAction(status) && !(status === APPROVED_NOT_LANDED && p.mark !== "");
+  return {
+    number: p.number, title: p.title, author: p.author, draft: p.draft, status, since: sinceOf(p, status), due,
+    mark: p.mark, markBy: p.markBy, verdict: p.verdict, verdictBy: p.verdictBy, verdictAt: p.verdictAt,
+    pushedAt: p.pushedAt, head: p.head,
+  };
+}
+
+// The ledger as rows; `dueOnly`: what needs action, oldest first; else by number, newest first.
+export function prRows(st: Store, dueOnly: bool): PrRow[] {
+  const rows = (st.s.prs ?? []).map((p) => rowOf(p));
+  if (dueOnly) {
+    return rows.filter((r) => r.due).toSorted((a, b) => (a.since - b.since) as f64);
+  }
+  return rows.toSorted((a, b) => (b.number - a.number) as f64);
+}
+
+function find(st: Store, n: i64): PrState | null {
+  return (st.s.prs ?? []).find((p) => p.number === n) ?? null;
+}
+
+// The PR's entry, made when the ledger hasn't seen it yet (a comment before any PR event).
+function entry(st: Store, n: i64, now: i64): PrState {
+  const have = find(st, n);
+  if (have != null) {
+    return have;
+  }
+  const p: PrState = {
+    number: n, title: "", author: "", draft: false, head: "", openedAt: now, readyAt: 0, pushedAt: now,
+    verdict: "", verdictAt: 0, verdictBy: "", verdictHead: "", review: "", reviewAt: 0,
+    mark: "", markBy: "", markAt: 0, updated: now,
+  };
+  const all = st.s.prs ?? [];
+  all.push(p);
+  st.s.prs = all;
+  return p;
+}
+
+function remove(st: Store, n: i64): void {
+  st.s.prs = (st.s.prs ?? []).filter((p) => p.number !== n);
+}
+
+function ms(iso: string | undefined, fallback: i64): i64 {
+  if (iso == null || iso === "") {
+    return fallback;
+  }
+  const t = Date.parse(iso);
+  return isNaN(t) ? fallback : (t as i64);
+}
+
+// ---- webhooks ----
+
+type User = { login?: string };
+type Head = { sha?: string };
+type Pr = { number?: i64; title?: string; merged?: bool; draft?: bool; user?: User; head?: Head; created_at?: string };
+type Issue = { number?: i64; title?: string; user?: User; pull_request?: JsonValue };
+type Comment = { user?: User; body?: string; created_at?: string };
+type Review = { state?: string; user?: User; submitted_at?: string };
+type Payload = { action?: string; number?: i64; pull_request?: Pr; issue?: Issue; comment?: Comment; review?: Review };
+
+// Takes one webhook delivery into the ledger. Returns a line worth telling the maintainers now
+// (a push that makes a re-review due), or null.
+export function ledgerEvent(st: Store, event: string, body: string, now: i64): string | null {
+  let p: Payload = {};
+  try {
+    p = JSON.parse<Payload>(body);
+  } catch (e) {
+    return null;
+  }
+  const action = p.action ?? "";
+  if (event === "pull_request") {
+    const pr = p.pull_request ?? {};
+    const n = pr.number ?? p.number ?? 0;
+    if (n <= 0) {
+      return null;
+    }
+    if (action === "closed") {
+      remove(st, n);
+      return null;
+    }
+    const e = entry(st, n, now);
+    e.title = pr.title ?? e.title;
+    e.author = pr.user?.login ?? e.author;
+    e.draft = pr.draft ?? e.draft;
+    e.head = pr.head?.sha ?? e.head;
+    e.updated = now;
+    if (action === "opened" || action === "reopened") {
+      e.openedAt = ms(pr.created_at, now);
+      e.pushedAt = now;
+    } else if (action === "ready_for_review") {
+      e.readyAt = now;
+    } else if (action === "converted_to_draft") {
+      e.draft = true;
+    } else if (action === "synchronize") {
+      const before = statusOf(e);
+      e.pushedAt = now;
+      if (before === WAITING_AUTHOR) {
+        return `RE-REVIEW DUE #${n}: pushed after CHANGES NEEDED (${e.verdictBy !== "" ? `by ${e.verdictBy}, ` : ""}${ago(e.verdictAt, now)} ago): ${e.title}`;
+      }
+      if (before === APPROVED_NOT_LANDED) {
+        return `APPROVED, STALE #${n}: pushed after APPROVE (${ago(e.verdictAt, now)} ago)${e.mark !== "" ? `; mark: ${e.mark}` : ""}: ${e.title}`;
+      }
+    }
+    return null;
+  }
+  if (event === "issue_comment" && action === "created") {
+    const i = p.issue ?? {};
+    const n = i.number ?? 0;
+    if (n <= 0 || i.pull_request == null) {
+      return null;
+    }
+    const v = verdictOf(p.comment?.body ?? "");
+    if (v === "") {
+      return null;
+    }
+    const e = entry(st, n, now);
+    if (e.title === "") {
+      e.title = i.title ?? "";
+    }
+    if (e.author === "") {
+      e.author = i.user?.login ?? "";
+    }
+    e.verdict = v;
+    e.verdictAt = ms(p.comment?.created_at, now);
+    e.verdictBy = p.comment?.user?.login ?? "";
+    e.verdictHead = e.head;
+    e.updated = now;
+    return null;
+  }
+  if (event === "pull_request_review" && action === "submitted") {
+    const pr = p.pull_request ?? {};
+    const n = pr.number ?? 0;
+    if (n <= 0) {
+      return null;
+    }
+    const e = entry(st, n, now);
+    e.review = (p.review?.state ?? "").toUpperCase();
+    e.reviewAt = ms(p.review?.submitted_at, now);
+    e.updated = now;
+  }
+  return null;
+}
+
+// ---- marks ----
+
+export function markPr(st: Store, who: string, n: i64, text: string, now: i64): PrState {
+  const e = find(st, n);
+  if (e == null) {
+    throw new Error(`#${n} is not an open PR the hub knows (crew prs lists them; crew prs --sync reads them from GitHub)`);
+  }
+  e.mark = text.trim();
+  e.markBy = e.mark !== "" ? who : "";
+  e.markAt = now;
+  e.updated = now;
+  return e;
+}
+
+// ---- backfill from the GitHub API ----
+
+// One GraphQL page: the open PRs with what the statuses need. Comments: the last 30, enough for
+// the last verdict; commits: the last one, whose date stands in for the last push.
+export const SYNC_QUERY = `query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, first: 50, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title isDraft createdAt headRefOid author { login }
+        commits(last: 1) { nodes { commit { committedDate } } }
+        comments(last: 30) { nodes { author { login } body createdAt } }
+      }
+    }
+  }
+}`;
+
+type GAuthor = { login?: string };
+type GCommitInner = { committedDate?: string };
+type GCommit = { commit?: GCommitInner };
+type GCommits = { nodes?: GCommit[] };
+type GComment = { author?: GAuthor | null; body?: string; createdAt?: string };
+type GComments = { nodes?: GComment[] };
+type GPr = { number?: i64; title?: string; isDraft?: bool; createdAt?: string; headRefOid?: string; author?: GAuthor | null; commits?: GCommits; comments?: GComments };
+type GPage = { hasNextPage?: bool; endCursor?: string | null };
+type GPrs = { pageInfo?: GPage; nodes?: GPr[] };
+type GRepo = { pullRequests?: GPrs };
+type GData = { repository?: GRepo | null };
+type GReply = { data?: GData | null };
+
+export type SyncPage = { prs: PrState[]; next: string };
+
+// One page of SYNC_QUERY's answer as ledger entries (no marks: those are the hub's own).
+export function parseSyncPage(text: string, now: i64): SyncPage {
+  const r = JSON.parse<GReply>(text);
+  const prs = r.data?.repository?.pullRequests;
+  const out: PrState[] = [];
+  for (const g of prs?.nodes ?? []) {
+    const n = g.number ?? 0;
+    if (n <= 0) {
+      continue;
+    }
+    const opened = ms(g.createdAt, now);
+    const commits = g.commits?.nodes ?? [];
+    const pushed = commits.length > 0 ? ms(commits[commits.length - 1].commit?.committedDate, opened) : opened;
+    let verdict = "";
+    let verdictAt: i64 = 0;
+    let verdictBy = "";
+    for (const c of g.comments?.nodes ?? []) {
+      const v = verdictOf(c.body ?? "");
+      const at = ms(c.createdAt, 0);
+      if (v !== "" && at >= verdictAt) {
+        verdict = v;
+        verdictAt = at;
+        verdictBy = c.author?.login ?? "";
+      }
+    }
+    out.push({
+      number: n, title: g.title ?? "", author: g.author?.login ?? "", draft: g.isDraft ?? false,
+      head: g.headRefOid ?? "", openedAt: opened, readyAt: 0, pushedAt: pushed,
+      verdict, verdictAt, verdictBy, verdictHead: "", review: "", reviewAt: 0,
+      mark: "", markBy: "", markAt: 0, updated: now,
+    });
+  }
+  const more = prs?.pageInfo?.hasNextPage ?? false;
+  return { prs: out, next: more ? (prs?.pageInfo?.endCursor ?? "") : "" };
+}
+
+// Merges a full read of the open PRs into the ledger: PRs no longer open go, new ones come, and
+// for the rest the later of what the webhooks and the API know wins. Marks stay.
+export function mergeSync(st: Store, open: PrState[], now: i64): void {
+  const numbers = open.map((p) => p.number);
+  st.s.prs = (st.s.prs ?? []).filter((p) => numbers.includes(p.number));
+  for (const g of open) {
+    const e = find(st, g.number);
+    if (e == null) {
+      const all = st.s.prs ?? [];
+      all.push(g);
+      st.s.prs = all;
+      continue;
+    }
+    e.title = g.title !== "" ? g.title : e.title;
+    e.author = g.author !== "" ? g.author : e.author;
+    e.draft = g.draft;
+    // A new head the webhooks missed: a push at least as late as its last commit.
+    if (g.head !== "" && g.head !== e.head) {
+      e.head = g.head;
+      if (g.pushedAt > e.pushedAt) {
+        e.pushedAt = g.pushedAt;
+      }
+    }
+    if (g.verdictAt > e.verdictAt) {
+      e.verdict = g.verdict;
+      e.verdictAt = g.verdictAt;
+      e.verdictBy = g.verdictBy;
+    }
+    if (e.openedAt > g.openedAt && g.openedAt > 0) {
+      e.openedAt = g.openedAt;
+    }
+    e.updated = now;
+  }
+}
+
+// ---- reminders ----
+
+export function ago(t: i64, now: i64): string {
+  const m = (now - t) / 60000;
+  if (m < 60) {
+    return `${m < 0 ? 0 : m}m`;
+  }
+  const h = m / 60;
+  return h < 48 ? `${h}h` : `${h / 24}d`;
+}
+
+// The DUE line for the maintainers: what has needed action for at least `dueMs`, grouped, oldest
+// first; marked items are left out (someone is on them). "" when nothing is due.
+export function dueText(st: Store, now: i64, dueMs: i64): string {
+  const due = prRows(st, true).filter((r) => r.mark === "" && now - r.since >= dueMs);
+  if (due.length === 0) {
+    return "";
+  }
+  const groups: string[] = [];
+  // [status, what to do, how the age reads]
+  const kinds: string[][] = [
+    [RE_REVIEW_DUE, "re-review", "pushed %s ago"],
+    [REVIEW_DUE, "review", "open %s"],
+    [APPROVED_STALE, "approved but pushed since", "pushed %s ago"],
+    [APPROVED_NOT_LANDED, "approved unlanded", "no mark, %s"],
+  ];
+  for (const k of kinds) {
+    const these = due.filter((r) => r.status === k[0]);
+    if (these.length === 0) {
+      continue;
+    }
+    groups.push(`${k[1]} ${these.map((r) => `#${r.number} (${k[2].replace("%s", ago(r.since, now))})`).join(", ")}`);
+  }
+  return `DUE ${groups.join("; ")}  (crew prs --due; crew pr mark <n> "<who/what>" when someone is on it)`;
+}

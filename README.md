@@ -105,6 +105,39 @@ A permanent webhook (repository settings, a tunnel such as `cloudflared` to
 `/hook/github`, content type `application/json`, the same secret) does the same without a
 running forwarder.
 
+### The PR ledger: what is due, remembered
+
+A webhook line is easy to miss: a busy session, a summarized context, a rate-limit pause. So the
+hub also keeps a ledger of the open PRs (`crew hub --repo owner/name`): for each, the last push
+and the last verdict, an issue comment whose last line is exactly `Verdict: APPROVE` or
+`Verdict: CHANGES NEEDED`.
+
+```sh
+crew prs --due        # what needs action, oldest first
+#  #3605  RE-REVIEW DUE  17h  CHANGES NEEDED by rev 18h ago  opt: heap_sroa ...
+#  #3391  APPROVED, NOT LANDED  20h  APPROVE by rev 20h ago  sema: a catch handler ...
+crew prs              # every open PR; --sync reads them from GitHub now
+crew pr mark 3391 "train-1124-0954"     # someone has it: no more reminders for it
+crew pr unmark 3391
+```
+
+| Status | When |
+|---|---|
+| `REVIEW DUE` | no verdict yet (drafts are `DRAFT`) |
+| `RE-REVIEW DUE` | CHANGES NEEDED, and pushed since (said at once on `crew watch`) |
+| `WAITING AUTHOR` | CHANGES NEEDED, nothing pushed since |
+| `APPROVED, NOT LANDED` | APPROVE, nothing pushed since; due until someone marks it |
+| `APPROVED, STALE` | APPROVE, but pushed since |
+
+- Sessions tagged `maintainer` get a `DUE` line every `CREW_PR_REMIND_HOURS` (2) listing what has
+  been due for `CREW_PR_DUE_HOURS` (1), e.g. `DUE re-review #3605 (pushed 17h ago); approved
+  unlanded #3391 (no mark, 20h)`, until it is reviewed, marked or merged.
+- Missed deliveries (the forwarder's machine restarted) don't leave gaps: at start and every
+  `CREW_PR_SYNC_HOURS` (1) the hub reads the open PRs and their last 30 comments with one GraphQL
+  query per 50 PRs, through `gh` on its machine, unless fewer than `CREW_PR_SYNC_MIN` (500) points
+  are left this hour.
+- The dashboard has a PR board: a column per status, ages in red past a day.
+
 ## Sessions crew starts by itself
 
 Run a runner on each machine that should take sessions (your Mac, say):

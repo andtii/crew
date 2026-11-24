@@ -189,6 +189,28 @@ export type LoginRecord = {
   updated: i64;
 };
 
+// What the hub remembers about one open pull request (prs.velt): enough to tell what is due.
+export type PrState = {
+  number: i64;
+  title: string;
+  author: string;
+  draft: bool;
+  head: string; // head SHA, as last seen
+  openedAt: i64;
+  readyAt: i64; // out of draft (0 = never a draft, or unknown)
+  pushedAt: i64; // the last push (opened counts)
+  verdict: string; // "" | APPROVE | CHANGES NEEDED: the last verdict comment
+  verdictAt: i64;
+  verdictBy: string;
+  verdictHead: string; // the head when it was given, if known
+  review: string; // the last pull_request_review state (APPROVED, CHANGES_REQUESTED, ...)
+  reviewAt: i64;
+  mark: string; // set by a session: "train-1124-0954", "held: waits on #3630"
+  markBy: string;
+  markAt: i64;
+  updated: i64;
+};
+
 export type State = {
   agents: Agent[];
   tasks: Task[];
@@ -208,6 +230,11 @@ export type State = {
   nextHandoff?: i64;
   logins?: LoginRecord[];
   nextLogin?: i64;
+  prs?: PrState[];
+  prsSyncedAt?: i64; // the last full read from GitHub (ms)
+  prsSyncNote?: string; // how it went ("" = fine)
+  prsRemindedAt?: i64; // the last DUE reminder
+  prsSyncWanted?: bool; // crew prs --sync asked for one now
 };
 
 export class CrewError extends Error {
@@ -562,6 +589,10 @@ export class Store {
       }
       if (e.kind === "gh") {
         return a != null && a.tags.includes("github");
+      }
+      // The PR ledger's reminders: for the maintainers.
+      if (e.kind === "pr.due") {
+        return a != null && a.tags.includes("maintainer");
       }
       if (e.kind === "task.new") {
         if (a == null) {
