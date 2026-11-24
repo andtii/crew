@@ -19,7 +19,7 @@ import {
     pickSession,
     type View,
 } from '../store';
-import { ago, liveness, dueSummary, money } from '../util';
+import { ago, liveness, LIVENESS_TEXT, dueSummary, money } from '../util';
 import { Icon, Card, Link, Ago, Header } from '../ui';
 
 // Where an alert is fixed, from its key (see src/alerts.velt).
@@ -80,6 +80,7 @@ function eventLine(e: CrewEvent): { who: string; text: string; link?: { view: Vi
 export function Overview() {
     const alerts = activeAlerts.value;
     const live = agents.value.filter((a) => liveness(a, now.value) === 'live');
+    const lapsed = agents.value.filter((a) => liveness(a, now.value) === 'lapsed');
     const sessions = activeSessions.value;
     const today = st.sessions.filter((s) => now.value - s.created < 86400000);
     const spent = today.reduce((n, s) => n + s.cost, 0);
@@ -158,7 +159,8 @@ export function Overview() {
                     <span class="tile-value">
                         {live.length} <small>of {agents.value.length} agents live</small>
                     </span>
-                    <span class={`tile-sub ${stale.length > 0 || (st.profiles.length > 0 && ready.length === 0) ? 'bad' : ''}`}>
+                    <span class={`tile-sub ${stale.length > 0 || lapsed.length > 0 || (st.profiles.length > 0 && ready.length === 0) ? 'bad' : ''}`}>
+                        {lapsed.length > 0 ? `${lapsed.length} watch${lapsed.length === 1 ? '' : 'es'} stopped · ` : ''}
                         {liveRunners.value.length} runners · {ready.length} of {st.profiles.length} profiles ready
                         {stale.length > 0 ? ` · ${stale.map((r) => r.name).join(', ')} stale` : ''}
                     </span>
@@ -180,11 +182,14 @@ export function Overview() {
                                     title={`Show ${a.name}'s tasks`}
                                     onClick={(e: Event) => { e.preventDefault(); ui.filter = a.name; go('tasks'); }}
                                 >
-                                    <span class={`dot ${liveness(a, now.value)}`} />
+                                    <span class={`dot ${liveness(a, now.value)}`} title={LIVENESS_TEXT[liveness(a, now.value)]} />
                                     <span class="grow">
                                         <span class="mono strong">{a.name}</span>
                                         <span class="dim sm"> {a.host}</span>
-                                        <span class="ellipsis dim block">{a.status || 'idle'}</span>
+                                        <span class="ellipsis dim block">
+                                            {liveness(a, now.value) === 'lapsed' && <span class="warn">watch stopped · </span>}
+                                            {a.status || 'idle'}
+                                        </span>
                                     </span>
                                     {Ago(a.lastSeen)}
                                 </a>

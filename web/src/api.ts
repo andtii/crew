@@ -10,6 +10,7 @@ export type Agent = {
     lastSeen: number;
     profile?: string;
     link?: string;
+    lastWatch?: number; // when its `crew watch` last long-polled; 0 or missing: it never ran one
 };
 
 export type Note = { at: number; by: string; text: string };

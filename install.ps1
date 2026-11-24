@@ -1,5 +1,6 @@
 # Installs crew for Claude Code on Windows: builds it, puts crew.exe on the user PATH, installs the
-# /crew command, and adds the SessionStart/SessionEnd hooks so every session joins the crew.
+# /crew command, and adds the SessionStart/SessionEnd/Stop hooks so every session joins the crew
+# and keeps its crew watch running.
 #   pwsh -File install.ps1 -Tags windows,maintainer,github [-Hub host:4747] [-Token secret]
 #   pwsh -File install.ps1 ... -RunHub [-HubData <file>] [-Repo owner/name] [-Tunnel quick|token|<name>]
 #   pwsh -File install.ps1 ... -RunRunner [-Roots C:\code,D:\work] [-NoBypass] [-Profiles name=dir,...] [-DefaultProfile name]
@@ -157,7 +158,7 @@ foreach ($claude in ($dirs | Sort-Object -Unique)) {
     $settingsPath = Join-Path $claude "settings.json"
     $settings = if (Test-Path $settingsPath) { Get-Content $settingsPath -Raw | ConvertFrom-Json } else { [pscustomobject]@{} }
     if (-not $settings.PSObject.Properties["hooks"]) { $settings | Add-Member hooks ([pscustomobject]@{}) }
-    foreach ($pair in @(@("SessionStart", "session-start", 10), @("SessionEnd", "session-end", 5))) {
+    foreach ($pair in @(@("SessionStart", "session-start", 10), @("SessionEnd", "session-end", 5), @("Stop", "session-stop", 5))) {
         $evName, $sub, $secs = $pair
         $entries = @()
         if ($settings.hooks.PSObject.Properties[$evName]) {

@@ -107,7 +107,7 @@ fi
 
 type HookCmd = { type: string; command: string; timeout: i64 };
 
-// Adds crew's SessionStart/SessionEnd hooks to a settings.json text, keeping every other hook and
+// Adds crew's SessionStart/SessionEnd/Stop hooks to a settings.json text, keeping every other hook and
 // setting and replacing an older crew hook. Returns the new text.
 export function withHooks(text: string, exe: string): string {
   let v = JsonValue.object();
@@ -117,7 +117,7 @@ export function withHooks(text: string, exe: string): string {
   // get() hands out a copy: the hooks are changed here and set back at the end.
   const found = v.get("hooks");
   const hooks = found != null && found.isObject() ? found : JsonValue.object();
-  const pairs: string[][] = [["SessionStart", "session-start", "10"], ["SessionEnd", "session-end", "5"]];
+  const pairs: string[][] = [["SessionStart", "session-start", "10"], ["SessionEnd", "session-end", "5"], ["Stop", "session-stop", "5"]];
   for (const pr of pairs) {
     const ev = pr[0];
     const sub = pr[1];

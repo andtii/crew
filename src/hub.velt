@@ -528,7 +528,11 @@ export async function startHub(port: number, dataPath: string, token: string, gh
         while (true) {
           const p: Poll = store.with((s) => {
             if (me !== "" && me !== OPERATOR) {
-              s.touch(me, nowMs());
+              const ag = s.touch(me, nowMs());
+              // A long poll is `crew watch`: the dashboard tells a stopped watch from a gone session.
+              if (wait > 0) {
+                ag.lastWatch = nowMs();
+              }
             }
             return { events: all ? s.feed(since) : s.eventsFor(me, since), last: s.lastSeq() };
           });

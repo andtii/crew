@@ -281,6 +281,35 @@ export function writeSeq(name: string, seq: i64): void {
   writeFileSync(`${ensureHome()}/seq-${name}`, `${seq}`);
 }
 
+// ---- this session's `crew watch`, for the Stop hook ----
+// `crew watch` writes the time to watch-<name> before every long poll, and "ended <time>" when it
+// stops by itself, so the Stop hook can tell a running watch from one that has stopped.
+
+export type WatchBeat = { running: bool; at: i64 };
+
+export function readWatch(name: string): WatchBeat | null {
+  const p = `${home()}/watch-${name}`;
+  if (!existsSync(p)) {
+    return null;
+  }
+  const t = readFileSync(p).trim();
+  const ended = t.startsWith("ended ");
+  const at = (parseInt(ended ? t.slice(6) : t, 10) || 0) as i64;
+  // Empty or garbled (caught mid-write): no answer, rather than "stopped long ago".
+  return at > 0 ? { running: !ended, at } : null;
+}
+
+export function writeWatch(name: string, running: bool, at: i64): void {
+  writeFileSync(`${ensureHome()}/watch-${name}`, running ? `${at}` : `ended ${at}`);
+}
+
+export function forgetWatch(name: string): void {
+  const p = `${home()}/watch-${name}`;
+  if (existsSync(p)) {
+    removeSync(p);
+  }
+}
+
 // ---- finding the hub: CREW_HUB, else the cached address, else a UDP broadcast ----
 
 async function discover(): Promise<string | null> {

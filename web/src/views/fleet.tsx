@@ -2,14 +2,13 @@
 
 import type { Runner, ProfileRow, UsageWindow } from '../api';
 import { st, ui, msg, lg, now, agents, agentTasks, liveRunners, checking, send, signIn, sendCode, expiresSoon, checkUsage, go } from '../store';
-import { ago, liveness, refsIn, osLabel, gb, windowLabel, usagePct } from '../util';
+import { ago, liveness, LIVENESS_TEXT, refsIn, osLabel, gb, windowLabel, usagePct } from '../util';
 import { Icon, Ref, Meter, Card, Header } from '../ui';
-
-const LIVE_TEXT = { live: 'Live', quiet: 'Quiet', gone: 'Gone' };
 
 export function Fleet() {
     const list = [...agents.value].sort((a, b) => b.lastSeen - a.lastSeen);
     const live = list.filter((a) => liveness(a, now.value) === 'live').length;
+    const lapsed = list.filter((a) => liveness(a, now.value) === 'lapsed').length;
     const ready = st.profiles.filter((p) => p.state === 'ready').length;
 
     return (
@@ -41,11 +40,12 @@ export function Fleet() {
             {Card(
                 {
                     title: 'Agents',
-                    count: `${list.length} · ${live} live`,
+                    count: `${list.length} · ${live} live${lapsed > 0 ? ` · ${lapsed} watch${lapsed === 1 ? '' : 'es'} stopped` : ''}`,
                     id: 'fl-agents',
                     right: (
                         <span class="legend hide-sm">
                             <span><span class="dot live" />Live</span>
+                            <span><span class="dot lapsed" />Watch stopped</span>
                             <span><span class="dot quiet" />Quiet</span>
                             <span><span class="dot gone" />Gone</span>
                         </span>
@@ -69,7 +69,7 @@ export function Fleet() {
                             return (
                                 <div key={a.name} class={`agent-row ${lv}`}>
                                     <span class="agent-name">
-                                        <span class={`dot ${lv}`} title={LIVE_TEXT[lv]} />
+                                        <span class={`dot ${lv}`} title={LIVENESS_TEXT[lv]} />
                                         <span class="mono strong">{a.name}</span>
                                         {a.link && (
                                             <a class="tag" href={a.link} target="_blank" rel="noreferrer" title="Open this cloud session on claude.ai">
@@ -103,9 +103,15 @@ export function Fleet() {
                                         ))}
                                     </span>
                                     <span class="agent-seen">
-                                        <span class="dim sm" title={new Date(a.lastSeen).toLocaleString()}>
-                                            {ago(a.lastSeen, now.value)} ago
-                                        </span>
+                                        {lv === 'lapsed' ? (
+                                            <span class="warn sm" title={`Its crew watch last listened ${new Date(a.lastWatch ?? 0).toLocaleString()}`}>
+                                                watch stopped {ago(a.lastWatch ?? 0, now.value)} ago
+                                            </span>
+                                        ) : (
+                                            <span class="dim sm" title={new Date(a.lastSeen).toLocaleString()}>
+                                                {ago(a.lastSeen, now.value)} ago
+                                            </span>
+                                        )}
                                         <a
                                             class="sm"
                                             href="#/tasks"

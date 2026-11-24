@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Installs crew for Claude Code on macOS and Linux: builds it, links it into ~/.local/bin, installs
-# the /crew command, and adds the SessionStart/SessionEnd hooks so every session joins the crew.
+# the /crew command, and adds the SessionStart/SessionEnd/Stop hooks so every session joins the crew
+# and keeps its crew watch running.
 #   ./install.sh --tags linux,bench [--hub host:4747] [--token secret]
 #   ./install.sh ... --run-hub [--hub-data <file>] [--repo owner/name] [--tunnel quick|token|<name>]
 #       [--tunnel-token <cloudflare tunnel token>] [--public-url https://crew.example.com]
@@ -73,7 +74,7 @@ for d in sorted(dirs):
   path = os.path.join(d, "settings.json")
   settings = json.load(open(path)) if os.path.exists(path) else {}
   hooks = settings.setdefault("hooks", {})
-  for event, sub, secs in (("SessionStart", "session-start", 10), ("SessionEnd", "session-end", 5)):
+  for event, sub, secs in (("SessionStart", "session-start", 10), ("SessionEnd", "session-end", 5), ("Stop", "session-stop", 5)):
       keep = [e for e in hooks.get(event, [])
               if not any(re.search(r"crew\"? " + sub, h.get("command", "")) for h in e.get("hooks", []))]
       cmd = f'"{exe}" {sub}'

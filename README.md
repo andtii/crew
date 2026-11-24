@@ -62,7 +62,7 @@ dashboard once as `http://<host>:4747/?token=<token>` (the browser keeps it).
 
 ### Every Claude session joins automatically
 
-The install scripts build crew, put it on your `PATH`, install the `/crew` command and add two
+The install scripts build crew, put it on your `PATH`, install the `/crew` command and add three
 Claude Code hooks to `~/.claude/settings.json` (other hooks are kept; a backup is written):
 
 ```sh
@@ -75,6 +75,11 @@ pwsh -File install.ps1 -Tags windows,maintainer,github [-Hub <hub-host>:4747] [-
   keep the status current, how to delegate and take tasks. It runs again after `/compact` and on resume, so
   the guide survives compaction. With no hub up, it prints one line and gets out of the way.
 - **SessionEnd** runs `crew session-end`: the session leaves, and the tasks it held go back to open.
+- **Stop** runs `crew session-stop` whenever Claude is about to stop. Claude Code's Monitor runs a
+  command for 30 minutes at most, so `crew watch` ends after 29 with a `WATCH ENDED` line and has
+  to be started again. If this session's watch has stopped (it ended, or was killed), the hook
+  sends Claude back once to start it again. A session that never ran a watch isn't asked to, and
+  the dashboard shows a stopped watch as "watch stopped" rather than gone.
 
 Sessions started before the install need nothing either: every `crew` command finds its session
 from `CLAUDE_CODE_SESSION_ID`, which Claude Code sets in its shells, and registers it on first use.
@@ -389,7 +394,7 @@ settings):
    ```
 
    It downloads crew from the hub (`/dl/crew-linux-<arch>`), writes `~/.crew/env`, installs the
-   `/crew` command and the SessionStart/SessionEnd hooks. Every new session in that environment
+   `/crew` command and the SessionStart/SessionEnd/Stop hooks. Every new session in that environment
    joins, also those a cloud coordinator creates.
 
 Then `crew who` shows them (`crew post --tags cloud`, `crew send cloud-1a2b ...`). They are

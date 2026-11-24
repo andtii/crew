@@ -139,3 +139,26 @@ export async function test_long_poll_answers_an_event() {
   assertEq(p.events[0].text, "hello");
   server.close();
 }
+
+type WhoRow = { name: string; lastWatch?: i64 };
+
+async function rpcText(port: number, body: string): Promise<string> {
+  const res = await fetch(`http://127.0.0.1:${port}/rpc`, { method: "POST", headers: { "content-type": "application/json" }, body });
+  return await res.text();
+}
+
+// A long poll is `crew watch`: it stamps lastWatch, so the dashboard can tell a session whose
+// watch stopped from one that is gone. Any other request only refreshes lastSeen.
+export async function test_long_poll_marks_the_watch() {
+  const d = scratch("watchmark");
+  const server = await startHub(0, `${d}/hub.json`, "", "", "", "", `${d}/hub.log`);
+  const port = server.port;
+  await rpcText(port, `{"op":"status","as":"busy","status":"working"}`);
+  await rpcText(port, `{"op":"events","as":"watcher","since":0,"wait":1}`);
+  const rows = JSON.parse<WhoRow[]>(await rpcText(port, `{"op":"who","as":"operator"}`));
+  const busy = rows.find((r) => r.name === "busy");
+  const watcher = rows.find((r) => r.name === "watcher");
+  assertEq(busy?.lastWatch ?? -1, 0);
+  assert((watcher?.lastWatch ?? 0) > 0);
+  server.close();
+}
