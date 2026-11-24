@@ -4,7 +4,11 @@
 // the asker said so, decided after a while with its recommendation. The answer reaches the asker as
 // an ANSWER line on its watch, which wakes a session that is waiting.
 
-import { Store, Question, QuestionOption, CrewError } from "./store";
+import { Store, Question, QuestionOption, CrewError, OPERATOR } from "./store";
+import { coordinatorOf, ended } from "./fleet";
+
+// How long the first decider (a coordinator) has before a question goes to a person by itself.
+const LEAD_MS: i64 = 1800000;
 
 const MAX_OPTIONS: i64 = 8;
 
@@ -43,7 +47,25 @@ export function spoken(ms: i64): string {
   return h % 24 === 0 ? `${h / 24}d` : `${h / 24}d ${h % 24}h`;
 }
 
-export function ask(st: Store, who: string, question: string, options: QuestionOption[], recommended: i64, decideAfterMs: i64, now: i64): Question {
+// Who decides first: a session crew started asks the session that started it (normally the
+// coordinator); one without such a session asks the live coordinator; the coordinator itself, a
+// session a person started, and `toPerson` ask a person ("").
+export function firstDecider(st: Store, who: string, toPerson: bool): string {
+  if (toPerson) {
+    return "";
+  }
+  const me = st.sessions.find((x) => x.agent === who && !ended(x));
+  if (me != null && me.by !== OPERATOR && me.by !== "" && me.by !== who) {
+    return me.by;
+  }
+  const c = coordinatorOf(st);
+  if (c != null && c.agent !== who && (me == null || (me.role ?? "") !== "coordinator")) {
+    return c.agent;
+  }
+  return "";
+}
+
+export function ask(st: Store, who: string, question: string, options: QuestionOption[], recommended: i64, decideAfterMs: i64, now: i64, toPerson: bool = false): Question {
   if (question.trim() === "") {
     throw new CrewError(400, "what is the question?");
   }
@@ -68,8 +90,18 @@ export function ask(st: Store, who: string, question: string, options: QuestionO
   // Keep the open ones and the last 50 answered.
   const answered = all.filter((x) => x.status !== "open");
   st.s.questions = answered.length > 50 ? all.filter((x) => x.status === "open" || answered.indexOf(x) >= answered.length - 50) : all;
+  const lead = firstDecider(st, who, toPerson);
+  q.to = lead;
+  if (lead !== "") {
+    q.escalateAt = now + LEAD_MS;
+  }
   const rec = recommended > 0 ? `; recommended: ${options[recommended - 1].label}` : "";
-  st.emit(now, "question", who, null, 0, `q${n} from ${who}: ${q.question}${rec}${q.decideAt > 0 ? ` (decides itself in ${spoken(decideAfterMs)} if nobody answers)` : ""}`);
+  const self = q.decideAt > 0 ? ` (decides itself in ${spoken(decideAfterMs)} if nobody answers)` : "";
+  if (lead !== "") {
+    st.emit(now, "question", who, lead, 0, `q${n} from ${who}, for you to decide first: ${q.question}${rec}${self}. Answer it (crew answer ${n} <n|text>) if you can; else crew escalate ${n} "<what you know>" passes it to a person. In ${spoken(LEAD_MS)} it goes to a person by itself.`);
+  } else {
+    st.emit(now, "question", who, OPERATOR, 0, `q${n} from ${who}: ${q.question}${rec}${self}`);
+  }
   return q;
 }
 
@@ -100,12 +132,48 @@ export function answer(st: Store, who: string, id: i64, choice: i64, text: strin
   q.answeredBy = who;
   q.answeredAt = now;
   st.emit(now, "answer", who, q.from, 0, `q${id} (${q.question}): ${said}`);
+  // The coordinator that passed it on hears the answer too.
+  const via = q.escalatedBy ?? "";
+  if (via !== "" && via !== who && via !== q.from) {
+    st.emit(now, "answer", who, via, 0, `q${id} from ${q.from}, which you passed on (${q.question}): ${said}`);
+  }
   return q;
+}
+
+// Passes a question on to a person, with what the passer knows.
+export function escalate(st: Store, who: string, id: i64, note: string, now: i64): Question {
+  const q = getQuestion(st, id);
+  if (q.status !== "open") {
+    throw new CrewError(409, `q${id} is already ${q.status}: ${q.answer}`);
+  }
+  if ((q.to ?? "") === "") {
+    throw new CrewError(409, `q${id} is already with a person`);
+  }
+  toPerson(st, q, who, note.trim(), now);
+  return q;
+}
+
+function toPerson(st: Store, q: Question, who: string, note: string, now: i64): void {
+  q.to = "";
+  q.escalatedBy = who;
+  if (note !== "") {
+    q.question = `${q.question}\n\n${who}: ${note}`;
+  }
+  const rec = q.recommended > 0 ? `; recommended: ${q.options[q.recommended - 1].label}` : "";
+  st.emit(now, "question", who, OPERATOR, 0, `q${q.id} from ${q.from}, passed on by ${who}: ${q.question.split("\n")[0]}${rec}`);
 }
 
 // Questions whose time to decide by themselves has come: answered with their recommendation.
 export function decideDue(st: Store, now: i64): i64 {
   let n: i64 = 0;
+  // With a coordinator that didn't get to it (asleep, gone, busy): on to a person.
+  for (const q of st.s.questions ?? []) {
+    if (q.status === "open" && (q.to ?? "") !== "" && (q.escalateAt ?? 0) > 0 && now >= (q.escalateAt ?? 0)) {
+      const lead = q.to ?? "";
+      toPerson(st, q, "crew", `${lead} didn't answer in ${spoken(LEAD_MS)}.`, now);
+      n++;
+    }
+  }
   for (const q of st.s.questions ?? []) {
     if (q.status === "open" && q.decideAt > 0 && now >= q.decideAt && q.recommended > 0) {
       q.status = "decided";
@@ -122,4 +190,9 @@ export function decideDue(st: Store, now: i64): i64 {
 
 export function openQuestions(st: Store): Question[] {
   return (st.s.questions ?? []).filter((q) => q.status === "open");
+}
+
+// Open questions waiting for a person (not with a coordinator): what alerts are about.
+export function forPerson(st: Store): Question[] {
+  return openQuestions(st).filter((q) => (q.to ?? "") === "");
 }

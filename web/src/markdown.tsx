@@ -74,6 +74,23 @@ function list(lines: string[], start: number): { node: Node; next: number } {
     return { node: ordered ? <ol start={startAt}>{lis}</ol> : <ul>{lis}</ul>, next: i };
 }
 
+// A long code block shows its first lines; the rest opens on request.
+const FOLD_OVER = 12;
+const PREVIEW = 6;
+
+function CodeBlock(body: string[], lang: string): Node {
+    if (body.length <= FOLD_OVER) return <pre><code>{body.join('\n')}</code></pre>;
+    return (
+        <details class="md-code">
+            <summary>
+                <pre class="md-preview"><code>{body.slice(0, PREVIEW).join('\n')}</code></pre>
+                <span class="md-more"><span class="when-closed">Show all {body.length} lines{lang ? ` of ${lang}` : ''}</span><span class="when-open">Hide</span></span>
+            </summary>
+            <pre><code>{body.join('\n')}</code></pre>
+        </details>
+    );
+}
+
 export function Markdown(text: string): Node {
     const lines = text.replace(/\r\n/g, '\n').split('\n');
     const blocks: Node[] = [];
@@ -99,7 +116,7 @@ export function Markdown(text: string): Node {
             i++;
             while (i < lines.length && !lines[i].trim().startsWith(fence)) body.push(lines[i++]);
             i++;
-            blocks.push(<pre><code>{body.join('\n')}</code></pre>);
+            blocks.push(CodeBlock(body, line.trim().slice(fence.length).trim()));
             continue;
         }
         if (line.trim() === '') {

@@ -431,7 +431,9 @@ export async function restartCoordinator() {
 
 // ---------- decisions ----------
 
-export const openQuestions = computed(() => st.questions.filter((q) => q.status === 'open').sort((a, b) => a.at - b.at));
+// For you: open and not with a coordinator. With a coordinator: shown, but not yours yet.
+export const openQuestions = computed(() => st.questions.filter((q) => q.status === 'open' && !q.to).sort((a, b) => a.at - b.at));
+export const withLead = computed(() => st.questions.filter((q) => q.status === 'open' && !!q.to));
 export const other = signal({ id: 0, text: '', busy: 0 });
 
 export async function answerQuestion(id: number, choice: number, text = '') {

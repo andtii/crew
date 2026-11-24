@@ -414,3 +414,33 @@ input.full { width: 100%; }
 .q-desc { color: var(--dim); font-size: 12px; }
 .q-recent { padding: 8px 16px 12px; border-top: 1px solid var(--line); }
 .q-done { padding: 6px 0; font-size: 12px; }
+.q-lead { padding: 8px 16px; font-size: 12px; border-top: 1px solid var(--line); }
+
+/* Steps grouped as Claude Code shows them, and the working indicator. */
+.ln-steps details > summary { list-style: none; cursor: pointer; display: flex; gap: 8px; align-items: center; color: var(--dim); font-size: 12.5px; }
+.ln-steps details > summary::-webkit-details-marker { display: none; }
+.ln-steps details > summary:hover { color: var(--text); }
+.ln-steps.live details > summary { color: var(--text); }
+.ln-steps .step-count { margin-left: auto; font-size: 11px; }
+.step-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dim); flex: none; }
+.steps { list-style: none; margin: 6px 0 2px 14px; padding: 0 0 0 10px; border-left: 2px solid var(--line); display: flex; flex-direction: column; gap: 4px; }
+.step { font-size: 12px; }
+.step-tool { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.step-out { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--dim); font-size: 11.5px; max-height: 160px; overflow: auto; }
+.step-tool-error .step-out { color: var(--bad); }
+.step-system .step-out { font-style: italic; }
+.working { color: var(--warn); display: flex; gap: 8px; align-items: center; font-size: 12.5px; }
+.spin { width: 10px; height: 10px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; flex: none; animation: spin .9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spin { animation: none; border-right-color: currentColor; opacity: .7; } }
+
+/* A long code block: its first lines, the rest on request. */
+.md .md-code { margin: 0 0 .6em; }
+.md .md-code > summary { list-style: none; cursor: pointer; }
+.md .md-code > summary::-webkit-details-marker { display: none; }
+.md .md-code .md-preview { margin: 0; -webkit-mask-image: linear-gradient(to bottom, #000 55%, transparent); mask-image: linear-gradient(to bottom, #000 55%, transparent); }
+.md .md-code[open] .md-preview { display: none; }
+.md .md-code .md-more { display: inline-block; margin-top: 4px; font-size: 12px; color: var(--accent); }
+.md .md-code .when-open, .md .md-code[open] .when-closed { display: none; }
+.md .md-code[open] .when-open { display: inline; }
+.md .md-code[open] > summary { margin-bottom: 4px; }

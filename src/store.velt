@@ -152,6 +152,9 @@ export type Question = {
   choice: i64; // the option taken (1-based), 0 = a free answer
   answeredBy: string;
   answeredAt: i64;
+  to?: string; // the session that decides first (the asker's coordinator); "" = a person
+  escalatedBy?: string; // who passed it on to a person
+  escalateAt?: i64; // still with `to` then: it goes to a person by itself
 };
 
 // A memory: a document the hub keeps for sessions to know across sessions, editable by them and

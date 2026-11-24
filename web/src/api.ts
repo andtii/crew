@@ -177,6 +177,9 @@ export type Question = {
     choice: number;
     answeredBy: string;
     answeredAt: number;
+    to?: string; // the session deciding first (a coordinator); '' = you
+    escalatedBy?: string;
+    escalateAt?: number;
 };
 
 // A memory the hub keeps: "coordinator" goes to every coordinator, "crew" to every session.

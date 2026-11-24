@@ -141,10 +141,13 @@ Handing over (any session: winds down, writes notes, a fresh one continues):
   crew handoffs [show <id>]       the handoffs, with their notes
 
 Decisions (a session asks, a person answers, maybe much later):
-  crew ask "<question>" "<option>: <why>" ... [--recommend n] [--decide-after 8h] [--wait]
-                                  held on the dashboard (a picker) until someone answers; with
-                                  --decide-after, decided with the recommendation if nobody does.
+  crew ask "<question>" "<option>: <why>" ... [--recommend n] [--decide-after 8h] [--wait] [--person]
+                                  goes first to the session that started you (your coordinator),
+                                  which answers or passes it on; a coordinator's (or --person)
+                                  goes to a person: held on the dashboard's picker until answered.
+                                  --decide-after: the recommendation stands if nobody answers.
                                   The answer comes to your watch as ANSWER q<n>
+  crew escalate <id> ["note"]     pass a question you got on to a person (after 30m it goes anyway)
   crew questions [--all]          the open ones, with their options
   crew answer <id> <n | text>     answer one: an option's number, or your own words
 
@@ -216,6 +219,7 @@ function parser(): ArgParser {
     .option("recommend", {})
     .option("decide-after", {})
     .flag("wait", {})
+    .flag("person", {})
     .option("file", {})
     .option("max-sessions", {})
     .option("brief-file", {})
@@ -872,9 +876,10 @@ async function run(argv: string[]): Promise<void> {
       }
       const q = JSON.parse<Question>(await call({
         op: "ask", as: whoAmI(asFlag), text: a.positionals[1], options,
-        recommend: (parseInt(a.get("recommend") ?? "0", 10) || 0) as i64, decideAfter: ms,
+        recommend: (parseInt(a.get("recommend") ?? "0", 10) || 0) as i64, decideAfter: ms, person: a.flag("person"),
       }));
-      console.log(`q${q.id} asked: held on the dashboard until someone answers${q.decideAt > 0 ? ` (or decided with your recommendation at ${stamp(q.decideAt)})` : ""}. The answer comes to your watch as ANSWER q${q.id}; carry on meanwhile.`);
+      const lead = q.to ?? "";
+      console.log(`q${q.id} asked ${lead !== "" ? `${lead} (it decides first, or passes it to a person)` : "a person: held on the dashboard until someone answers"}${q.decideAt > 0 ? `; decided with your recommendation at ${stamp(q.decideAt)} if nobody does` : ""}. The answer comes to your watch as ANSWER q${q.id}; carry on meanwhile.`);
       if (a.flag("wait")) {
         let cur = q;
         while (cur.status === "open") {
@@ -885,11 +890,22 @@ async function run(argv: string[]): Promise<void> {
       }
       return;
     }
+    case "escalate": {
+      // crew escalate <id> ["what you know"]: pass a question on to a person.
+      if (a.positionals.length < 2) {
+        throw new UsageError(`crew escalate <question id> ["what you know, for the person"]`);
+      }
+      const id = parseInt(a.positionals[1].replace(/^q/, ""), 10);
+      const q = JSON.parse<Question>(await call({ op: "escalate", as: whoAmI(asFlag), id: id as i64, text: a.positionals.slice(2).join(" ") }));
+      console.log(`q${q.id} passed on to a person: held on the dashboard; the answer goes to ${q.from} and to you`);
+      return;
+    }
     case "questions": {
       const qs = JSON.parse<Question[]>(await call({ op: "questions", as: asFlag ?? "", all: a.flag("all") }));
       if (qs.length === 0) console.log(a.flag("all") ? "no questions" : "no open questions");
       for (const q of qs) {
-        console.log(`q${q.id} ${q.status} from ${q.from}, ${ago(q.at)}: ${q.question}${q.status !== "open" ? `  -> ${q.answer} (by ${q.answeredBy})` : q.decideAt > 0 ? `  (decides itself ${stamp(q.decideAt)})` : ""}`);
+        const where = q.status !== "open" ? "" : (q.to ?? "") !== "" ? ` [with ${q.to ?? ""}]` : " [for a person]";
+        console.log(`q${q.id} ${q.status}${where} from ${q.from}, ${ago(q.at)}: ${q.question}${q.status !== "open" ? `  -> ${q.answer} (by ${q.answeredBy})` : q.decideAt > 0 ? `  (decides itself ${stamp(q.decideAt)})` : ""}`);
         if (q.status === "open") {
           q.options.forEach((o, i) => {
             console.log(`   ${i + 1}. ${o.label}${i + 1 === q.recommended ? " (recommended)" : ""}${o.description !== "" ? `: ${o.description}` : ""}`);

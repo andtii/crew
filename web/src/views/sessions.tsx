@@ -230,6 +230,135 @@ const LineView = (l: Line) => {
     );
 };
 
+// ---- steps, as Claude Code shows them: a run of tool calls is one line ("Ran 2 shell commands,
+// read 3 files"), open it for each step and its output; the step running now is said live. ----
+
+const STEP_KINDS = ['tool', 'tool-result', 'tool-error', 'system'];
+
+type Item = { steps: false; line: Line } | { steps: true; lines: Line[]; key: number };
+
+function group(lines: Line[]): Item[] {
+    const out: Item[] = [];
+    for (const l of lines) {
+        const last = out[out.length - 1];
+        if (STEP_KINDS.includes(l.kind)) {
+            if (last && last.steps) last.lines.push(l);
+            else out.push({ steps: true, lines: [l], key: l.n });
+        } else {
+            out.push({ steps: false, line: l });
+        }
+    }
+    return out;
+}
+
+// A tool line is "Name: what" (a subagent's has a "[name] " prefix).
+function toolOf(l: Line): { name: string; what: string } {
+    const t = l.text.replace(/^\[[^\]]*\]\s*/, '');
+    const cut = t.indexOf(': ');
+    return cut > 0 ? { name: t.slice(0, cut), what: t.slice(cut + 2) } : { name: t, what: '' };
+}
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+// [done verb, running verb, noun]
+const TOOL_WORDS: Record<string, [string, string, string]> = {
+    Bash: ['Ran', 'Running', 'shell command'],
+    Read: ['Read', 'Reading', 'file'],
+    Edit: ['Edited', 'Editing', 'file'],
+    MultiEdit: ['Edited', 'Editing', 'file'],
+    Write: ['Wrote', 'Writing', 'file'],
+    NotebookEdit: ['Edited', 'Editing', 'notebook'],
+    Grep: ['Searched', 'Searching', 'time'],
+    Glob: ['Searched', 'Searching', 'time'],
+    WebFetch: ['Fetched', 'Fetching', 'page'],
+    WebSearch: ['Searched the web', 'Searching the web', 'time'],
+    Task: ['Ran', 'Running', 'agent'],
+    Agent: ['Ran', 'Running', 'agent'],
+    Monitor: ['Started', 'Starting', 'watch', ],
+    TodoWrite: ['Updated', 'Updating', 'todo list'],
+};
+
+function stepsSummary(lines: Line[]): string {
+    const counts = new Map<string, number>();
+    let failed = 0;
+    for (const l of lines) {
+        if (l.kind === 'tool') {
+            const name = toolOf(l).name;
+            const words = TOOL_WORDS[name];
+            const key = words ? `${words[0]}|${words[2]}` : `Used|${name}`;
+            counts.set(key, (counts.get(key) ?? 0) + 1);
+        } else if (l.kind === 'tool-error') failed++;
+    }
+    const parts: string[] = [];
+    for (const [key, n] of counts) {
+        const [verb, noun] = key.split('|');
+        parts.push(verb === 'Used' ? `used ${noun}${n > 1 ? ` ×${n}` : ''}` : `${verb.toLowerCase()} ${plural(n, noun)}`);
+    }
+    if (parts.length === 0) return lines.length === 1 ? lines[0].text.slice(0, 120) : plural(lines.length, 'note');
+    const text = parts.join(', ');
+    return `${text[0].toUpperCase()}${text.slice(1)}${failed > 0 ? ` (${failed} failed)` : ''}`;
+}
+
+// "Running 1 shell command… git status": the step the session is on now.
+function runningNow(lines: Line[]): string {
+    const tools = lines.filter((l) => l.kind === 'tool');
+    const last = tools[tools.length - 1];
+    if (!last) return 'Working…';
+    const { name, what } = toolOf(last);
+    const words = TOOL_WORDS[name];
+    const head = words ? `${words[1]} ${words[2] === 'time' ? '' : `1 ${words[2]}`}`.trim() : `Using ${name}`;
+    return `${head}…${what ? ` ${what.length > 90 ? `${what.slice(0, 89)}…` : what}` : ''}`;
+}
+
+const StepLine = (l: Line) => (
+    <li key={l.n} class={`step step-${l.kind}`}>
+        {l.kind === 'tool' ? (
+            <span class="step-tool">{l.text}</span>
+        ) : (
+            <pre class="step-out">{l.text}</pre>
+        )}
+    </li>
+);
+
+function StepsView(lines: Line[], key: number, live: boolean) {
+    return (
+        <li key={`steps-${key}`} class={`ln ln-steps ${live ? 'live' : ''}`}>
+            <details>
+                <summary>
+                    {live ? <span class="spin" aria-hidden="true" /> : <span class="step-dot" aria-hidden="true" />}
+                    <span>{live ? runningNow(lines) : stepsSummary(lines)}</span>
+                    <span class="dim step-count">{plural(lines.filter((l) => l.kind === 'tool').length, 'step')}</span>
+                </summary>
+                <ol class="steps">{lines.map(StepLine)}</ol>
+            </details>
+        </li>
+    );
+}
+
+// "2m 27s": how long the current turn has run.
+function elapsed(ms: number): string {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+
+function Transcript(cur: Session) {
+    const items = group(tr.lines);
+    const working = cur.status === 'working' || cur.status === 'starting';
+    const lastUser = [...tr.lines].reverse().find((l) => l.kind === 'user');
+    const since = lastUser ? lastUser.at : cur.created;
+    return (
+        <ol class="transcript" aria-label="Transcript">
+            {tr.lines.length === 0 && <li class="dim ln">No transcript yet.</li>}
+            {items.map((it, i) => (it.steps ? StepsView(it.lines, it.key, working && i === items.length - 1) : LineView(it.line)))}
+            {working && (
+                <li class="ln working" aria-live="polite">
+                    <span class="spin" aria-hidden="true" /> Working… ({elapsed(now.value - since)} · {plural(cur.steps ?? 0, 'step')})
+                </li>
+            )}
+        </ol>
+    );
+}
+
 function Detail(cur: Session, workers: Session[]) {
     const live = !ended(cur);
     const meta: [string, string][] = [
@@ -302,10 +431,7 @@ function Detail(cur: Session, workers: Session[]) {
                 </details>
             ))}
 
-            <ol class="transcript" aria-label="Transcript">
-                {tr.lines.length === 0 && <li class="dim ln">No transcript yet.</li>}
-                {tr.lines.map(LineView)}
-            </ol>
+            {Transcript(cur)}
 
             <div class="pane-foot">
                 {talk.images.length > 0 && (

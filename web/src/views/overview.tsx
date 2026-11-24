@@ -28,6 +28,7 @@ import {
     editMemory,
     saveMemory,
     openQuestions,
+    withLead,
     other,
     answerQuestion,
     type View,
@@ -95,16 +96,26 @@ function eventLine(e: CrewEvent): { who: string; text: string; link?: { view: Vi
 // line; held until someone answers, unless the asker let it decide itself by a time.
 function DecisionsCard() {
     const open = openQuestions.value;
+    const lead = withLead.value;
     const recent = st.questions.filter((q) => q.status !== 'open').sort((a, b) => b.answeredAt - a.answeredAt).slice(0, 5);
-    if (open.length === 0 && recent.length === 0) return null;
+    if (open.length === 0 && recent.length === 0 && lead.length === 0) return null;
     return Card(
         { title: 'Decisions', count: open.length > 0 ? open.length : '', id: 'decisions', class: open.length > 0 ? 'card-urgent' : '' },
         <div>
             {open.length === 0 && <div class="empty-row">{Icon('check', 18)} Nothing waiting for you.</div>}
+            {lead.length > 0 && (
+                <div class="q-lead dim">
+                    With the coordinator first: {lead.map((q) => `q${q.id} (${q.from} asks ${q.to})`).join(', ')}. They come here if it passes them on, or after 30 minutes.
+                </div>
+            )}
             {open.map((q) => (
                 <div key={q.id} class="q">
                     <div class="q-head">
-                        <b>q{q.id}</b> <span class="dim">from {q.from} · {ago(q.at, now.value)} ago</span>
+                        <b>q{q.id}</b>{' '}
+                        <span class="dim">
+                            from {q.from}
+                            {q.escalatedBy && (q.escalatedBy === 'crew' ? ', its coordinator didn\'t get to it' : `, passed on by ${q.escalatedBy}`)} · {ago(q.at, now.value)} ago
+                        </span>
                         <span class={`dim right ${q.decideAt > 0 ? 'q-timer' : ''}`}>
                             {q.decideAt > 0
                                 ? q.decideAt > now.value

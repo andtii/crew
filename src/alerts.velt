@@ -63,11 +63,11 @@ export function conditions(st: Store, now: i64): Cond[] {
   const out: Cond[] = [];
   // A decision waiting for a person: the alert (and its push) is how they hear about it away.
   for (const q of st.s.questions ?? []) {
-    if (q.status === "open") {
+    if (q.status === "open" && (q.to ?? "") === "") {
       const rec = q.recommended > 0 ? ` Recommended: ${q.options[q.recommended - 1].label}.` : "";
       out.push({
         key: `question:q${q.id}`, severity: "warning", sustain: false,
-        title: `q${q.id} from ${q.from} waits for your decision`,
+        title: `q${q.id} from ${q.from}${(q.escalatedBy ?? "") !== "" && q.escalatedBy !== "crew" ? ` (via ${q.escalatedBy ?? ""})` : ""} waits for your decision`,
         text: `${q.question}${rec}${q.decideAt > 0 ? " It decides itself with the recommendation if nobody answers in time." : " Held until someone answers."} (dashboard, or crew answer ${q.id} <n|text>)`,
       });
     }
