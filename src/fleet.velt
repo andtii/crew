@@ -62,13 +62,18 @@ function firstLine(text: string, max: i64): string {
 }
 
 // The session's latest words: what its spawner hears when a turn ends.
+// What the session said since the last message to it: an IDLE line must not repeat an answer to
+// an earlier message (a resumed session first ends an empty turn, before it answers).
 function lastSaid(s: Session): string {
   for (let i = s.lines.length - 1; i >= 0; i--) {
     if (s.lines[i].kind === "assistant") {
       return s.lines[i].text;
     }
+    if (s.lines[i].kind === "user") {
+      break;
+    }
   }
-  return "";
+  return "(nothing said this turn yet)";
 }
 
 // A runner registers (again): `live` are the sessions it still holds. Sessions it held before

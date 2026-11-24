@@ -603,3 +603,17 @@ export function test_say_with_images() {
   assert(refused.includes("not an image Claude reads"));
   assertEq(checkImages([{ mediaType: "image/png", data: "not base64!" }]), "an image is not base64");
 }
+
+// An IDLE line tells what the session said since the last message, never an older answer.
+export function test_idle_line_is_this_turns_answer() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const s = spawnSession(st, "lead", "mac", null, "", "go", "", "", "", 0);
+  report(st, "mac", s.id, [{ kind: "assistant", text: "first answer" }], "idle", "c1", 0.1, "", "", 1);
+  assert(st.s.events[st.s.events.length - 1].text.includes("first answer"));
+  say(st, "lead", s.id, "and this?", 2);
+  report(st, "mac", s.id, [], "idle", "", 0.1, "", "", 3);
+  const line = st.s.events[st.s.events.length - 1].text;
+  assert(!line.includes("first answer"));
+  assert(line.includes("nothing said this turn yet"));
+}
