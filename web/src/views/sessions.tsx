@@ -1,6 +1,7 @@
 // Sessions crew started: workers under the coordinator that started them, one open at a time.
 
-import { MODES, MODEL_CHOICES, ended, modelLabel, sessionModel, cloudUrl, type Session, type Line } from '../api';
+import { signal } from 'sigx';
+import { MODES, MODEL_CHOICES, ended, modelLabel, sessionModel, cloudUrl, type Session, type Line, type HandoffRecord } from '../api';
 import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage } from '../store';
 import { ago, osLabel, money } from '../util';
 import { Icon, Header } from '../ui';
@@ -18,12 +19,25 @@ const STATUS_TEXT: Record<string, string> = {
 };
 
 // Who started whom: a session's `by` is the crew name (`agent`) of the session that spawned it.
-function tree(list: Session[]) {
+// A handover makes one line of work out of a chain of sessions: a session that handed over sits
+// inside its successor, and what it started goes to the newest session of its chain, so a
+// coordinator and its predecessors read as one tree instead of one per generation.
+function tree(list: Session[], handoffs: HandoffRecord[]) {
+    const byId = new Map(list.map((s) => [s.id, s]));
     const byAgent = new Map(list.filter((s) => s.agent).map((s) => [s.agent, s]));
+    const next = new Map<string, string>();
+    for (const h of handoffs) if (h.fromSession && h.toSession && byId.has(h.toSession)) next.set(h.fromSession, h.toSession);
+    const newest = (s: Session): Session => {
+        let cur = s;
+        for (let i = 0; i < 50 && next.has(cur.id); i++) cur = byId.get(next.get(cur.id)!) ?? cur;
+        return cur;
+    };
     const kids = new Map<string, Session[]>();
     const roots: Session[] = [];
     for (const s of list) {
-        const parent = byAgent.get(s.by);
+        const starter = byAgent.get(s.by);
+        const after = next.get(s.id);
+        const parent = after !== undefined ? byId.get(after) : starter ? newest(starter) : undefined;
         if (parent && parent.id !== s.id) {
             const k = kids.get(parent.id) ?? [];
             k.push(s);
@@ -43,7 +57,8 @@ const recent = (a: Session, b: Session) => Number(ended(a)) - Number(ended(b)) |
 
 export function Sessions() {
     const all = st.sessions;
-    const { roots, kids } = tree(all);
+    const { roots, kids } = tree(all, st.handoffs);
+    const succ = new Map(st.handoffs.map((h) => [h.fromSession, h.toSession]));
     const anyMatch = (s: Session): boolean => matches(s) || (kids.get(s.id) ?? []).some(anyMatch);
     const shown = roots.filter(anyMatch).sort(recent).slice(0, 60);
     const active = all.filter((s) => !ended(s)).length;
@@ -62,6 +77,7 @@ export function Sessions() {
                 <span class="grow">
                     <span class="sess-title">
                         {s.role === 'coordinator' && <span class="pill coord">coordinator</span>} {s.title || '(untitled)'}
+                        {succ.has(s.id) && <span class="dim sm"> → handed over to {succ.get(s.id)}</span>}
                     </span>
                     {(s.context ?? 0) > 0 && (
                         <span class={`ctx-mini ${st.contextLimit > 0 && (s.context ?? 0) >= st.contextLimit * 0.8 ? 'hot' : ''}`} title="Tokens in its context now">
@@ -83,9 +99,35 @@ export function Sessions() {
                     </span>
                 </span>
             </button>
-            {(kids.get(s.id) ?? []).sort(recent).map((k) => Item(k, depth + 1))}
+            {Children(s, depth)}
         </div>
     );
+
+    // A session's children: the live ones, then the ended ones folded into one row (all of them
+    // under the Ended filter, or once unfolded, or when the selected session is among them).
+    const Children = (s: Session, depth: number): any => {
+        const list = (kids.get(s.id) ?? []).filter(anyMatch).sort(recent);
+        const done = list.filter((k) => ended(k) && !(kids.get(k.id) ?? []).some((x) => !ended(x)));
+        const open = ui.sessFilter === 'ended' || fold.open.includes(s.id) || done.some((k) => k.id === ui.session) || done.length <= 2;
+        const live = open ? list : list.filter((k) => !done.includes(k));
+        return (
+            <>
+                {live.map((k) => Item(k, depth + 1))}
+                {!open && (
+                    <button class="sess child fold" style={depth > 0 ? `padding-left:${16 + (depth + 1) * 14}px` : ''} onClick={() => (fold.open = [...fold.open, s.id])}>
+                        <span class="elbow" aria-hidden="true" />
+                        <span class="dim">+ {done.length} ended ({summary(done)})</span>
+                    </button>
+                )}
+                {open && done.length > 2 && fold.open.includes(s.id) && (
+                    <button class="sess child fold" style={depth > 0 ? `padding-left:${16 + (depth + 1) * 14}px` : ''} onClick={() => (fold.open = fold.open.filter((x) => x !== s.id))}>
+                        <span class="elbow" aria-hidden="true" />
+                        <span class="dim">fold the ended ones</span>
+                    </button>
+                )}
+            </>
+        );
+    };
 
     return (
         <div class="stack">
@@ -745,4 +787,13 @@ function CloudList() {
             ))}
         </div>
     );
+}
+
+// Which ended groups are unfolded (by parent session id).
+const fold = signal({ open: [] as string[] });
+
+function summary(list: Session[]): string {
+    const n = new Map<string, number>();
+    for (const s of list) n.set(s.status, (n.get(s.status) ?? 0) + 1);
+    return [...n.entries()].map(([k, v]) => `${v} ${k}`).join(', ');
 }

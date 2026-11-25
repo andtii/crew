@@ -1,7 +1,7 @@
 // Housekeeping: what the hub keeps grows with every session, task and agent, and the whole state
 // is written on every change. At start and every hour it drops what nobody needs any more:
 //   - an ended session's transcript after a day (its last 100 lines stay), the session after
-//     CREW_KEEP_DAYS (14);
+//     CREW_SESSION_KEEP_DAYS (3; its handover notes stay with the handovers);
 //   - finished tasks (done, failed, cancelled) after CREW_KEEP_DAYS, and beyond the newest 500;
 //   - agents not seen for 3 days that no live session or open task refers to, with their
 //     reminder and loose-end records.
@@ -21,8 +21,9 @@ function finished(status: string): bool {
   return status === "done" || status === "failed" || status === "cancelled";
 }
 
-export function tidy(st: Store, now: i64, keepDays: i64): Tidied {
+export function tidy(st: Store, now: i64, keepDays: i64, sessionDays: i64 = 0): Tidied {
   const keep = (keepDays > 0 ? keepDays : 14) * DAY;
+  const keepSessions = sessionDays > 0 ? sessionDays * DAY : keep;
   const out: Tidied = { sessions: 0, trimmed: 0, tasks: 0, agents: 0 };
 
   // Sessions: transcripts of ended ones cut after a day, the sessions dropped after `keep`.
@@ -33,7 +34,7 @@ export function tidy(st: Store, now: i64, keepDays: i64): Tidied {
     }
   }
   const before = st.sessions.length;
-  const kept = st.sessions.filter((s) => !(ended(s) && now - s.updated > keep));
+  const kept = st.sessions.filter((s) => !(ended(s) && now - s.updated > keepSessions));
   if (kept.length < before) {
     const ids = kept.map((s) => s.id);
     st.setSessions(kept);
