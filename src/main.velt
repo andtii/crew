@@ -114,6 +114,7 @@ Profiles on this machine (one per Claude subscription; the runner here offers th
                                   start a session (mode: bypassPermissions unless the runner has --no-bypass,
                                   then auto); you hear SESSION lines on your watch when it waits or ends
   crew sessions [--all]           running sessions (--all: ended ones too)
+  crew remove <session> ...       ended sessions off the hub (their handover notes stay)
   crew log <session> [--since n] [--follow]   its transcript (--follow: until it waits for input or ends)
   crew say <session> <text>       its next turn (resumes a session that ended)
   crew interrupt <session>        stop its current turn
@@ -304,6 +305,7 @@ function showTask(t: Task): void {
 
 type PrList = { prs: PrRow[]; syncedAt: i64; note: string; repo: string };
 type TodoAck = { open: bool };
+type Removed = { removed: string[] };
 
 
 // "17h", "3d", "25m": how long a PR has been in its status.
@@ -812,6 +814,16 @@ async function run(argv: string[]): Promise<void> {
         role: a.flag("coordinator") ? "coordinator" : "", tags: tagList(a.get("tags")), keep: a.flag("keep"),
       }));
       console.log(`${s.id} queued on ${s.runner} (mode ${s.mode}${(s.profile ?? "") !== "" ? `, profile ${s.profile ?? ""}` : ""}); it joins the crew as ${s.agent}. Its replies arrive on your watch as SESSION lines; crew log ${s.id} shows it all`);
+      return;
+    }
+    case "remove": {
+      // crew remove <session> [<session> ...]: ended sessions off the hub.
+      const ids = a.positionals.slice(1);
+      if (ids.length === 0) {
+        throw new UsageError("crew remove <session> [<session> ...]  (ended ones: crew sessions --all)");
+      }
+      const r = JSON.parse<Removed>(await call({ op: "session-remove", as: whoAmI(asFlag), ids }));
+      console.log(r.removed.length > 0 ? `removed ${r.removed.join(", ")}` : "none of those is on the hub");
       return;
     }
     case "sessions": {

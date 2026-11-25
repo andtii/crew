@@ -102,6 +102,18 @@ export function Sessions() {
                     <span class="dim sm">
                         {liveRunners.value.length} runners · {money(today)} today
                     </span>
+                    {all.length - active > 0 && (
+                        <button
+                            class="btn"
+                            title="Take every ended session (failed, exited, lost) off the hub"
+                            onClick={() => {
+                                const ids = st.sessions.filter((x) => ended(x)).map((x) => x.id);
+                                if (confirm(`Remove ${ids.length} ended session${ids.length === 1 ? '' : 's'}? Their transcripts go; handover notes stay.`)) act('session-remove', { ids }).then(refresh);
+                            }}
+                        >
+                            Clear ended ({all.length - active})
+                        </button>
+                    )}
                     <button class="btn primary" onClick={() => (ui.spawning = true)}>
                         {Icon('plus', 16)} New session
                     </button>
@@ -647,17 +659,28 @@ function Detail(cur: Session, workers: Session[]) {
                         </div>
                     )}
                     <div class="ctl-group" role="group" aria-label="Hand over">
-                        <button class="btn" title="Ask it to wind down: commit, write notes, hand over to a fresh session on another subscription" onClick={() => act('relieve', { session: cur.id })}>
-                            Relieve
-                        </button>
+                        {live && (
+                            <button class="btn" title="Ask it to wind down: commit, write notes, hand over to a fresh session on another subscription" onClick={() => act('relieve', { session: cur.id })}>
+                                Relieve
+                            </button>
+                        )}
                         <button
                             class="btn"
-                            title="Hand over for it now, from its transcript (it is at its limit, stuck or gone)"
-                            onClick={() => confirm(`Hand ${cur.id} over now, from its transcript?`) && act('relieve', { session: cur.id, force: true }).then(refresh)}
+                            title={live ? 'Hand over for it now, from its transcript (it is at its limit or stuck)' : 'Start a fresh session that carries on its work, with notes from its transcript'}
+                            onClick={() => confirm(live ? `Hand ${cur.id} over now, from its transcript?` : `Continue ${cur.id}'s work in a new session?`) && act('relieve', { session: cur.id, force: true }).then(refresh)}
                         >
-                            Hand over now
+                            {live ? 'Hand over now' : 'Continue in a new session'}
                         </button>
                     </div>
+                    {!live && (
+                        <button
+                            class="btn danger push"
+                            title="Take this ended session off the hub (its handover notes stay)"
+                            onClick={() => confirm(`Remove ${cur.id}? Its transcript goes.`) && act('session-remove', { session: cur.id }).then(() => { backToSessions(); refresh(); })}
+                        >
+                            Remove
+                        </button>
+                    )}
                     {live && (
                         <button class="btn danger push" title="End it now, mid-step" onClick={() => confirm(`Kill ${cur.id} now?`) && act('kill', { session: cur.id })}>
                             Kill session
