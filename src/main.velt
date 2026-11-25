@@ -183,7 +183,7 @@ The PR ledger (the hub remembers each open PR's verdict and pushes; needs crew h
   hub: only told).
 
 Messages and events:
-  crew send <name|all> <text>
+  crew send <to> <text> [--wake]  to a name, tag:<tag>, machine:<runner> or all (all: quiet unless --wake)
   crew inbox                      events since you last looked
   crew watch [--minutes 29]       one line per event as it happens (for a Monitor; ends with WATCH ENDED)
 `;
@@ -240,6 +240,7 @@ function parser(): ArgParser {
     .flag("allow-bypass", {})
     .flag("no-bypass", {})
     .flag("follow", {})
+    .flag("wake", {})
     .flag("all", {})
     .flag("fresh", {})
     .flag("due", {})
@@ -322,7 +323,7 @@ function eventLine(e: Event): string {
   const task = e.task > 0 ? ` #${e.task}` : "";
   switch (e.kind) {
     case "msg":
-      return `MSG from ${e.from}${e.to == null ? " (to all)" : ""}: ${e.text}`;
+      return `MSG from ${e.from}${e.to == null ? " (to all)" : (e.to ?? "").startsWith("tag:") || (e.to ?? "").startsWith("machine:") ? ` (to ${e.to ?? ""})` : ""}: ${e.text}`;
     case "task.new":
       return `NEW TASK${task} from ${e.from}: ${e.text}  (crew show ${e.task}; crew claim ${e.task})`;
     case "task.claimed":
@@ -1306,8 +1307,8 @@ async function run(argv: string[]): Promise<void> {
       }
     }
     case "send": {
-      if (a.positionals.length < 3) throw new UsageError("crew send <name|all> <text>");
-      await call({ op: "send", as: whoAmI(asFlag), to: a.positionals[1], text: rest(a, 2) });
+      if (a.positionals.length < 3) throw new UsageError("crew send <name|tag:<tag>|machine:<runner>|all> <text> [--wake]");
+      await call({ op: "send", as: whoAmI(asFlag), to: a.positionals[1], text: rest(a, 2), wake: a.flag("wake") });
       console.log("sent");
       return;
     }
@@ -1328,6 +1329,7 @@ async function run(argv: string[]): Promise<void> {
       const until = (Date.now() as i64) + minutes * 60000;
       let since = readSeq(me);
       let failures = 0;
+      const held: string[] = [];
       while ((Date.now() as i64) < until) {
         // The Stop hook reads this to tell a running watch from one that has stopped.
         writeWatch(me, true, Date.now() as i64);
@@ -1335,7 +1337,19 @@ async function run(argv: string[]): Promise<void> {
           const p = await poll(me, since, 25);
           failures = 0;
           const s = seen(since, p.events, p.last);
-          for (const e of s.events) console.log(eventLine(e));
+          // A quiet broadcast doesn't wake the session by itself: it waits for the next line that
+          // does (or the end of this watch, at most 29 minutes).
+          const loud = s.events.filter((e) => !(e.quiet ?? false));
+          for (const e of s.events) {
+            if (e.quiet ?? false) {
+              held.push(eventLine(e));
+            }
+          }
+          if (loud.length > 0) {
+            for (const l of held) console.log(l);
+            held.length = 0;
+            for (const e of loud) console.log(eventLine(e));
+          }
           if (s.since !== since) {
             since = s.since;
             writeSeq(me, since);
@@ -1349,6 +1363,7 @@ async function run(argv: string[]): Promise<void> {
       // Claude Code's Monitor allows 30 minutes at most, so the watch ends first and says so: the
       // line reaches Claude as an event, which is what gets the watch started again.
       writeWatch(me, false, Date.now() as i64);
+      for (const l of held) console.log(l);
       console.log(`WATCH ENDED after ${minutes} minute${minutes === 1 ? "" : "s"}: start \`crew watch\` again with the Monitor tool (timeout_ms 1800000) to keep hearing the crew.`);
       return;
     }

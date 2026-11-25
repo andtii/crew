@@ -40,9 +40,10 @@ export type Event = {
   at: i64;
   kind: string; // task.new | task.claimed | task.note | task.done | task.failed | task.cancelled | task.released | msg | join
   from: string;
-  to: string | null;
+  to: string | null; // an agent, a group (tag:<tag>, machine:<runner>), or null for everyone
   task: i64;
   text: string;
+  quiet?: bool; // a broadcast that waits for something else to wake a session (it doesn't wake one itself)
 };
 
 // One of a subscription's usage windows (five_hour, seven_day, ...), as Claude Code reports it
@@ -634,11 +635,23 @@ export class Store {
     return this.s.events.filter((e) => e.seq > since);
   }
 
-  send(from: string, to: string, text: string, now: i64): void {
-    if (to !== "all" && this.agent(to) == null) {
+  // A message to one agent, a group (tag:<tag>, machine:<runner>) or all. quiet: a broadcast that
+  // doesn't wake anyone by itself (it rides along with the next thing that does).
+  send(from: string, to: string, text: string, now: i64, quiet: bool = false): void {
+    if (isGroup(to)) {
+      if (groupName(to) === "") {
+        throw new CrewError(400, `${to}: name the tag or machine (tag:mac, machine:andii-alien01)`);
+      }
+      if (this.s.agents.filter((a) => a.name !== from && inGroup(a, to)).length === 0) {
+        throw new CrewError(404, `nobody in ${to} (crew who lists names, tags and machines)`);
+      }
+    } else if (to !== "all" && this.agent(to) == null) {
       throw new CrewError(404, `no agent ${to} (crew who lists them)`);
     }
     this.emit(now, "msg", from, to === "all" ? null : to, 0, text);
+    if (to === "all" && quiet) {
+      this.s.events[this.s.events.length - 1].quiet = true;
+    }
   }
 
   // The events after `since` that `name` should see: addressed to it, or broadcast (new tasks only
@@ -650,7 +663,7 @@ export class Store {
         return false;
       }
       if (e.to != null) {
-        return e.to === name;
+        return e.to === name || (a != null && isGroup(e.to ?? "") && inGroup(a, e.to ?? ""));
       }
       if (e.kind.startsWith("session.")) {
         return false;
@@ -676,4 +689,27 @@ export class Store {
   lastSeq(): i64 {
     return this.s.nextSeq - 1;
   }
+}
+
+// tag:<tag> or machine:<runner>: a message to a group of agents.
+export function isGroup(to: string): bool {
+  return to.startsWith("tag:") || to.startsWith("machine:");
+}
+
+export function groupName(to: string): string {
+  return to.slice(to.indexOf(":") + 1).trim();
+}
+
+// Whether an agent is in a group: tag:<t> by its tags; machine:<m> by the machine it runs on (a
+// runner's sessions are named <runner>-s<n>, a machine's own sessions <host>-<id>).
+export function inGroup(a: Agent, to: string): bool {
+  const g = groupName(to).toLowerCase();
+  if (g === "") {
+    return false;
+  }
+  if (to.startsWith("tag:")) {
+    return a.tags.some((t) => t.toLowerCase() === g);
+  }
+  const host = a.host.toLowerCase();
+  return a.name.toLowerCase().startsWith(`${g}-`) || host === g || host.startsWith(`${g}.`);
 }
