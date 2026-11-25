@@ -1097,7 +1097,7 @@ export function setMemory(st: Store, who: string, name: string, text: string, ap
 // "coordinator" for the coordinator), and how to keep them current.
 export function systemFor(st: Store, role: string): string {
   const parts: string[] = [];
-  const names = role === "coordinator" ? ["crew", "coordinator"] : ["crew"];
+  const names = role === "coordinator" ? ["owner", "crew", "coordinator"] : ["owner", "crew"];
   for (const n of names) {
     const m = getMemory(st, n);
     if (m != null && m.text.trim() !== "") {
@@ -1329,7 +1329,7 @@ export function spawnCloud(st: Store, by: string, text: string, task: i64, model
   st.s.cloudStarts = list.length > 100 ? list.slice(list.length - 100) : list;
   const c = st.s.nextCommand ?? 1;
   st.s.nextCommand = c + 1;
-  st.commands.push({ n: c, runner: runnerName, session: id, kind: "cloud", text: cloudBrief(id, by, task, body), dir: ownCopy(repo), mode: "", model: ownCopy(m), resume: "", profile: prof, agent: "", by });
+  st.commands.push({ n: c, runner: runnerName, session: id, kind: "cloud", text: cloudBrief(id, by, task, body, getMemory(st, "owner")?.text ?? ""), dir: ownCopy(repo), mode: "", model: ownCopy(m), resume: "", profile: prof, agent: "", by });
   st.emit(now, "cloud", by, null, task, `${id} queued: a cloud session on ${runnerName}/${prof}${m !== "" ? ` (${modelLabel(m)})` : ""}: ${title}`);
   return cs;
 }
