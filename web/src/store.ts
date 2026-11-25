@@ -359,19 +359,42 @@ export function toBottom(was: { box: boolean; page: boolean } = { box: true, pag
     });
 }
 
-// The selected session's transcript: new lines every 1.5 s while it runs.
+// The selected session's transcript: new lines every 1.5 s while it runs. One request at a time:
+// two in flight asked from the same line and both appended what came after it, so with a slow hub
+// every line (a message just sent most visibly) showed two or more times. A call while one runs
+// makes it look once more when it is done; and only lines past the last one shown are added.
+let following = false;
+let followAgain = false;
+
 export async function follow() {
+    if (following) {
+        followAgain = true;
+        return;
+    }
+    following = true;
+    try {
+        do {
+            followAgain = false;
+            await followOnce();
+        } while (followAgain);
+    } finally {
+        following = false;
+    }
+}
+
+async function followOnce() {
     const id = ui.session;
     if (!id) return;
     if (tr.id !== id) tr.$set({ id, lines: [], last: 0 });
     try {
         const s = await rpc<Session>('session', { session: id, since: tr.last });
         if (tr.id !== id) return;
-        if (s.lines.length > 0) {
+        const fresh = s.lines.filter((l) => l.n > tr.last);
+        if (fresh.length > 0) {
             const first = tr.lines.length === 0;
             const was = atBottom();
-            tr.lines = [...tr.lines, ...s.lines].slice(-400);
-            tr.last = s.lines[s.lines.length - 1].n;
+            tr.lines = [...tr.lines, ...fresh].slice(-400);
+            tr.last = fresh[fresh.length - 1].n;
             toBottom(first ? { box: true, page: true } : was);
         }
     } catch (e) {
