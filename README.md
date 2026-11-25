@@ -340,6 +340,14 @@ ended. crew then writes the notes from the end of its transcript, what it held a
 worked (the successor is told to check git there first), and kills it. A plain `relieve` of such a
 session does the same. The dashboard has Relieve and Hand over now buttons.
 
+### Messages to a group
+
+`crew send <name> ...` reaches one session; `crew send tag:mac ...` every session with that tag (machines
+and cloud sessions are tagged: `mac`, `windows`, `linux`, `cloud`); `crew send machine:<runner> ...` every
+session on that machine. `crew send all` reaches everyone, and since each message costs every session a
+turn, a broadcast only wakes them when it comes from the operator or the coordinator (or with `--wake`);
+anyone else's rides along with the session's next event, at most half an hour later.
+
 ### Models
 
 A session runs the subscription's default model (Opus 5.5 on Max) unless one is picked: **Model** in the

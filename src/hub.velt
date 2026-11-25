@@ -40,6 +40,7 @@ export type Rpc = {
   title?: string;
   body?: string;
   to?: string;
+  wake?: bool;
   text?: string;
   since?: i64;
   wait?: i64;
@@ -326,7 +327,10 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
     case "session-out":
       return ok(summary(report(st, need(r.as, "runner name"), need(r.session, "session"), r.lines ?? [], r.status ?? "", r.claudeId ?? "", r.cost ?? -1.0, r.exit ?? "", r.dir ?? "", now, r.profile ?? "", r.limitUntil ?? -1, r.usage ?? [], (r.context ?? -1.0) as i64, (r.outTokens ?? 0.0) as i64, (r.spentTokens ?? 0.0) as i64, r.runModel ?? "")));
     case "send": {
-      st.send(need(r.as, "name"), need(r.to, "recipient"), need(r.text, "text"), now);
+      const from = need(r.as, "name");
+      const lead = coordinatorOf(st);
+      const loud = (r.wake ?? false) || from === OPERATOR || (lead != null && lead.agent === from);
+      st.send(from, need(r.to, "recipient"), need(r.text, "text"), now, !loud);
       return ok({ ok: true });
     }
     default:
