@@ -1,5 +1,5 @@
 import { emptyState, Store, Session, ProfileInfo, OPERATOR } from "../src/store";
-import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory, plausibleDir, mayControlSession } from "../src/fleet";
+import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory, plausibleDir, mayControlSession, folderFor } from "../src/fleet";
 import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, usageRequestFrame, parseUsageAnswer, checkImages } from "../src/claude";
 import { readFileSync } from "velt/fs";
 import { quickUrl, tunnelArgs } from "../src/tunnel";
@@ -797,4 +797,20 @@ export function test_who_controls_a_session() {
     refused = e.status === 403;
   }
   assert(refused);
+}
+
+// A Mac folder given from Git Bash on Windows arrives under Git's install: undone for a Mac or
+// Linux runner, and a session already holding one resumes in the right place.
+export function test_git_bash_folders() {
+  assertEq(folderFor("C:/Program Files/Git/Users/andii/dev/velt/main", "darwin"), "/Users/andii/dev/velt/main");
+  assertEq(folderFor("C:\\Program Files\\Git\\home\\u\\code", "linux"), "/home/u/code");
+  assertEq(folderFor("C:/msys64/Users/a/b", "darwin"), "/Users/a/b");
+  assertEq(folderFor("C:/Program Files/Git/Users/a", "win32"), "C:/Program Files/Git/Users/a");
+  assertEq(folderFor("/Users/a/b", "darwin"), "/Users/a/b");
+  assertEq(folderFor("C:/Dev/velt", "darwin"), "C:/Dev/velt");
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/Users/andii/dev"], true, [], 0);
+  spawnSession(st, "lead", "mac", null, "C:/Program Files/Git/Users/andii/dev/velt/main", "go", "", "", "", 0);
+  assertEq(takeCommands(st, "mac")[0].dir, "/Users/andii/dev/velt/main");
+  assertEq(st.sessions[0].dir, "/Users/andii/dev/velt/main");
 }

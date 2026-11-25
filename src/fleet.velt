@@ -39,6 +39,25 @@ export function session(st: Store, id: string): Session {
   return s;
 }
 
+// A folder for a runner on `os`. Git Bash on Windows (the shell Claude Code uses there) rewrites a
+// Unix-looking argument into a Windows path under its own install: "/Users/a/velt" arrives as
+// "C:/Program Files/Git/Users/a/velt" (or ".../msys64/..."). For a Mac or Linux runner that is
+// undone; a real Windows folder is left as it is.
+export function folderFor(dir: string, os: string): string {
+  if (os === "win32") {
+    return dir;
+  }
+  const d = dir.split("\\").join("/");
+  const lower = d.toLowerCase();
+  for (const root of ["/program files/git/", "/program files (x86)/git/", "/msys64/", "/msys32/", "/git/"]) {
+    const at = lower.indexOf(root);
+    if (at === 2 && d.length > 2 && d.charAt(1) === ":") {
+      return `/${d.slice(at + root.length)}`;
+    }
+  }
+  return dir;
+}
+
 // A copy with its own buffer. The command made from a session must not take the session's string:
 // the session's dir was found overwritten (velt-lang/velt#3728) each time a command made from it
 // was handed out and dropped.
@@ -51,7 +70,7 @@ function queue(st: Store, s: Session, kind: string, text: string, resume: string
   const n = st.s.nextCommand ?? 1;
   st.s.nextCommand = n + 1;
   st.commands.push({
-    n, runner: s.runner, session: s.id, kind, text, dir: ownCopy(s.dir), mode: s.mode, model: s.model,
+    n, runner: s.runner, session: s.id, kind, text, dir: ownCopy(folderFor(s.dir, s.os)), mode: s.mode, model: s.model,
     resume, profile: s.profile ?? "", agent: s.agent, by: s.by, images, tags,
     system: kind === "start" ? systemFor(st, s.role ?? "") : "",
   });
@@ -511,7 +530,7 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
   st.s.nextSession = n + 1;
   const id = `s${n}`;
   const s: Session = {
-    id, runner: r.name, os: r.os, dir: dir.clone(), by, title: title !== "" ? title : firstLine(prompt, 80),
+    id, runner: r.name, os: r.os, dir: ownCopy(folderFor(dir, r.os)), by, title: title !== "" ? title : firstLine(prompt, 80),
     mode: m, model, profile, agent: `${r.name}-${id}`, status: "queued", claudeId: "", cost: 0.0, turns: 0,
     exit: "", created: now, updated: now, lines: [], nextLine: 1,
   };
