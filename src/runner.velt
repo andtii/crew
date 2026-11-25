@@ -13,7 +13,7 @@ import { timeout } from "velt/task";
 import { Profile, ProfileFile, readProfileFile, findProfiles, pickDefault, profileFor, describe, AuthStatus, parseAuthStatus, withAuth } from "./profiles";
 import { say } from "./log";
 import { LineIn } from "./fleet";
-import { claudeArgs, userFrame, interruptFrame, parseFrame, splitLines, resolveClaude, usageArgs, usageRequestFrame, parseUsageAnswer, UsageAnswer } from "./claude";
+import { claudeArgs, userFrame, interruptFrame, modelFrame, parseFrame, splitLines, resolveClaude, usageArgs, usageRequestFrame, parseUsageAnswer, UsageAnswer } from "./claude";
 
 // The machine's profiles are read again on every poll, so `crew profile add` on this machine, or a
 // /login, reaches the crew without restarting the runner.
@@ -65,7 +65,7 @@ function offer(o: RunnerOptions, auth: Auth): Offer {
 type Procs = shared<Mutex<Map<string, ChildProcess>>>;
 
 // A session's tokens since the last report: its context now, and output and all tokens sent since.
-type TokensIn = { context: f64; output: f64; spent: f64 };
+type TokensIn = { context: f64; output: f64; spent: f64; model?: string };
 
 export function defaultRunnerName(): string {
   const h = slug(hostname().split(".")[0]);
@@ -118,7 +118,7 @@ function clip(s: string, max: i64): string {
 async function report(me: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, profile: string = "", limitUntil: i64 = -1, usage: UsageWindow[] = [], tokens: TokensIn = { context: -1.0, output: 0.0, spent: 0.0 }): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      await call({ op: "session-out", as: me, session: id, lines, status, claudeId, cost, exit, dir, profile, limitUntil, usage, context: tokens.context, outTokens: tokens.output, spentTokens: tokens.spent });
+      await call({ op: "session-out", as: me, session: id, lines, status, claudeId, cost, exit, dir, profile, limitUntil, usage, context: tokens.context, outTokens: tokens.output, spentTokens: tokens.spent, runModel: tokens.model ?? "" });
       return;
     } catch (e) {
       if (e.message.includes("no session")) {
@@ -194,6 +194,9 @@ async function pump(me: string, log: string, id: string, child: ChildProcess, pr
       if (f.claudeId !== "") {
         claudeId = f.claudeId;
       }
+      if (f.model !== "") {
+        tokens.model = f.model;
+      }
       if (f.cost >= 0.0) {
         cost = f.cost;
       }
@@ -207,7 +210,7 @@ async function pump(me: string, log: string, id: string, child: ChildProcess, pr
         status = "idle";
       }
     }
-    if (out.length > 0 || status !== "" || claudeId !== "" || usage.length > 0 || tokens.context >= 0.0) {
+    if (out.length > 0 || status !== "" || claudeId !== "" || usage.length > 0 || tokens.context >= 0.0 || (tokens.model ?? "") !== "") {
       await report(me, id, out, status, claudeId, cost, "", "", "", limitUntil, usage, tokens);
     }
   }
@@ -552,6 +555,9 @@ async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now:
       await report(o.name, c.session, [], "working", "", -1.0, "", "");
     } else if (c.kind === "interrupt") {
       await child.write(interruptFrame(`crew-${c.n}`));
+    } else if (c.kind === "model") {
+      // The next request runs on it; same conversation.
+      await child.write(modelFrame(`crew-${c.n}`, c.text));
     } else if (c.kind === "stop") {
       try {
         await child.write(interruptFrame(`crew-${c.n}`));

@@ -2,6 +2,7 @@
 // sessions when an agent or the operator asks (`crew spawn`), and passes on what they say. Pure
 // and synchronous like the rest of the Store, so tests drive it directly.
 
+import { modelFor, modelOutUntil, familyOf, scopedFamily, modelLabel, plainModel, windowName } from "./models";
 import { ImageIn, checkImages } from "./claude";
 import { Store, Runner, Session, Command, Line, CrewError, OPERATOR, ProfileInfo, UsageWindow, Task, Agent, LoginRecord, Memory } from "./store";
 
@@ -255,6 +256,11 @@ export function applyUsage(st: Store, runnerName: string, profile: string, usage
   }
   if (usage.length > 0) {
     for (const w of usage) {
+      w.window = windowName(w.window);
+      // A model's own week filling up isn't a reason to hand over: its sessions move to the next model.
+      if (scopedFamily(w.window) !== "") {
+        continue;
+      }
       const was = (pi.usage ?? []).find((x) => x.window === w.window);
       const before = was == null || (was.resetsAt > 0 && was.resetsAt <= now) ? 0.0 : was.utilization;
       for (const t of [0.8, 0.9, 0.95]) {
@@ -282,7 +288,8 @@ export function applyUsage(st: Store, runnerName: string, profile: string, usage
   pi.usageNote = note;
   pi.usageAt = now;
   for (const w of usage) {
-    if (w.status === "rejected" && w.resetsAt > pi.limitedUntil) {
+    // A model's own week (Fable's) leaves the others: its sessions move to the next model instead.
+    if (w.status === "rejected" && w.resetsAt > pi.limitedUntil && scopedFamily(w.window) === "") {
       pi.limitedUntil = w.resetsAt;
       pi.limit = `usage limit reached (${w.window})`;
     }
@@ -526,14 +533,19 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
   if (m === "bypassPermissions" && !r.bypass) {
     throw new CrewError(403, `runner ${r.name} doesn't allow bypassPermissions (it was started with --no-bypass)`);
   }
+  const runs = modelFor(pi, model, now);
   const n = st.s.nextSession ?? 1;
   st.s.nextSession = n + 1;
   const id = `s${n}`;
   const s: Session = {
     id, runner: r.name, os: r.os, dir: ownCopy(folderFor(dir, r.os)), by, title: title !== "" ? title : firstLine(prompt, 80),
-    mode: m, model, profile, agent: `${r.name}-${id}`, status: "queued", claudeId: "", cost: 0.0, turns: 0,
+    mode: m, model: ownCopy(runs), profile, agent: `${r.name}-${id}`, status: "queued", claudeId: "", cost: 0.0, turns: 0,
     exit: "", created: now, updated: now, lines: [], nextLine: 1,
   };
+  if (runs !== model) {
+    s.wantModel = ownCopy(model);
+    addLine(s, now, "system", `runs on ${modelLabel(runs)}: the ${modelLabel(model)} week on ${profile} is used up (back to ${modelLabel(model)} when it resets)`);
+  }
   if (role !== "") {
     s.role = role;
   }
@@ -543,7 +555,7 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
     s.tags = joinTags;
   }
   if (role === "coordinator" && replacing === "") {
-    st.s.coordinator = { runner: r.name, dir: ownCopy(dir), profile: asked, prompt: ownCopy(prompt), tags: joinTags, keep };
+    st.s.coordinator = { runner: r.name, dir: ownCopy(dir), profile: asked, prompt: ownCopy(prompt), tags: joinTags, keep, model: ownCopy(model) };
   }
   if (prompt.trim() !== "") {
     addLine(s, now, "user", prompt);
@@ -795,7 +807,7 @@ export function relieve(st: Store, who: string, id: string, reason: string, forc
 }
 
 // What a runner reports: transcript lines, and the facts that changed ("" / -1 = unchanged).
-export function report(st: Store, runnerName: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, now: i64, profile: string = "", limitUntil: i64 = -1, usage: UsageWindow[] = [], context: i64 = -1, outTokens: i64 = 0, spentTokens: i64 = 0): Session {
+export function report(st: Store, runnerName: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, now: i64, profile: string = "", limitUntil: i64 = -1, usage: UsageWindow[] = [], context: i64 = -1, outTokens: i64 = 0, spentTokens: i64 = 0, runModel: string = ""): Session {
   runnerSeen(st, runnerName, now);
   const s = session(st, id);
   if (s.runner !== runnerName) {
@@ -816,6 +828,14 @@ export function report(st: Store, runnerName: string, id: string, lines: LineIn[
   }
   if (usage.length > 0 && (s.profile ?? "") !== "") {
     applyUsage(st, runnerName, s.profile ?? "", usage, now);
+  }
+  // Only a model's own week ran out: carry on with the next model on this profile.
+  const scopedOnly = usage.length > 0 && usage.filter((w) => w.status === "rejected").length > 0 && usage.filter((w) => w.status === "rejected" && scopedFamily(w.window) === "").length === 0;
+  if (limit !== "" && scopedOnly) {
+    if (s.status !== "lost" && s.status !== "failed" && s.status !== "exited") {
+      followModel(st, s, now);
+    }
+    limit = "";
   }
   if (limit !== "") {
     // Mark the profile: no new sessions go to it until the limit resets (an hour, if unknown).
@@ -841,6 +861,9 @@ export function report(st: Store, runnerName: string, id: string, lines: LineIn[
   }
   if (context >= 0) {
     s.context = context;
+  }
+  if (runModel !== "") {
+    s.runModel = ownCopy(runModel);
   }
   s.tokensOut = (s.tokensOut ?? 0) + outTokens;
   s.tokensSpent = (s.tokensSpent ?? 0) + spentTokens;
@@ -885,7 +908,7 @@ export function summary(s: Session): Session {
   return {
     id: s.id, runner: s.runner, os: s.os, dir: s.dir, by: s.by, title: s.title, mode: s.mode,
     model: s.model, profile: s.profile, agent: s.agent, status: s.status, claudeId: s.claudeId, cost: s.cost,
-    turns: s.turns, steps: s.steps ?? 0, context: s.context ?? 0, tokensOut: s.tokensOut ?? 0, tokensSpent: s.tokensSpent ?? 0, exit: s.exit, created: s.created, updated: s.updated, lines: [], nextLine: s.nextLine,
+    turns: s.turns, steps: s.steps ?? 0, context: s.context ?? 0, tokensOut: s.tokensOut ?? 0, tokensSpent: s.tokensSpent ?? 0, runModel: s.runModel ?? "", wantModel: s.wantModel ?? "", exit: s.exit, created: s.created, updated: s.updated, lines: [], nextLine: s.nextLine,
     continues: s.continues ?? "", relievedAt: s.relievedAt ?? 0, role: s.role ?? "", tags: s.tags ?? [],
   };
 }
@@ -1157,4 +1180,71 @@ export function removeSessions(st: Store, who: string, ids: string[], now: i64):
     st.setCommands(st.commands.filter((c) => !gone.includes(c.session)));
   }
   return gone;
+}
+
+// Changes the model a session runs: a live one switches for its next request (same conversation),
+// an ended one resumes on it. "" = Claude Code's default for the subscription.
+export function setSessionModel(st: Store, who: string, id: string, model: string, now: i64): Session {
+  const s = session(st, id);
+  if (!mayControlSession(st, s, who)) {
+    throw new CrewError(403, `only ${s.by} (who started it), the coordinator, a trusted member or the operator changes ${s.id}'s model`);
+  }
+  const m = model.trim();
+  if (m !== "" && !plainModel(m)) {
+    throw new CrewError(400, `not a model name: ${m} (fable, opus, sonnet, haiku or a full id)`);
+  }
+  s.wantModel = undefined;
+  switchModel(st, s, m, `by ${who}`, now);
+  return s;
+}
+
+function switchModel(st: Store, s: Session, model: string, why: string, now: i64): void {
+  s.model = ownCopy(model);
+  addLine(s, now, "system", `model: ${model !== "" ? modelLabel(model) : "the subscription's default"} (${why})`);
+  s.updated = now;
+  if (!ended(s)) {
+    queue(st, s, "model", model !== "" ? model : "default", "");
+  }
+  st.emit(now, "session.model", s.agent.clone(), s.by.clone(), 0, `${s.id} runs on ${model !== "" ? modelLabel(model) : "the default model"} (${why})`);
+}
+
+// Moves a session off a model whose own week is used up, and back once it has reset. Whether it did.
+function followModel(st: Store, s: Session, now: i64): bool {
+  const r = runner(st, s.runner);
+  const pi = r != null ? infoOf(r, s.profile ?? "") : null;
+  if (pi == null) {
+    return false;
+  }
+  const wanted = s.wantModel ?? "";
+  if (wanted !== "" && modelOutUntil(pi, familyOf(wanted), now) === 0 && familyOf(wanted) !== familyOf(s.model)) {
+    s.wantModel = undefined;
+    switchModel(st, s, wanted, `the ${modelLabel(wanted)} week has reset`, now);
+    return true;
+  }
+  const cur = s.model !== "" ? s.model : (s.runModel ?? "");
+  const until = modelOutUntil(pi, familyOf(cur), now);
+  if (until === 0) {
+    return false;
+  }
+  const next = modelFor(pi, cur, now);
+  if (familyOf(next) === familyOf(cur)) {
+    return false;
+  }
+  if (wanted === "") {
+    s.wantModel = ownCopy(s.model !== "" ? s.model : familyOf(cur));
+  }
+  switchModel(st, s, next, `the ${modelLabel(cur)} week on ${s.profile ?? ""} is used up until ${untilText(until)}`, now);
+  return true;
+}
+
+// Every live session: on a model that still has week left, and back on the one asked for once it has.
+export function followModels(st: Store, now: i64): i64 {
+  const live = st.sessions.filter((x) => !ended(x) && x.status !== "queued");
+  let n: i64 = 0;
+  for (const s of live) {
+    if (followModel(st, s, now)) {
+      n++;
+    }
+  }
+  return n;
 }

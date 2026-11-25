@@ -1,0 +1,111 @@
+// Which Claude model a session runs, and moving it to another when a model's own weekly limit runs
+// out. A subscription has a shared session and week, and some models have a week of their own
+// (Fable's; Claude Code reports it as model_scoped "Fable", in a session's stream as
+// seven_day_overage_included). When that one is used up the subscription still works for the
+// other models: the session carries on with the next one on the same profile (set_model, same
+// conversation) instead of moving to another subscription, and goes back once the week resets.
+
+import { Store, Session, ProfileInfo, OPERATOR } from "./store";
+
+// The order to fall back in. Haiku is never picked for you. (Functions, not constants: these are
+// used under the state's lock.)
+export function fallbackOrder(): string[] {
+  return ["fable", "opus", "sonnet"];
+}
+
+// What a person picks from: "" is Claude Code's default for the subscription.
+export function models(): string[] {
+  return ["fable", "opus", "sonnet", "haiku"];
+}
+
+// A model name crew passes on: letters, digits and . [ ] _ -
+export function plainModel(m: string): bool {
+  for (const ch of m.split("")) {
+    const ok = (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || (ch >= "0" && ch <= "9") || ch === "." || ch === "[" || ch === "]" || ch === "_" || ch === "-";
+    if (!ok) {
+      return false;
+    }
+  }
+  return m.length > 0 && m.length <= 64;
+}
+
+// fable, opus, sonnet or haiku for an id or alias ("claude-fable-5-2", "opus", "opus[1m]"), else "".
+export function familyOf(model: string): string {
+  const m = model.toLowerCase();
+  for (const f of models()) {
+    if (m === f || m.startsWith(`${f}[`) || m.includes(`-${f}-`) || m.startsWith(`${f}-`)) {
+      return f;
+    }
+  }
+  return "";
+}
+
+// The usage window a model has to itself, as crew names it: seven_day_fable, seven_day_opus, ...
+export function windowOf(family: string): string {
+  return `seven_day_${family}`;
+}
+
+// A window Claude Code names by its own id, in crew's name.
+export function windowName(name: string): string {
+  return name === "seven_day_overage_included" ? "seven_day_fable" : name;
+}
+
+// The model a window is about ("" = the whole subscription's).
+export function scopedFamily(window: string): string {
+  const w = windowName(window);
+  for (const f of models()) {
+    if (w === windowOf(f)) {
+      return f;
+    }
+  }
+  return "";
+}
+
+// When a model's own week on this profile is used up: when it resets (ms), else 0.
+export function modelOutUntil(pi: ProfileInfo | null, family: string, now: i64): i64 {
+  if (pi == null || family === "") {
+    return 0;
+  }
+  for (const w of pi.usage ?? []) {
+    if (w.window === windowOf(family) && (w.status === "rejected" || w.utilization >= 1.0) && (w.resetsAt === 0 || w.resetsAt > now)) {
+      return w.resetsAt > 0 ? w.resetsAt : now + 3600000;
+    }
+  }
+  return 0;
+}
+
+// The model to run for `wanted` on this profile: itself, or the first one after it in the fallback
+// order whose own week isn't used up. "" (the default) and models outside the order stay as they are.
+export function modelFor(pi: ProfileInfo | null, wanted: string, now: i64): string {
+  const fam = familyOf(wanted);
+  if (fam === "" || modelOutUntil(pi, fam, now) === 0) {
+    return wanted;
+  }
+  const order = fallbackOrder();
+  const at = order.indexOf(fam);
+  if (at < 0) {
+    return wanted;
+  }
+  for (let i = at + 1; i < order.length; i++) {
+    if (modelOutUntil(pi, order[i], now) === 0) {
+      return order[i];
+    }
+  }
+  return wanted;
+}
+
+// A display name: "claude-fable-5-2" -> "Fable 5.2", "opus" -> "Opus".
+export function modelLabel(model: string): string {
+  const fam = familyOf(model);
+  if (fam === "") {
+    return model;
+  }
+  const name = `${fam.charAt(0).toUpperCase()}${fam.slice(1)}`;
+  const m = model.toLowerCase();
+  const at = m.indexOf(`${fam}-`);
+  if (at < 0) {
+    return name;
+  }
+  const parts = m.slice(at + fam.length + 1).split("-").filter((p) => p !== "" && p.length <= 2);
+  return parts.length > 0 ? `${name} ${parts.join(".")}` : name;
+}

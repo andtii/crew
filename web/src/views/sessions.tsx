@@ -1,6 +1,6 @@
 // Sessions crew started: workers under the coordinator that started them, one open at a time.
 
-import { MODES, ended, type Session, type Line } from '../api';
+import { MODES, MODEL_CHOICES, ended, modelLabel, sessionModel, type Session, type Line } from '../api';
 import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, go, onPaste, onDrop, dropImage } from '../store';
 import { ago, osLabel, money } from '../util';
 import { Icon, Header } from '../ui';
@@ -76,6 +76,7 @@ export function Sessions() {
                             {s.runner}
                         </span>
                         {s.profile && <span>{s.profile}</span>}
+                        <span class={s.wantModel ? 'warn' : ''} title={s.wantModel ? `Asked ${modelLabel(s.wantModel)}; its week is used up` : 'Model'}>{sessionModel(s)}</span>
                         {s.cost > 0 && <span>{money(s.cost)}</span>}
                         <span>{s.status === 'working' ? `turn ${s.turns + 1}` : `${s.turns} turns`} · {s.steps ?? 0} steps</span>
                         <span>{ago(s.updated, now.value)}</span>
@@ -208,7 +209,9 @@ function SpawnOrEmpty(empty: boolean) {
                 </label>
                 <label class="field">
                     Model
-                    <input placeholder="optional" model={() => sp.model} />
+                    <select model={() => sp.model}>
+                        {MODEL_CHOICES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                    </select>
                 </label>
             </div>
             <label class="field">
@@ -520,7 +523,7 @@ function Detail(cur: Session, workers: Session[]) {
         ['Started by', cur.by],
         ['Profile', cur.profile || 'default'],
         ['Mode', cur.mode],
-        ['Model', cur.model || 'default'],
+        ['Model', `${sessionModel(cur)}${cur.wantModel ? ` (asked ${modelLabel(cur.wantModel)}: its week is used up, back when it resets)` : ''}`],
         ['Folder', cur.dir],
         ['Cost', money(cur.cost)],
         ['Work', `${cur.turns} turns · ${cur.steps ?? 0} steps`],
@@ -648,6 +651,19 @@ function Detail(cur: Session, workers: Session[]) {
                     </div>
                 )}
                 <div class="controls">
+                    <label class="ctl-model" title={live ? 'Its next request runs on this model; same conversation' : 'It resumes on this model'}>
+                        Model
+                        <select
+                            value={cur.model}
+                            onChange={(e: Event) => {
+                                const v = (e.target as HTMLSelectElement).value;
+                                if (v !== cur.model) act('session-model', { session: cur.id, model: v }).then(refresh);
+                            }}
+                        >
+                            {MODEL_CHOICES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                            {cur.model && !MODEL_CHOICES.some(([v]) => v === cur.model) && <option value={cur.model}>{modelLabel(cur.model)}</option>}
+                        </select>
+                    </label>
                     {live && (
                         <div class="ctl-group" role="group" aria-label="This turn">
                             <button class="btn" onClick={() => act('interrupt', { session: cur.id })} title="Stop the current turn; the session stays">
