@@ -1,5 +1,5 @@
 import { emptyState, Store, Session, ProfileInfo, OPERATOR } from "../src/store";
-import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory, plausibleDir, mayControlSession, folderFor } from "../src/fleet";
+import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory, plausibleDir, mayControlSession, folderFor, removeSessions } from "../src/fleet";
 import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, usageRequestFrame, parseUsageAnswer, checkImages } from "../src/claude";
 import { readFileSync } from "velt/fs";
 import { quickUrl, tunnelArgs } from "../src/tunnel";
@@ -813,4 +813,30 @@ export function test_git_bash_folders() {
   spawnSession(st, "lead", "mac", null, "C:/Program Files/Git/Users/andii/dev/velt/main", "go", "", "", "", 0);
   assertEq(takeCommands(st, "mac")[0].dir, "/Users/andii/dev/velt/main");
   assertEq(st.sessions[0].dir, "/Users/andii/dev/velt/main");
+}
+
+// Ended sessions can be removed by whoever may control them; a live one can't (stop it first).
+export function test_remove_ended_sessions() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const a = spawnSession(st, "lead", "mac", null, "", "a", "", "", "", 0);
+  const b = spawnSession(st, "lead", "mac", null, "", "b", "", "", "", 0);
+  report(st, "mac", a.id, [], "failed", "", -1.0, "no directory", "", 1);
+  report(st, "mac", b.id, [], "working", "c", -1.0, "", "", 1);
+  let live = false;
+  try {
+    removeSessions(st, "lead", [a.id, b.id], 2);
+  } catch (e) {
+    live = e.status === 409;
+  }
+  assert(live);
+  let other = false;
+  try {
+    removeSessions(st, "stranger", [a.id], 2);
+  } catch (e) {
+    other = e.status === 403;
+  }
+  assert(other);
+  assertEq(removeSessions(st, OPERATOR, [a.id, "s99"], 3).join(","), a.id);
+  assertEq(st.sessions.map((s) => s.id).join(","), b.id);
 }

@@ -1133,3 +1133,28 @@ export function plausibleDir(d: string): string {
   }
   return "";
 }
+
+// Removes ended sessions (failed, exited, lost) from the hub: their transcripts go, their handover
+// notes stay in the handover history. Whoever may control a session may remove it; a live one
+// isn't removed (stop it first). Returns the ids removed.
+export function removeSessions(st: Store, who: string, ids: string[], now: i64): string[] {
+  const gone: string[] = [];
+  for (const id of ids) {
+    const s = st.sessions.find((x) => x.id === id);
+    if (s == null) {
+      continue;
+    }
+    if (!ended(s)) {
+      throw new CrewError(409, `${s.id} is ${s.status}: stop it before removing it`);
+    }
+    if (!mayControlSession(st, s, who)) {
+      throw new CrewError(403, `only ${s.by} (who started it), the coordinator, a trusted member or the operator removes ${s.id}`);
+    }
+    gone.push(s.id.clone());
+  }
+  if (gone.length > 0) {
+    st.setSessions(st.sessions.filter((x) => !gone.includes(x.id)));
+    st.setCommands(st.commands.filter((c) => !gone.includes(c.session)));
+  }
+  return gone;
+}
