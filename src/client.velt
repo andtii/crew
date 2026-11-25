@@ -348,10 +348,44 @@ async function reachable(url: string): Promise<bool> {
   }
 }
 
+// CREW_HUB's addresses, in order: one ("host:4747", "https://crew.example.com"), or several, comma
+// separated, tried in order (the home network first, the public address when away).
+export function hubList(setting: string): string[] {
+  return setting.split(",").map((h) => h.trim()).filter((h) => h !== "").map((h) => (h.includes("://") ? h : `http://${h}`));
+}
+
+// How long a choice among several addresses holds before it is checked again.
+const PICK_MS: i64 = 300000;
+
 export async function hubUrl(fresh: bool): Promise<string> {
-  const env = setting("CREW_HUB");
-  if (env !== "") {
-    return env.includes("://") ? env : `http://${env}`;
+  const list = hubList(setting("CREW_HUB"));
+  if (list.length === 1) {
+    return list[0];
+  }
+  if (list.length > 1) {
+    // Several: the first that answers, remembered for 5 minutes (a failed call picks again).
+    const picked = `${home()}/hub-picked`;
+    if (!fresh && existsSync(picked)) {
+      try {
+        const [at, url] = readFileSync(picked).split("\n");
+        if ((Date.now() as i64) - (parseInt(at, 10) as i64) < PICK_MS && list.includes(url)) {
+          return url;
+        }
+      } catch (e) {
+        // pick again
+      }
+    }
+    for (const url of list) {
+      if (await reachable(url)) {
+        try {
+          writeFileSync(`${ensureHome()}/hub-picked`, `${Date.now()}\n${url}`);
+        } catch (e) {
+          // not remembered: checked again next time
+        }
+        return url;
+      }
+    }
+    throw new UsageError(`no crew hub answers at ${list.join(" or ")}`);
   }
   const cache = `${home()}/hub`;
   if (!fresh && existsSync(cache)) {
@@ -372,10 +406,20 @@ export async function hubUrl(fresh: bool): Promise<string> {
 }
 
 export async function call(rpc: Rpc): Promise<string> {
-  const url = await hubUrl(false);
+  let url = await hubUrl(false);
   const token = setting("CREW_TOKEN");
-  // Long polls wait up to `wait` seconds at the hub.
-  const res = await http(`${url}/rpc`, JSON.stringify(rpc), token, ((rpc.wait ?? 0) + 15) as number);
+  // Long polls wait up to `wait` seconds at the hub. With several hub addresses, a call that can't
+  // reach the remembered one picks again (home network gone: the public address) and tries once more.
+  let res: HttpReply = { status: 0, text: "" };
+  try {
+    res = await http(`${url}/rpc`, JSON.stringify(rpc), token, ((rpc.wait ?? 0) + 15) as number);
+  } catch (e) {
+    if (hubList(setting("CREW_HUB")).length < 2) {
+      throw e;
+    }
+    url = await hubUrl(true);
+    res = await http(`${url}/rpc`, JSON.stringify(rpc), token, ((rpc.wait ?? 0) + 15) as number);
+  }
   const text = res.text;
   if (res.status !== 200) {
     let msg = text;

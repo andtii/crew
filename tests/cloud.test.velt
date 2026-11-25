@@ -1,5 +1,5 @@
 import { withHooks, cloudScript, cloudLink, githubRepo } from "../src/cloud";
-import { tokenToSend, proxyIn } from "../src/client";
+import { tokenToSend, proxyIn, hubList } from "../src/client";
 
 // The hooks go in beside whatever else settings.json holds; an older crew hook is replaced, not
 // doubled.
@@ -61,4 +61,11 @@ export function test_github_repo_from_remote() {
   assertEq(githubRepo("https://gitlab.com/a/b.git"), "");
   assertEq(githubRepo("git@notgithub.com:owner/repo.git"), "");
   assertEq(githubRepo("https://notgithub.com/owner/repo"), "");
+}
+
+// CREW_HUB lists one address or several (tried in order): host:port gets http://.
+export function test_hub_list() {
+  assertEq(hubList("192.168.1.5:4747").join(" "), "http://192.168.1.5:4747");
+  assertEq(hubList("192.168.1.5:4747, https://crew.example.com").join(" "), "http://192.168.1.5:4747 https://crew.example.com");
+  assertEq(hubList("").length, 0);
 }
