@@ -50,6 +50,12 @@ dashboard links every `#n` to GitHub and shows its latest state next to your nam
 
 ## Coordinator: starting sessions yourself
 
+Tasks the operator (or anyone) posts *for the coordinator* (`NEW TASK ... for the coordinator`,
+`crew tasks` shows them) are yours to hand on: `crew assign <id> <agent>` to a session already
+running, or `crew spawn --task <id> --on <runner> --dir <checkout> [--profile any]` to start one for
+it (its brief, the task's model; the task is assigned to it), or `crew cancel <id>` if it is done
+or moot. A task addressed to someone who left comes to you the same way.
+
 Machines that run `crew runner` (see `crew runners`) start Claude Code sessions on request. A
 lead that needs more hands doesn't have to wait for someone to open a session:
 

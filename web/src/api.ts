@@ -29,6 +29,8 @@ export type Task = {
     notes: Note[];
     created: number;
     updated: number;
+    /** The model the session doing it should run ('' = the subscription's default). */
+    model?: string;
 };
 
 export type CrewEvent = {
@@ -328,4 +330,12 @@ export function modelLabel(model: string): string {
 export function sessionModel(s: Session): string {
     if (s.runModel) return modelLabel(s.runModel);
     return s.model ? modelLabel(s.model) : 'default';
+}
+
+/** A task for whoever coordinates at the time: it follows handovers. */
+export const COORDINATOR = 'coordinator';
+
+/** Who a task is for, as a person reads it. */
+export function taskFor(to: string | null | undefined): string {
+    return to === COORDINATOR ? 'the coordinator' : (to ?? '');
 }

@@ -1248,3 +1248,20 @@ export function followModels(st: Store, now: i64): i64 {
   }
   return n;
 }
+
+// Starts a session to do task #id: its brief is the task, it runs the task's model (unless one is
+// given), and the task is assigned to it. For the coordinator handing on a task, or the operator.
+export function spawnForTask(st: Store, by: string, id: i64, on: string | null, os: string | null, dir: string, mode: string, model: string, profile: string, force: bool, now: i64): Session {
+  const t = st.task(id);
+  if (t.status !== "open") {
+    throw new CrewError(409, `task #${id} is ${t.status}${t.claimedBy != null ? ` (by ${t.claimedBy})` : ""}`);
+  }
+  const lead = st.lead();
+  if (by !== t.from && by !== OPERATOR && !(lead !== "" && by === lead)) {
+    throw new CrewError(403, `only ${t.from}, the coordinator or the operator starts a session for #${id}`);
+  }
+  const brief = `${t.title}\n\n${t.body}\n\nThis is crew task #${t.id} (crew show ${t.id}): crew claim ${t.id} first, post progress with crew note ${t.id} "...", and finish with crew done ${t.id} "<result, PR link>" (or crew fail ${t.id} "<why>").`;
+  const s = spawnSession(st, by, on, os ?? t.os, dir, brief, mode, model !== "" ? model : (t.model ?? ""), `#${t.id} ${t.title}`, now, profile, force);
+  st.assign(by === t.from || by === OPERATOR ? by : lead, t.id, s.agent, now);
+  return s;
+}

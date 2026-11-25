@@ -141,7 +141,7 @@ export async function onDrop(ev: DragEvent) {
         await addImages(files);
     }
 }
-export const form = signal({ title: '', body: '', to: '', os: '', tags: '' });
+export const form = signal({ title: '', body: '', to: 'coordinator', os: '', tags: '', model: '' });
 export const msg = signal({ to: 'all', text: '' });
 // Signing a profile in again from here: the runner gets a link without opening a browser,
 // you open it (any device), sign in, and paste the code claude.ai shows.
@@ -312,11 +312,12 @@ export async function post(ev: Event) {
         title: form.title,
         body: form.body,
         to: form.to,
-        os: form.os,
-        tags: form.tags.split(',').map((t) => t.trim()).filter(Boolean),
+        os: form.to === 'coordinator' ? '' : form.os,
+        tags: form.to === 'coordinator' ? [] : form.tags.split(',').map((t) => t.trim()).filter(Boolean),
+        model: form.model,
     });
     if (ok) {
-        form.$set({ title: '', body: '', to: form.to, os: form.os, tags: form.tags });
+        form.$set({ title: '', body: '', to: form.to, os: form.os, tags: form.tags, model: form.model });
         ui.compose = false;
     }
 }

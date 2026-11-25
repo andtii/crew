@@ -29,11 +29,11 @@ export function test_tidy_keeps_what_is_live() {
   const t2 = st.post("lead", "recent done", "", null, null, [], 18 * DAY);
   st.claim("w2", t2.id, 18 * DAY);
   st.finish("w2", t2.id, "done", "ok", 18 * DAY);
+  st.touch("agent-old-but-needed", 0);
   const t3 = st.post("lead", "still open", "", "agent-old-but-needed", null, [], 0);
   // Agents: gone for days, recent, gone but named in an open task.
   st.touch("agent-gone", 0);
   st.touch("agent-recent", 19 * DAY);
-  st.touch("agent-old-but-needed", 0);
   const t = tidy(st, 20 * DAY, 14);
   assertEq(st.sessions.map((s) => s.id).join(","), `${recent.id},${live.id}`);
   assertEq(st.sessions[0].lines.length, 100);

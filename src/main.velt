@@ -49,7 +49,7 @@ Who you are (stored per directory; or --as <name> / CREW_AS):
   crew status <text>              say what you're doing
 
 Tasks:
-  crew post <title> [--body <text> | --body-file <f>] [--to <name>] [--os darwin|linux|win32] [--tags a,b]
+  crew post <title> [--body <text> | --body-file <f>] [--to <name>|coordinator] [--os darwin|linux|win32] [--tags a,b] [--model m]
   crew tasks [--all]              open and claimed tasks (--all: finished ones too)
   crew show <id>                  a task with its notes and result
   crew claim [id]                 take a task (no id: the oldest open one that matches you)
@@ -161,6 +161,7 @@ Loose ends (what you still have to follow up; the hub reminds you with REMIND li
   crew answer <id> <n | text>     answer one: an option's number, or your own words
 
 The coordinator and memory:
+  crew spawn --task <id> [...]    a session for task #id: its brief, its model; the task is assigned to it
   crew spawn ... --coordinator    start the coordinator: one at a time, joins as maintainer and
                                   github (or --tags), passes the role on when it hands over
   crew coordinator                who it is now
@@ -203,6 +204,7 @@ function parser(): ArgParser {
     .option("to", {})
     .option("os", {})
     .option("minutes", {})
+    .option("task", {})
     .option("on", {})
     .option("dir", {})
     .option("mode", {})
@@ -280,7 +282,8 @@ function stamp(ms: i64): string {
 
 function taskLine(t: Task): string {
   const where: string[] = [];
-  if (t.to != null) where.push(`to ${t.to}`);
+  if (t.to != null) where.push(t.to === "coordinator" ? "for the coordinator to hand on" : `to ${t.to}`);
+  if ((t.model ?? "") !== "") where.push(`model ${t.model ?? ""}`);
   if (t.os != null) where.push(t.os);
   if (t.tags.length > 0) where.push(`[${t.tags.join(",")}]`);
   const who = t.claimedBy != null && t.status !== "cancelled" && t.status !== "open" ? ` by ${t.claimedBy}` : "";
@@ -810,11 +813,15 @@ async function run(argv: string[]): Promise<void> {
     case "spawn": {
       const bodyFile = a.get("body-file");
       const prompt = bodyFile != null ? readFileSync(bodyFile) : rest(a, 1);
+      if (prompt.trim() === "" && a.getInt("task") == null && !a.flag("coordinator")) {
+        throw new UsageError("crew spawn <prompt> | crew spawn --task <id> (a session for that task, on its model, the task assigned to it)");
+      }
       const s = JSON.parse<Session>(await call({
         op: "spawn", as: whoAmI(asFlag), text: prompt, on: a.get("on") ?? "", os: a.get("os") ?? "",
         dir: a.get("dir") ?? "", mode: a.get("mode") ?? "", model: a.get("model") ?? "", title: a.get("title") ?? "",
         profile: a.get("profile") ?? "", force: a.flag("force"),
         role: a.flag("coordinator") ? "coordinator" : "", tags: tagList(a.get("tags")), keep: a.flag("keep"),
+        task: a.getInt("task") ?? 0,
       }));
       console.log(`${s.id} queued on ${s.runner} (mode ${s.mode}${(s.profile ?? "") !== "" ? `, profile ${s.profile ?? ""}` : ""}); it joins the crew as ${s.agent}. Its replies arrive on your watch as SESSION lines; crew log ${s.id} shows it all`);
       return;
@@ -1246,7 +1253,7 @@ async function run(argv: string[]): Promise<void> {
       const t = JSON.parse<Task>(
         await call({
           op: "post", as: whoAmI(asFlag), title, body,
-          to: a.get("to") ?? "", os: a.get("os") ?? "", tags: tagList(a.get("tags")),
+          to: a.get("to") ?? "", os: a.get("os") ?? "", tags: tagList(a.get("tags")), model: a.get("model") ?? "",
         }),
       );
       console.log(`posted #${t.id}: ${t.title}`);
