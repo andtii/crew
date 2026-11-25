@@ -68,3 +68,18 @@ export function test_orphans_go_to_the_coordinator() {
   assertEq(st.rehome(7 * MIN), 0);
   assertEq(st.task(v.id).to ?? "", w.agent);
 }
+
+// Messages to "coordinator" reach whoever coordinates; to an old coordinator's name, the new one.
+export function test_messages_follow_the_coordinator() {
+  const st = setUp();
+  st.send("mac-1", "coordinator", "heavy?", 2 * MIN);
+  assertEq(st.eventsFor("pc-s1", 0).filter((e) => e.kind === "msg").map((e) => e.text).join(","), "heavy?");
+  // pc-s1 ends and leaves; a new coordinator starts.
+  report(st, "pc", "s1", [], "exited", "", -1.0, "stopped", "", 3 * MIN);
+  st.leave("pc-s1", 3 * MIN);
+  const next = spawnSession(st, OPERATOR, "pc", null, "", "/maintain", "", "", "coordinator", 4 * MIN, "", true, "coordinator");
+  report(st, "pc", next.id, [], "working", "c2", -1.0, "", "", 4 * MIN);
+  st.send("mac-1", "pc-s1", "heavy done", 5 * MIN);
+  const got = st.eventsFor(next.agent, 0).filter((e) => e.kind === "msg").map((e) => e.text);
+  assert(got.includes("(to pc-s1, now the coordinator's) heavy done"));
+}
