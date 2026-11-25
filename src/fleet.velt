@@ -536,16 +536,31 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
   return s;
 }
 
-function mayControl(s: Session, who: string): void {
-  if (who !== s.by && who !== OPERATOR && who !== s.agent) {
-    throw new CrewError(403, `only ${s.by} (who started it) or the operator controls ${s.id}`);
+// Who may message, interrupt, stop or relieve a session: whoever started it, the session itself,
+// the operator, the coordinator, and the crew's trusted members (tagged trusted, or maintainer:
+// your own machines' sessions). A cloud session or other member controls only what it started.
+export function mayControlSession(st: Store, s: Session, who: string): bool {
+  if (who === s.by || who === OPERATOR || who === s.agent) {
+    return true;
+  }
+  const c = coordinatorOf(st);
+  if (c != null && c.agent === who) {
+    return true;
+  }
+  const a = st.s.agents.find((x) => x.name === who);
+  return a != null && (a.tags.includes("trusted") || a.tags.includes("maintainer")) && !a.tags.includes("cloud");
+}
+
+function mayControl(st: Store, s: Session, who: string): void {
+  if (!mayControlSession(st, s, who)) {
+    throw new CrewError(403, `only ${s.by} (who started it), the coordinator, a maintainer or the operator controls ${s.id}`);
   }
 }
 
 // Says `text` to a session: the next turn, or a resumed session when it had ended.
 export function say(st: Store, who: string, id: string, text: string, now: i64, images: ImageIn[] = []): Session {
   const s = session(st, id);
-  mayControl(s, who);
+  mayControl(st, s, who);
   if (text.trim() === "" && images.length === 0) {
     throw new CrewError(400, "nothing to say");
   }
@@ -575,7 +590,7 @@ export function say(st: Store, who: string, id: string, text: string, now: i64, 
 
 export function interrupt(st: Store, who: string, id: string, now: i64): Session {
   const s = session(st, id);
-  mayControl(s, who);
+  mayControl(st, s, who);
   if (!ended(s)) {
     queue(st, s, "interrupt", "", "");
     addLine(s, now, "system", `interrupted by ${who}`);
@@ -585,7 +600,7 @@ export function interrupt(st: Store, who: string, id: string, now: i64): Session
 
 export function stop(st: Store, who: string, id: string, now: i64): Session {
   const s = session(st, id);
-  mayControl(s, who);
+  mayControl(st, s, who);
   if (ended(s)) {
     return s;
   }
@@ -606,7 +621,7 @@ export function stop(st: Store, who: string, id: string, now: i64): Session {
 // Ends a session at once: its process tree is killed, its turn is lost (it can still be resumed).
 export function kill(st: Store, who: string, id: string, now: i64): Session {
   const s = session(st, id);
-  mayControl(s, who);
+  mayControl(st, s, who);
   if (ended(s)) {
     return s;
   }
@@ -741,8 +756,8 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
 // transcript, and kills it.
 export function relieve(st: Store, who: string, id: string, reason: string, force: bool, asked: string, now: i64): Session {
   const s = session(st, id);
-  if (who !== OPERATOR && who !== s.by && who !== s.agent) {
-    throw new CrewError(403, `only ${s.by} (who started it) or the operator relieves ${s.id}`);
+  if (!mayControlSession(st, s, who)) {
+    throw new CrewError(403, `only ${s.by} (who started it), the coordinator, a maintainer or the operator relieves ${s.id}`);
   }
   const r = runner(st, s.runner);
   const pi = r != null ? (r.profileInfo ?? []).find((p) => p.name === (s.profile ?? "")) ?? null : null;
