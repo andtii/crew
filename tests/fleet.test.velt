@@ -1,5 +1,5 @@
 import { emptyState, Store, Session, ProfileInfo, OPERATOR } from "../src/store";
-import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory, plausibleDir } from "../src/fleet";
+import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory, plausibleDir, mayControlSession } from "../src/fleet";
 import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, usageRequestFrame, parseUsageAnswer, checkImages } from "../src/claude";
 import { readFileSync } from "velt/fs";
 import { quickUrl, tunnelArgs } from "../src/tunnel";
@@ -770,4 +770,31 @@ export function test_lost_start_is_repaired() {
   assertEq(st.sessions[1].status, "queued");
   const again = takeCommands(st, "mac");
   assertEq(`${again.length}:${again[0].session}:${again[0].kind}:${again[0].text}`, `1:${b.id}:start:second job`);
+}
+
+// Who controls a session: its starter, itself, the operator, the coordinator, and trusted members
+// tagged maintainer (not cloud ones); anyone else is refused.
+export function test_who_controls_a_session() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const c = spawnSession(st, OPERATOR, "mac", null, "", "/maintain", "", "", "", 0, "", false, "coordinator");
+  const w = spawnSession(st, "someone", "mac", null, "", "work", "", "", "", 0);
+  st.join("mac-me", "Mac.lan", "darwin", ["mac", "maintainer"], "", 0);
+  st.join("cloud-1", "vm", "linux", ["cloud", "maintainer"], "", 0);
+  st.join("mac-other", "Mac.lan", "darwin", ["mac"], "", 0);
+  st.join("mac-trusted", "Mac.lan", "darwin", ["mac", "trusted"], "", 0);
+  assert(mayControlSession(st, w, "someone"));
+  assert(mayControlSession(st, w, c.agent));
+  assert(mayControlSession(st, w, "mac-me"));
+  assert(!mayControlSession(st, w, "cloud-1"));
+  assert(!mayControlSession(st, w, "mac-other"));
+  assert(mayControlSession(st, w, "mac-trusted"));
+  say(st, "mac-me", w.id, "go on", 1);
+  let refused = false;
+  try {
+    stop(st, "mac-other", w.id, 2);
+  } catch (e) {
+    refused = e.status === 403;
+  }
+  assert(refused);
 }

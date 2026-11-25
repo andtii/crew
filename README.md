@@ -181,7 +181,9 @@ crew kill s1                                   # now: its whole process tree
   command). A runner started with `--no-bypass` (or `CREW_NO_BYPASS=1`) refuses
   `bypassPermissions` and runs `auto` by default. Anyone with `CREW_TOKEN` can start sessions
   that run commands on your runners, so keep the token as safe as an SSH key.
-- Only the spawner and the operator can say, interrupt or stop a session. Sessions and their
+- The spawner, the session itself, the coordinator, members tagged `trusted` (or `maintainer`;
+  not cloud ones) and the operator can say, interrupt, stop or relieve a session. Tag your own
+  machines `trusted` (`CREW_TAGS=mac,trusted`) to control every session from them. Sessions and their
   last 400 transcript lines are kept in the hub state; a runner that restarts reports its
   sessions lost, and `crew say` resumes them (`claude --resume`).
 - The dashboard has a Sessions panel: start a session on a runner (and profile), follow its
