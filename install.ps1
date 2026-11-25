@@ -46,7 +46,25 @@ New-Item -ItemType Directory -Force $bin | Out-Null
 $exePath = Join-Path $bin "crew.exe"
 if (Test-Path $exePath) { Rename-Item $exePath (".crew.exe.old-" + [guid]::NewGuid().ToString("N")) }
 Copy-Item (Join-Path $repo "target\velt\crew.exe") $exePath
+# The hub and runner run under `crew supervise` (updates from the dashboard, rolled back by
+# themselves when bad), from a copy only this script replaces: a bad release can't break it.
+$supervisor = Join-Path $bin "crew-supervisor.exe"
+if (Test-Path $supervisor) { Rename-Item $supervisor (".crew.exe.old-" + [guid]::NewGuid().ToString("N")) }
+Copy-Item (Join-Path $repo "target\velt\crew.exe") $supervisor
 Get-ChildItem $bin -Filter ".crew.exe.old-*" -Force | Remove-Item -Force -ErrorAction SilentlyContinue
+# An install from source is what runs now: the hub and runner start from it, not from an update.
+Remove-Item (Join-Path $HOME ".crew\update-hub.json"), (Join-Path $HOME ".crew\update-runner.json") -Force -ErrorAction SilentlyContinue
+
+# Ends a crew hub or runner however it was started: its supervisor first (or it starts it again),
+# then the process itself (stopping the task ends the supervisor, not what it started).
+function Stop-CrewProcess($role) {
+    Get-CimInstance Win32_Process -Filter "Name = 'crew-supervisor.exe'" |
+        Where-Object { $_.CommandLine -match "supervise\s+$role(\s|$)" } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Get-CimInstance Win32_Process -Filter "Name = 'crew.exe'" |
+        Where-Object { $_.CommandLine -match "`"?crew(\.exe)?`"?\s+$role(\s|$)" } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if (($userPath -split ";") -notcontains $bin) {
     [Environment]::SetEnvironmentVariable("Path", "$userPath;$bin", "User")
@@ -137,15 +155,15 @@ if ($RunHub) {
     # (a PowerShell wrapper could take minutes to start crew on a busy machine). The hub writes
     # ~/.crew/hub.log itself (--log).
     $hubArgs += " --log `"$log`""
+    # crew supervise runs the hub (from ~/.crew/versions/<tag> after an update from the dashboard)
+    # and goes back to the version before by itself when a new one fails.
     $action = New-ScheduledTaskAction -Execute "conhost.exe" `
-        -Argument "--headless `"$(Join-Path $bin 'crew.exe')`" $hubArgs"
+        -Argument "--headless `"$supervisor`" supervise $hubArgs"
     $old = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($old -and $old.State -eq "Running") { Stop-ScheduledTask -TaskName $taskName }
-    # Stopping the task ends its PowerShell, not the crew.exe it started; a hub left running (or
+    # Stopping the task ends its supervisor, not the crew.exe it started; a hub left running (or
     # one started by hand) keeps the port, and the new one would fail to bind.
-    Get-CimInstance Win32_Process -Filter "Name = 'crew.exe'" |
-        Where-Object { $_.CommandLine -match '"?crew(\.exe)?"?\s+hub(\s|$)' } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Stop-CrewProcess "hub"
     Start-Sleep 1
     if (Test-Path $log) { Move-Item $log "$log.1" -Force }   # each install starts a fresh log
     Register-CrewTask $taskName $action
@@ -162,12 +180,10 @@ if ($RunRunner) {
     $runnerArgs = "runner --log `"$log`""
     if ($NoBypass) { $runnerArgs += " --no-bypass" }
     $action = New-ScheduledTaskAction -Execute "conhost.exe" `
-        -Argument "--headless `"$(Join-Path $bin 'crew.exe')`" $runnerArgs" -WorkingDirectory $HOME
+        -Argument "--headless `"$supervisor`" supervise $runnerArgs" -WorkingDirectory $HOME
     $old = Get-ScheduledTask -TaskName $runnerTask -ErrorAction SilentlyContinue
     if ($old -and $old.State -eq "Running") { Stop-ScheduledTask -TaskName $runnerTask }
-    Get-CimInstance Win32_Process -Filter "Name = 'crew.exe'" |
-        Where-Object { $_.CommandLine -match '"?crew(\.exe)?"?\s+runner(\s|$)' } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Stop-CrewProcess "runner"
     Register-CrewTask $runnerTask $action
     $where = if ($Roots -ne "") { $Roots } else { $HOME }
     Write-Host "runner registered as scheduled task '$runnerTask' (log: $log); sessions may start in: $where"

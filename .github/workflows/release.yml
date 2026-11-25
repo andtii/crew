@@ -44,6 +44,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # A release's binaries must say the version of its tag: the dashboard's updates show and
+      # check what `crew version` reports.
+      - name: Tag matches the version
+        shell: bash
+        env:
+          VERSION_INPUT: ${{ github.event.inputs.version }}
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then want="${GITHUB_REF_NAME#v}"; else want="${VERSION_INPUT#v}"; fi
+          [ -z "$want" ] && { echo "a build without a version: skipped"; exit 0; }
+          code=$(sed -nE 's/^export const VERSION = "([^"]+)";/\1/p' src/version.velt)
+          pkg=$(sed -nE 's/^  version: "([^"]+)",/\1/p' package.velt)
+          echo "tag $want, src/version.velt $code, package.velt $pkg"
+          [ "$code" = "$want" ] && [ "$pkg" = "$want" ] || { echo "::error::bump src/version.velt and package.velt to $want before releasing it"; exit 1; }
+
       - name: Install Velt (Unix)
         if: runner.os != 'Windows'
         run: |

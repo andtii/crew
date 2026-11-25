@@ -4,6 +4,7 @@ import type { Runner, ProfileRow, UsageWindow } from '../api';
 import { st, ui, msg, lg, now, agents, agentTasks, liveRunners, checking, send, signIn, sendCode, expiresSoon, checkUsage, go } from '../store';
 import { ago, liveness, LIVENESS_TEXT, refsIn, osLabel, gb, windowLabel, usagePct } from '../util';
 import { Icon, Ref, Meter, Card, Header } from '../ui';
+import { Updates, RunnerUpdate } from './updates';
 
 export function Fleet() {
     const list = [...agents.value].sort((a, b) => b.lastSeen - a.lastSeen);
@@ -151,6 +152,8 @@ export function Fleet() {
                     st.profiles.length === 0 ? <div class="empty-row">No profiles reported yet.</div> : <div>{st.profiles.map(ProfileBox)}</div>,
                 )}
             </div>
+
+            {Updates()}
         </div>
     );
 }
@@ -200,6 +203,7 @@ function RunnerBox(r: Runner) {
                 {r.roots.length > 0 && <span class="mono">{r.roots.join(', ')}</span>}
                 {r.bypass && <span>bypass by default</span>}
             </div>
+            {RunnerUpdate(r)}
         </div>
     );
 }

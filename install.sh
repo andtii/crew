@@ -33,6 +33,11 @@ mkdir -p ~/.crew/bin ~/.local/bin
 # A new file and a rename: overwriting a running binary in place gets processes killed on macOS.
 cp "$repo/target/velt/crew" ~/.crew/bin/crew.new && mv -f ~/.crew/bin/crew.new ~/.crew/bin/crew
 ln -sf ~/.crew/bin/crew ~/.local/bin/crew
+# The hub and runner run under `crew supervise` (updates from the dashboard, rolled back by
+# themselves when bad), from a copy only this script replaces: a bad release can't break it.
+cp "$repo/target/velt/crew" ~/.crew/bin/crew-supervisor.new && mv -f ~/.crew/bin/crew-supervisor.new ~/.crew/bin/crew-supervisor
+# An install from source is what runs now: the hub and runner start from it, not from an update.
+rm -f ~/.crew/update-hub.json ~/.crew/update-runner.json
 
 # Settings every crew command reads (hooks and Claude's shells don't see your shell profile).
 touch ~/.crew/env
@@ -100,7 +105,7 @@ if [ -n "$run_hub" ]; then
   echo "building the dashboard (npm run build in web)..."
   (cd "$repo/web" && npm ci --no-audit --no-fund && npm run build)
   hub_data=${hub_data:-$HOME/.crew/hub-state.json}
-  args=(hub --data "$hub_data" --web "$repo/web/dist")
+  args=(supervise hub --data "$hub_data" --web "$repo/web/dist" --log "$HOME/.crew/hub.log")
   [ -n "$gh_repo" ] && args+=(--repo "$gh_repo")
   log=$HOME/.crew/hub.log
   if [ "$(uname)" = Darwin ]; then
@@ -109,7 +114,7 @@ if [ -n "$run_hub" ]; then
     { echo '<?xml version="1.0" encoding="UTF-8"?>'
       echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
       echo '<plist version="1.0"><dict><key>Label</key><string>dev.crew.hub</string><key>ProgramArguments</key><array>'
-      echo "<string>$HOME/.crew/bin/crew</string>"; for a in "${args[@]}"; do echo "<string>$a</string>"; done
+      echo "<string>$HOME/.crew/bin/crew-supervisor</string>"; for a in "${args[@]}"; do echo "<string>$a</string>"; done
       echo "</array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/>"
       echo "<key>StandardOutPath</key><string>$log</string><key>StandardErrorPath</key><string>$log</string></dict></plist>"
     } > "$plist"
@@ -119,8 +124,8 @@ if [ -n "$run_hub" ]; then
   else
     mkdir -p ~/.config/systemd/user
     { echo "[Unit]"; echo "Description=crew hub"; echo; echo "[Service]"
-      printf 'ExecStart=%s' "$HOME/.crew/bin/crew"; for a in "${args[@]}"; do printf ' "%s"' "$a"; done; echo
-      echo "Restart=on-failure"; echo "StandardOutput=append:$log"; echo "StandardError=append:$log"
+      printf 'ExecStart=%s' "$HOME/.crew/bin/crew-supervisor"; for a in "${args[@]}"; do printf ' "%s"' "$a"; done; echo
+      echo "Restart=always"; echo "RestartSec=5"; echo "StandardOutput=append:$log"; echo "StandardError=append:$log"
       echo; echo "[Install]"; echo "WantedBy=default.target"
     } > ~/.config/systemd/user/crew-hub.service
     systemctl --user daemon-reload
@@ -135,7 +140,7 @@ if [ -n "$run_hub" ]; then
 fi
 
 if [ -n "$run_runner" ]; then
-  args=(runner)
+  args=(supervise runner --log "$HOME/.crew/runner.log")
   [ -n "$no_bypass" ] && args+=(--no-bypass)
   log=$HOME/.crew/runner.log
   if [ "$(uname)" = Darwin ]; then
@@ -144,7 +149,7 @@ if [ -n "$run_runner" ]; then
     { echo '<?xml version="1.0" encoding="UTF-8"?>'
       echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
       echo '<plist version="1.0"><dict><key>Label</key><string>dev.crew.runner</string><key>ProgramArguments</key><array>'
-      echo "<string>$HOME/.crew/bin/crew</string>"; for a in "${args[@]}"; do echo "<string>$a</string>"; done
+      echo "<string>$HOME/.crew/bin/crew-supervisor</string>"; for a in "${args[@]}"; do echo "<string>$a</string>"; done
       echo "</array><key>WorkingDirectory</key><string>$HOME</string>"
       # Sessions run your tools (node, git, gh): give them the PATH you have now.
       echo "<key>EnvironmentVariables</key><dict><key>PATH</key><string>$PATH</string></dict>"
@@ -157,7 +162,7 @@ if [ -n "$run_runner" ]; then
   else
     mkdir -p ~/.config/systemd/user
     { echo "[Unit]"; echo "Description=crew runner"; echo; echo "[Service]"
-      printf 'ExecStart=%s' "$HOME/.crew/bin/crew"; for a in "${args[@]}"; do printf ' "%s"' "$a"; done; echo
+      printf 'ExecStart=%s' "$HOME/.crew/bin/crew-supervisor"; for a in "${args[@]}"; do printf ' "%s"' "$a"; done; echo
       echo "WorkingDirectory=$HOME"; echo "Environment=\"PATH=$PATH\""
       echo "Restart=always"; echo "RestartSec=5"; echo "StandardOutput=append:$log"; echo "StandardError=append:$log"
       echo; echo "[Install]"; echo "WantedBy=default.target"

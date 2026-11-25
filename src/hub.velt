@@ -23,6 +23,7 @@ import { ask, answer, getQuestion, decideDue, escalate } from "./questions";
 import { todosFor, todoDone, remind } from "./todos";
 import { tidy, tidiedText } from "./housekeeping";
 import { keepCoordinator } from "./keeper";
+import { hubInfo, queueRunnerUpdates, runnerUpdateReport, hubSelfOf, ownWeb, ownCommandFile, pickRelease, updateHub, rollbackHub, probation, releaseLoop, newestBackup, updateBusy, HubCtx } from "./hubupdate";
 
 export { say } from "./log";
 
@@ -84,6 +85,10 @@ export type Rpc = {
   spentTokens?: f64;
   runModel?: string;
   choice?: i64;
+  // runner-join: the crew it runs (updates)
+  version?: string;
+  build?: string;
+  supervised?: bool;
 };
 
 type Reply = { status: number; body: string };
@@ -213,6 +218,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
         prsSyncedAt: st.s.prsSyncedAt ?? 0,
         prsSyncNote: st.s.prsSyncNote ?? "",
         publicUrl: st.publicUrl,
+        hub: hubInfo(st),
       });
     }
     case "runners":
@@ -301,8 +307,29 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       applyUsage(st, need(r.as, "runner name"), need(r.profile, "profile"), r.usage ?? [], now, r.plan ?? "", r.text ?? "");
       return ok({ ok: true });
     }
-    case "runner-join":
-      return ok(runnerJoin(st, need(r.as, "runner name"), r.host ?? "", r.os ?? "", r.roots ?? [], r.bypass ?? false, r.ids ?? [], now, r.profiles ?? [], r.profileInfo ?? []));
+    case "runner-join": {
+      const rn = runnerJoin(st, need(r.as, "runner name"), r.host ?? "", r.os ?? "", r.roots ?? [], r.bypass ?? false, r.ids ?? [], now, r.profiles ?? [], r.profileInfo ?? []);
+      // An older runner says nothing of its version: it stays unknown.
+      if (r.version != null) {
+        rn.version = fresh(r.version ?? "");
+        rn.build = fresh(r.build ?? "");
+        rn.supervised = r.supervised ?? false;
+      }
+      return ok(rn);
+    }
+    // Updates (hubupdate.velt); update-hub and update-rollback are answered before the lock.
+    case "update-info":
+      return ok(hubInfo(st));
+    case "update-check":
+      st.s.releasesWanted = true;
+      return ok({ ok: true });
+    case "update-runner": {
+      const names = queueRunnerUpdates(st, fresh(r.on ?? "all"), r.force ?? false, fresh(need(r.as, "name")), now);
+      return ok({ runners: names, version: st.hubSelf.dist });
+    }
+    case "runner-update":
+      runnerUpdateReport(st, need(r.as, "runner name"), fresh(r.text ?? ""), now);
+      return ok({ ok: true });
     case "spawn":
       if ((r.task ?? 0) > 0) {
         return ok(summary(spawnForTask(st, need(r.as, "name"), r.task ?? 0, orNull(r.on), orNull(r.os), r.dir ?? "", r.mode ?? "", r.model ?? "", r.profile ?? "", r.force ?? false, now)));
@@ -411,6 +438,17 @@ function loadPrev(path: string, logPath: string, why: string): State {
     say(logPath, `state taken from ${prev} (${why})`);
     return st;
   } catch (e) {
+    // The last backup an update made, before anything is lost.
+    const backup = newestBackup();
+    if (backup !== "") {
+      try {
+        const st = readState(backup);
+        say(logPath, `state taken from the update backup ${backup} (${why}; ${prev}: ${e.message})`);
+        return st;
+      } catch (e2) {
+        // nothing usable there either
+      }
+    }
     say(logPath, `no usable state (${why}; ${prev}: ${e.message}): starting empty`);
     return emptyState();
   }
@@ -537,7 +575,7 @@ async function download(req: Request, name: string, serve: ServeOptions): Promis
   return new Response(`no ${name} on this hub: build it (velt build --release --target <triple>) into its --dist directory\n`, { status: 404 });
 }
 
-export async function startHub(port: number, dataPath: string, token: string, ghSecret: string, repo: string, webRoot: string, logPath: string, tunnel: TunnelOptions = { mode: "", publicUrl: "" }, files: ServeOptions = { self: "", dist: "", commandFile: "" }): Promise<HttpServer> {
+export async function startHub(port: number, dataPath: string, token: string, ghSecret: string, repo: string, webRootGiven: string, logPath: string, tunnel: TunnelOptions = { mode: "", publicUrl: "" }, filesGiven: ServeOptions = { self: "", dist: "", commandFile: "" }): Promise<HttpServer> {
   if (tunnel.mode !== "" && token === "") {
     throw new CrewError(400, "--tunnel puts the hub on the internet: set CREW_TOKEN first (crew can then start sessions on your machines)");
   }
@@ -557,6 +595,15 @@ export async function startHub(port: number, dataPath: string, token: string, gh
   if (!isNaN(limit) && limit >= 0) {
     initial.contextLimit = limit as i64;
   }
+  // Which crew this is, and the dashboard and /crew command that came with it (an update's
+  // versions/<tag>/web/dist), else the ones crew hub was given.
+  initial.hubSelf = hubSelfOf(filesGiven.self, filesGiven.dist);
+  const webRoot = ownWeb(filesGiven.self, webRootGiven);
+  const files: ServeOptions = { self: filesGiven.self, dist: filesGiven.dist, commandFile: ownCommandFile(filesGiven.self, filesGiven.commandFile) };
+  // A trial run of a new build (hubupdate.velt's trialHub): only serve, touch nothing outside.
+  const trial = setting("CREW_TRIAL") === "1";
+  const releaseRepo = setting("CREW_RELEASE_REPO") !== "" ? setting("CREW_RELEASE_REPO") : repo;
+  const ctx: HubCtx = { repo: releaseRepo, dataPath, port: port as i64, log: logPath, self: files.self, dist: files.dist };
   const store = shared(new Mutex<Store>(initial));
   // Bodies up to 24 MB: a message with pasted images (each at most 5 MB as base64).
   const server = await serve({ port, host: "0.0.0.0", maxBodySize: 25165824 }, async (req: Request): Promise<Response> => {
@@ -639,6 +686,45 @@ export async function startHub(port: number, dataPath: string, token: string, gh
       r = JSON.parse<Rpc>(await req.text());
     } catch (e) {
       return new Response(JSON.stringify({ error: `bad request: ${e.message}` }), { status: 400 });
+    }
+    if (r.op === "update-hub" || r.op === "update-rollback") {
+      // Runs outside the lock (downloads, a trial hub) and ends with this hub exiting into the
+      // new version; the answer says it started, the dashboard follows its phases.
+      const by = fresh(r.as ?? "");
+      const back = r.op === "update-rollback";
+      const want = fresh(r.text ?? "");
+      const start: string = store.with((s) => {
+        if (back) {
+          if (!s.hubSelf.supervised) {
+            return "!this hub doesn't run under crew supervise: nothing can take it back";
+          }
+          if (updateBusy(s, nowMs())) {
+            return "!an update is going on";
+          }
+          return s.hubSelf.previous === "" ? "!no version to go back to" : fresh(s.hubSelf.previous);
+        }
+        try {
+          return fresh(pickRelease(s, want, nowMs()));
+        } catch (e) {
+          return `!${e.message}`;
+        }
+      });
+      if (start.startsWith("!")) {
+        return jsonResponse(JSON.stringify({ error: start.slice(1) }), 409);
+      }
+      if (r.op === "update-rollback") {
+        spawn(rollbackHub(store.clone(), ctx, by));
+      } else {
+        if (ctx.repo === "") {
+          return jsonResponse(`{"error":"no repository to update from: CREW_RELEASE_REPO=owner/name in ~/.crew/env on the hub, or crew hub --repo"}`, 409);
+        }
+        store.with((s) => {
+          s.s.update = { phase: "downloading", tag: start, text: `hub update to ${start}: starting`, at: nowMs(), by: fresh(by) };
+          s.dirty = true;
+        });
+        spawn(updateHub(store.clone(), ctx, start, by));
+      }
+      return jsonResponse(JSON.stringify({ started: true, tag: start }), 200);
     }
     if (r.op === "alert-test") {
       // A test message through the configured webhooks, to see that they arrive.
@@ -738,12 +824,17 @@ export async function startHub(port: number, dataPath: string, token: string, gh
     return jsonResponse(reply.body, reply.status);
   });
   spawn(saver(store.clone(), dataPath, logPath));
+  if (trial) {
+    return server;
+  }
   spawn(watchdog(store.clone(), logPath));
   spawn(prLoop(store.clone(), repo, logPath));
   if (tunnel.mode !== "") {
     spawn(runTunnel(tunnel.mode, server.port, tunnel.publicUrl, store.clone(), logPath));
   }
   spawn(answerDiscovery(server.port, logPath));
+  spawn(releaseLoop(store.clone(), ctx.repo, logPath));
+  spawn(probation(store.clone(), ctx));
   return server;
 }
 
@@ -914,6 +1005,10 @@ async function watchdog(store: shared<Mutex<Store>>, logPath: string): Promise<v
 
 // Replies "crew <port>" to every "crew?" datagram, so clients find the hub without configuration.
 async function answerDiscovery(port: number, logPath: string): Promise<void> {
+  // A second hub on a network that has one (a test): clients must not find it.
+  if (setting("CREW_NO_DISCOVERY") === "1") {
+    return;
+  }
   try {
     const sock = await bindUdp(`0.0.0.0:${DISCOVERY_PORT}`);
     while (true) {

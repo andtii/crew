@@ -114,6 +114,11 @@ export type Runner = {
   machine?: MachineStats;
   profiles?: string[]; // the Claude Code profiles (subscriptions) it can start sessions under
   lastSeen: i64;
+  version?: string; // the crew it runs (missing: older than updates from the dashboard)
+  build?: string; // its versions/<name> ("" = the installed binary)
+  supervised?: bool; // under crew supervise: it can update itself and roll back
+  update?: string; // how its update goes ("" = none asked)
+  updateAt?: i64;
 };
 
 // One line of a session's transcript, as the runner condensed it from Claude's stream-json.
@@ -305,7 +310,24 @@ export type State = {
   // Since when crew comments carry the <!-- crew --> marker (the hub's first start with it):
   // older comments can't be told apart, so they count as answered.
   prsMarkerSince?: i64;
+
+  // Updating the hub from a GitHub release (hubupdate.velt).
+  update?: UpdateInfo; // the update going on, or how the last one ended
+  updates?: UpdateRecord[]; // what was installed and how it went (newest last)
+  releases?: ReleaseInfo[]; // the repository's releases, newest first
+  releasesAt?: i64; // when they were last read
+  releasesNote?: string; // why the last read failed ("" = fine)
+  releasesWanted?: bool; // crew update check / the dashboard asked for a read now
 };
+
+// phase: "" | downloading | checking | testing | restarting | done | failed | rolled-back
+export type UpdateInfo = { phase: string; tag: string; text: string; at: i64; by: string };
+// outcome: installed | failed | rolled-back | rollback
+export type UpdateRecord = { at: i64; from: string; to: string; outcome: string; text: string; by: string };
+export type ReleaseInfo = { tag: string; name: string; publishedAt: string; prerelease: bool; latest: bool };
+// version: VERSION; build: the versions/<name> it runs ("" = the installed binary); previous: what
+// a rollback goes back to; dist: the release the hub hands out at /dl/ ("" = none known).
+export type HubSelf = { version: string; build: string; supervised: bool; previous: string; dist: string };
 
 export class CrewError extends Error {
   status: number;
@@ -379,6 +401,8 @@ export class Store {
   polls: i64 = 0;
   /// Changed since the last save.
   dirty: bool = false;
+  /// Which crew the hub runs (hubupdate.velt): set at start, shown on the dashboard.
+  hubSelf: HubSelf = { version: "", build: "", supervised: false, previous: "", dist: "" };
 
   constructor(s: State) {
     this.s = s;

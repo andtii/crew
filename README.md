@@ -402,6 +402,58 @@ For a hub, runner and coordinator that keep going while nobody is at the machine
    - Windows Update will still restart the machine; that's what step 1 is for. To be safe for a
      trip, *Pause updates* (Settings, Windows Update) covers up to five weeks.
    - The tunnel runs inside the hub (cloudflared is its child), so it comes back with the hub.
+5. **Updates while you're away.** Fixes ship as GitHub releases and are installed from the
+   dashboard (next section). A bad one puts itself back.
+
+## Updates from the dashboard
+
+Fixes reach the hub and the machines as GitHub releases, installed from the dashboard (Fleet >
+Updates) or with `crew update`, with no one at the machine and with no way to lose the crew to a
+bad build:
+
+1. **Release.** Bump `src/version.velt` and `package.velt`, merge, then
+   `git tag v0.3.2 && git push origin v0.3.2`. The release workflow refuses a tag that doesn't
+   match the version, builds every platform and publishes the binaries, the dashboard and
+   `SHA256SUMS`.
+2. **The hub.** *Check for releases* (the hub also looks every 6 hours through `gh`, which works
+   for private repositories; the repository is `CREW_RELEASE_REPO`, else `--repo`), then *Install
+   on the hub*. The hub:
+   - downloads the release into `~/.crew/releases/<tag>` and checks every file against `SHA256SUMS`;
+   - runs the new build (`crew version`), then runs it as a hub on a spare port (port + 100), cut off
+     from everything (its own home, no tunnel, alerts, discovery or GitHub), over a copy of the
+     state. It has to load the state and answer with the same tasks and sessions;
+   - backs the state up (`~/.crew/backups`, the newest 10), stages the new version and restarts
+     into it (the dashboard reconnects within seconds and offers a reload for the new dashboard).
+   Anything that fails up to here leaves the running hub alone and says why.
+3. **On trial.** `crew supervise`, which the service runs, starts the new version from
+   `~/.crew/versions/<tag>` on trial. If the new version crashes twice, doesn't answer on its port
+   within 90 s, or doesn't report healthy within 4 minutes, the supervisor puts the version before
+   back by itself. The dashboard and alert webhooks then show *Hub update rolled back* with the
+   reason. A version that runs well for a minute is kept: it becomes `~/.crew/bin/crew` (the CLI
+   that hooks run), and the hub starts handing it out at `/dl/`. *Roll the hub back* returns to the
+   previous version on purpose. If the state ever doesn't load, the hub falls back to the newest
+   backup before it would start empty.
+4. **The machines.** Once the hub hands a release out, each runner shows *Update to <tag>* (or
+   *Update N runners* for all of them). A runner waits until it runs no sessions (*Now* stops
+   them, and `crew say` resumes them later), downloads its build from the hub, checks it against
+   the hub's `SHA256SUMS`, and goes through the same trial and rollback under its own supervisor.
+   A machine with no runner: `crew update self`. Cloud sessions get the new build when they
+   start.
+
+The supervisor (`~/.crew/bin/crew-supervisor`) is a copy that only the install scripts replace,
+so a bad release can't break the part that undoes it. **Once per machine**, before relying on
+this, run the install script again (`install.ps1 -RunHub`/`-RunRunner` with your usual options,
+or `install.sh --run-hub`/`--run-runner`) so the hub and runners run under it. Until then they
+show as *not supervised* and the dashboard won't update them. Running the install script again
+later always goes back to the build from your checkout.
+
+```
+crew update                       what runs where, the releases, how the last update went
+crew update hub [tag]             the same as Install on the hub (latest by default)
+crew update rollback              back to the version before
+crew update runners [name|all] [--force]
+crew update self                  this machine's CLI from the hub
+```
 
 ## Housekeeping
 

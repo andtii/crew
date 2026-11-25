@@ -28,8 +28,9 @@ import { cwd } from "velt/process";
 import { setting } from "./client";
 import { existsSync as fileExists, writeFileSync } from "velt/fs";
 
-// Keep in step with package.velt.
-const VERSION = "0.3.1";
+import { VERSION } from "./version";
+import { supervise, updateStatusText, selfUpdate } from "./update";
+import { HubInfo } from "./hubupdate";
 
 const USAGE = `crew: hand tasks between Claude sessions on your network
 
@@ -76,6 +77,20 @@ script; every session there joins as cloud-<id> (tag cloud), linked to its claud
   builds them on a version tag; on the hub machine:
   crew dist pull [--repo owner/name] [--tag vX]   the release into ~/.crew/dist (gh; CREW_RELEASE_REPO)
   crew dist                       what the hub can hand out
+
+Updates from GitHub releases (the dashboard's Fleet > Updates does the same; the hub and runners
+must run under crew supervise, which install.ps1 / install.sh set up):
+  crew update                     what runs where, the releases, how the last update went
+  crew update check               read the releases now (the hub reads them every 6 h; gh, CREW_RELEASE_REPO)
+  crew update hub [tag|latest]    download, check (SHA256SUMS), try it on a copy of the state, back the
+                                  state up, restart into it on trial: if it fails within 4 minutes the
+                                  supervisor goes back to the version before by itself
+  crew update rollback            the hub back to the version before the last update
+  crew update runners [name|all] [--force]
+                                  runners update to what the hub hands out (once they run no sessions;
+                                  --force: now, stopping them), on trial the same way
+  crew update self                this machine's crew on PATH from the hub (machines with no runner)
+  crew supervise hub|runner <its options>   what the service runs: starts, restarts and rolls back
   crew session-start              SessionStart: join as <host>-<dir>-<id>, set CREW_AS, print the guide
   crew session-end                SessionEnd: leave
   crew session-stop               Stop: keep Claude going until it re-arms a crew watch that stopped
@@ -693,6 +708,11 @@ async function run(argv: string[]): Promise<void> {
     console.log(versionText());
     return;
   }
+  // The service's process (update.velt): its arguments are the hub's or runner's, untouched.
+  if (argv.length > 0 && argv[0] === "supervise") {
+    await supervise(argv.slice(1));
+    return;
+  }
   const a = parser().parse(argv);
   const cmd = a.positionals.length > 0 ? a.positionals[0] : "help";
   const asFlag = a.get("as");
@@ -1188,10 +1208,77 @@ async function run(argv: string[]): Promise<void> {
         if (!r.ok) {
           throw new UsageError(`gh ${args.join(" ")}: ${r.stderr.trim()}`);
         }
-        console.log(`pulled the ${tag !== "" ? tag : "latest"} release of ${repo} into ${dir}`);
+        // Which release it is: runners updating from the dashboard install this one.
+        let pulled = tag;
+        if (pulled === "") {
+          const v = await exec("gh", ["release", "view", "--repo", repo, "--json", "tagName", "--jq", ".tagName"]);
+          pulled = v.ok ? v.stdout.trim() : "";
+        }
+        if (pulled !== "") {
+          writeFileSync(`${dir}/VERSION`, pulled);
+        }
+        console.log(`pulled the ${pulled !== "" ? pulled : "latest"} release of ${repo} into ${dir}${pulled !== "" ? " (runners can update to it: crew update runners, after the hub restarts)" : ""}`);
       }
       for (const n of readDirSync(dir).sort()) {
         console.log(`${dir}/${n}  ${Math.round((statSync(`${dir}/${n}`).size as f64) / 104857.6) / 10.0} MB`);
+      }
+      return;
+    }
+    case "update": {
+      // crew update [check | hub [tag] | rollback | runners [name|all] [--force] | self]
+      const sub = a.positionals.length > 1 ? a.positionals[1] : "";
+      let me = "operator";
+      try {
+        me = whoAmI(asFlag);
+      } catch (e) {
+        // not a crew session: as the operator
+      }
+      if (sub === "self") {
+        console.log(`this machine's crew is now: ${await selfUpdate()}`);
+        return;
+      }
+      if (sub === "check") {
+        await call({ op: "update-check", as: me });
+        console.log("the hub reads the releases now: crew update in a few seconds shows them");
+        return;
+      }
+      if (sub === "hub") {
+        const tag = a.positionals.length > 2 ? a.positionals[2] : "latest";
+        const r = JSON.parse<{ tag: string }>(await call({ op: "update-hub", as: me, text: tag }));
+        console.log(`hub update to ${r.tag} started: it downloads, checks and tries it, then restarts into it on trial (crew update shows how it goes)`);
+        return;
+      }
+      if (sub === "rollback") {
+        const r = JSON.parse<{ tag: string }>(await call({ op: "update-rollback", as: me }));
+        console.log(`the hub goes back to ${r.tag}`);
+        return;
+      }
+      if (sub === "runners" || sub === "runner") {
+        const on = a.positionals.length > 2 ? a.positionals[2] : "all";
+        const r = JSON.parse<{ runners: string[]; version: string }>(await call({ op: "update-runner", as: me, on, force: a.flag("force") }));
+        console.log(r.runners.length === 0 ? `every live runner runs ${r.version} already (or can't update: crew update shows why)` : `asked ${r.runners.join(", ")} to update to ${r.version}${a.flag("force") ? " now" : " once each runs no sessions"}`);
+        return;
+      }
+      if (sub !== "" && sub !== "status") {
+        throw new UsageError("crew update [check | hub [tag] | rollback | runners [name|all] [--force] | self]");
+      }
+      console.log(updateStatusText());
+      try {
+        const h = JSON.parse<HubInfo>(await call({ op: "update-info", as: me }));
+        console.log(`hub: crew ${h.version} (${h.build !== "" ? h.build : "installed"})${h.supervised ? "" : "  [not under crew supervise: install it again once to update from here]"}`);
+        if (h.previous !== "") console.log(`  can go back to ${h.previous} (crew update rollback)`);
+        if (h.update != null && h.update.phase !== "") console.log(`  ${h.update.phase}: ${h.update.text}`);
+        console.log(`  hands out: ${h.dist !== "" ? h.dist : "no release (runners can't update yet)"}`);
+        if (h.releasesNote !== "") console.log(`  releases: ${h.releasesNote}`);
+        for (const rel of h.releases.slice(0, 5)) {
+          console.log(`  release ${rel.tag}${rel.latest ? " (latest)" : ""}${rel.prerelease ? " (prerelease)" : ""}  ${rel.publishedAt.slice(0, 10)}`);
+        }
+        const runners = JSON.parse<Runner[]>(await call({ op: "runners", as: me }));
+        for (const rn of runners) {
+          console.log(`runner ${rn.name}: ${rn.version != null ? `crew ${rn.version} (${(rn.build ?? "") !== "" ? rn.build : "installed"})${(rn.supervised ?? false) ? "" : " [not supervised]"}` : "older than updates"}${(rn.update ?? "") !== "" ? `  ${rn.update}` : ""}`);
+        }
+      } catch (e) {
+        console.log(`hub: ${e.message}`);
       }
       return;
     }

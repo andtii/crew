@@ -71,6 +71,16 @@ export function conditions(st: Store, now: i64): Cond[] {
       text: `None for ${Math.round((down as f64) / 60000.0)} min; crew tries to resume or start one (at most 3 times an hour). Dashboard: Coordinator, or crew coordinator.`,
     });
   }
+  // A hub update that failed or was rolled back: the hub runs the version before, a person should
+  // know (for a day, or until the next update).
+  const u = st.s.update;
+  if (u != null && (u.phase === "rolled-back" || u.phase === "failed") && now - u.at < 24 * 60 * MIN) {
+    out.push({
+      key: `update:${u.at}`, severity: "warning", sustain: false,
+      title: u.phase === "rolled-back" ? `Hub update to ${u.tag} rolled back` : `Hub update to ${u.tag} failed`,
+      text: u.text,
+    });
+  }
   // A decision waiting for a person: the alert (and its push) is how they hear about it away.
   for (const q of st.s.questions ?? []) {
     if (q.status === "open" && (q.to ?? "") === "") {

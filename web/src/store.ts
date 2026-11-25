@@ -17,7 +17,7 @@ import {
     type Alert,
     type HandoffRecord,
     type LoginRecord,
-    type PrRow, type CoordinatorSetup, type Memory, type Question, type Todo, type CloudStart } from './api';
+    type PrRow, type CoordinatorSetup, type Memory, type Question, type Todo, type CloudStart, type HubInfo } from './api';
 
 export type View = 'overview' | 'sessions' | 'tasks' | 'prs' | 'fleet';
 export const VIEWS: View[] = ['overview', 'sessions', 'tasks', 'prs', 'fleet'];
@@ -46,6 +46,8 @@ export const st = signal({
     coordinatorTodos: [] as Todo[],
     notify: false, // browser notifications for new alerts
     publicUrl: '',
+    hub: null as HubInfo | null,
+    pageBuild: null as string | null, // the hub build this page was loaded from (a new one: reload for its dashboard)
 });
 
 // What the operator is looking at.
@@ -221,6 +223,8 @@ export async function refresh() {
     st.contextLimit = s.contextLimit ?? 500000;
     st.coordinatorTodos = s.coordinatorTodos ?? [];
     st.publicUrl = s.publicUrl ?? '';
+    st.hub = s.hub ?? null;
+    if (st.pageBuild === null && s.hub) st.pageBuild = s.hub.build;
     return s.last;
 }
 
@@ -581,6 +585,66 @@ export async function checkUsage() {
         st.error = (e as Error).message;
     } finally {
         checking.on = false;
+    }
+}
+
+// ---------- updates (src/hubupdate.velt) ----------
+
+export const upd = signal({ busy: '' });
+
+export async function checkReleases() {
+    upd.busy = 'check';
+    try {
+        if (!(await act('update-check', {}))) return;
+        for (let i = 0; i < 8; i++) {
+            await new Promise((r) => setTimeout(r, 2000));
+            const before = st.hub?.releasesAt ?? 0;
+            await refresh();
+            if ((st.hub?.releasesAt ?? 0) !== before) break;
+        }
+    } finally {
+        upd.busy = '';
+    }
+}
+
+export async function installRelease(tag: string) {
+    const from = st.hub ? `${st.hub.build || `installed ${st.hub.version}`}` : 'the current version';
+    const ok = confirm(
+        `Update the hub to ${tag}?\n\n` +
+            `It downloads the release, checks its SHA256SUMS, tries it on a copy of the state and backs the state up. ` +
+            `Then the hub restarts into it (the dashboard reconnects in a few seconds).\n\n` +
+            `If ${tag} crashes or isn't healthy within 4 minutes, crew goes back to ${from} by itself.`,
+    );
+    if (!ok) return;
+    upd.busy = tag;
+    try {
+        if (await act('update-hub', { text: tag })) await refresh();
+    } finally {
+        upd.busy = '';
+    }
+}
+
+export async function rollbackHub() {
+    const prev = st.hub?.previous ?? '';
+    if (!prev || !confirm(`Take the hub back to ${prev}? It restarts (a few seconds).`)) return;
+    upd.busy = 'rollback';
+    try {
+        if (await act('update-rollback', {})) await refresh();
+    } finally {
+        upd.busy = '';
+    }
+}
+
+export async function updateRunners(on: string, force = false) {
+    const to = st.hub?.dist ?? '';
+    const who = on === 'all' ? 'every live runner not on it yet' : on;
+    const how = force ? 'now: sessions running there stop (crew say resumes them)' : 'once it runs no sessions';
+    if (!confirm(`Update ${who} to ${to}, ${how}?\n\nEach goes back to its version by itself if ${to} fails there.`)) return;
+    upd.busy = `runner:${on}`;
+    try {
+        if (await act('update-runner', { on, force })) await refresh();
+    } finally {
+        upd.busy = '';
     }
 }
 

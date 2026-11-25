@@ -1,0 +1,532 @@
+// Updating the hub, and through it the runners, from the repository's GitHub releases, from the
+// dashboard (Fleet > Updates) or `crew update`.
+//
+// The hub: it downloads the release through gh (the repository can be private), checks every file
+// against the release's SHA256SUMS, runs the new build once (`crew version`) and then as a hub on
+// a spare port, isolated from everything (its own home, no tunnel, no alerts, no GitHub), over a
+// copy of the state: it has to load it and answer with the same tasks. Only then does it back the
+// state up, stage the new version for the supervisor (update.velt) and exit; the supervisor starts
+// it on trial and goes back to this one by itself if it fails. Once the new hub has run healthy
+// for a minute it keeps itself, becomes the crew on PATH and hands the release out at /dl/.
+//
+// The runners: each one is told to update; it waits until it runs no sessions (or --force),
+// fetches the hub's build for its machine, checks it against the hub's SHA256SUMS, and stages it
+// for its own supervisor the same way.
+
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readDirSync, copyFileSync, removeSync, renameSync } from "velt/fs";
+import { spawn as spawnChild, exec } from "velt/process/child";
+import { exit } from "velt/process";
+import { delay } from "velt/time";
+import { timeout } from "velt/task";
+import { randomBytes } from "velt/crypto";
+import { hexEncode } from "velt/encoding";
+import { Store, State, CrewError, UpdateInfo, UpdateRecord, ReleaseInfo, HubSelf, Runner } from "./store";
+import { home } from "./client";
+import { say } from "./log";
+import { VERSION } from "./version";
+import {
+  RESTART_CODE, HEALTHY_AFTER_MS, assetName, exeFile, versionsDir, validName, parseSums, checkSum, checkBinary, versionOf,
+  stage, readRole, writeRole, onTrial, markGood, versionDirOf, supervised, RoleState,
+} from "./update";
+
+const MAINTAINERS = "tag:maintainer";
+const RUNNER_LIVE_MS: i64 = 90000;
+
+function busyPhase(p: string): bool {
+  return p === "downloading" || p === "checking" || p === "testing" || p === "restarting";
+}
+
+// ---- in the lock ----
+
+export function setUpdate(st: Store, phase: string, tag: string, text: string, by: string, now: i64, tell: bool = true): void {
+  st.s.update = { phase, tag, text, at: now, by };
+  if (tell) {
+    st.emit(now, "update", "crew", MAINTAINERS, 0, text);
+  }
+  st.dirty = true;
+}
+
+export function recordUpdate(st: Store, rec: UpdateRecord): void {
+  const list = st.s.updates ?? [];
+  list.push(rec);
+  st.s.updates = list.length > 20 ? list.slice(list.length - 20) : list;
+}
+
+export function updateBusy(st: Store, now: i64): bool {
+  const u = st.s.update;
+  // A phase that stopped moving 15 minutes ago (the hub died mid-way) is not busy any more.
+  return u != null && busyPhase(u.phase) && now - u.at < 900000;
+}
+
+// What a hub update may install: a tag of the repository's releases (as last read), or the
+// latest one. Throws when it can't start.
+export function pickRelease(st: Store, tag: string, now: i64): string {
+  if (!st.hubSelf.supervised) {
+    throw new CrewError(409, "this hub doesn't run under crew supervise, which restarts it into the update and undoes a bad one: install it again once on the hub machine (install.ps1 -RunHub / install.sh --run-hub)");
+  }
+  if (updateBusy(st, now)) {
+    throw new CrewError(409, `an update is going on: ${(st.s.update as UpdateInfo).text}`);
+  }
+  const rels = st.s.releases ?? [];
+  if (tag === "" || tag === "latest") {
+    const latest = rels.find((r) => r.latest) ?? rels.find((r) => !r.prerelease);
+    if (latest == null) {
+      throw new CrewError(404, "no release known yet: crew update check (or Check on the dashboard), then try again");
+    }
+    return latest.tag;
+  }
+  if (!validName(tag)) {
+    throw new CrewError(400, `not a release tag: ${tag}`);
+  }
+  if (rels.length > 0 && rels.find((r) => r.tag === tag) == null) {
+    throw new CrewError(404, `no release ${tag} in ${rels.map((r) => r.tag).slice(0, 5).join(", ")}…`);
+  }
+  return tag;
+}
+
+// The runners told to update to what the hub hands out: `on` one runner's name, or "all" (the
+// live ones not on it yet). Returns their names.
+export function queueRunnerUpdates(st: Store, on: string, force: bool, by: string, now: i64): string[] {
+  const dist = st.hubSelf.dist;
+  if (dist === "") {
+    throw new CrewError(409, "the hub hands out no release yet: update the hub first (it hands its release out at /dl/), or crew dist pull on the hub machine");
+  }
+  const out: string[] = [];
+  for (const r of st.runners) {
+    const named = on !== "all" && r.name === on;
+    if (!named && on !== "all") continue;
+    if (on === "all" && (now - r.lastSeen >= RUNNER_LIVE_MS || (r.build ?? "") === dist || !(r.supervised ?? false))) continue;
+    if (named && !(r.supervised ?? false)) {
+      throw new CrewError(409, `${r.name} ${r.version == null ? "is older than updates from the dashboard" : "doesn't run under crew supervise"}: install crew there again once (install.ps1 -RunRunner / install.sh --run-runner)`);
+    }
+    const c = st.s.nextCommand ?? 1;
+    st.s.nextCommand = c + 1;
+    st.commands.push({ n: c, runner: r.name, session: "", kind: "update", text: dist, dir: "", mode: force ? "force" : "", model: "", resume: "", profile: "", agent: "", by });
+    r.update = `asked to update to ${dist}${force ? " (now)" : " (once it runs no sessions)"}`;
+    r.updateAt = now;
+    out.push(r.name);
+  }
+  if (on !== "all" && out.length === 0) {
+    throw new CrewError(404, `no runner ${on}`);
+  }
+  if (out.length > 0) {
+    st.emit(now, "update", by, MAINTAINERS, 0, `runner update to ${dist} asked for ${out.join(", ")}${force ? " (now, stopping their sessions)" : " (each once it runs no sessions)"}`);
+  }
+  return out;
+}
+
+export function runnerUpdateReport(st: Store, name: string, text: string, now: i64): void {
+  const r = st.runners.find((x) => x.name === name);
+  if (r == null) return;
+  r.update = text;
+  r.updateAt = now;
+  if (text.startsWith("updated") || text.startsWith("failed") || text.startsWith("rolled back") || text.startsWith("can't")) {
+    st.emit(now, "update", name, MAINTAINERS, 0, `runner ${name}: ${text}`);
+  }
+}
+
+export type HubInfo = {
+  version: string;
+  build: string;
+  supervised: bool;
+  previous: string;
+  dist: string;
+  update: UpdateInfo | null;
+  updates: UpdateRecord[];
+  releases: ReleaseInfo[];
+  releasesAt: i64;
+  releasesNote: string;
+};
+
+export function hubInfo(st: Store): HubInfo {
+  return {
+    version: st.hubSelf.version, build: st.hubSelf.build, supervised: st.hubSelf.supervised, previous: st.hubSelf.previous,
+    dist: st.hubSelf.dist, update: st.s.update ?? null, updates: st.s.updates ?? [], releases: st.s.releases ?? [],
+    releasesAt: st.s.releasesAt ?? 0, releasesNote: st.s.releasesNote ?? "",
+  };
+}
+
+// ---- the hub's own files ----
+
+export function distVersion(dist: string): string {
+  try {
+    if (dist !== "" && existsSync(`${dist}/VERSION`)) {
+      return readFileSync(`${dist}/VERSION`).trim();
+    }
+  } catch (e) {
+    // none
+  }
+  return "";
+}
+
+export function hubSelfOf(self: string, dist: string): HubSelf {
+  const rs = readRole("hub");
+  return { version: VERSION, build: versionDirOf(self), supervised: supervised("hub"), previous: rs.previous ?? "", dist: distVersion(dist) };
+}
+
+// The dashboard and /crew command of the version the hub runs, when it came with them
+// (versions/<tag>/web/dist, versions/<tag>/crew.md); else what crew hub was given.
+export function ownWeb(self: string, given: string): string {
+  const v = versionDirOf(self);
+  const mine = `${versionsDir()}/${v}/web/dist`;
+  return v !== "" && existsSync(`${mine}/index.html`) ? mine : given;
+}
+
+export function ownCommandFile(self: string, given: string): string {
+  const v = versionDirOf(self);
+  const mine = `${versionsDir()}/${v}/crew.md`;
+  return v !== "" && existsSync(mine) ? mine : given;
+}
+
+// ---- GitHub ----
+
+type GhRelease = { tagName: string; name: string; publishedAt: string; isPrerelease: bool; isLatest: bool; isDraft: bool };
+
+export function parseReleases(json: string): ReleaseInfo[] {
+  const out: ReleaseInfo[] = [];
+  for (const r of JSON.parse<GhRelease[]>(json)) {
+    if (!r.isDraft && validName(r.tagName)) {
+      out.push({ tag: r.tagName, name: r.name, publishedAt: r.publishedAt, prerelease: r.isPrerelease, latest: r.isLatest });
+    }
+  }
+  return out;
+}
+
+export async function readReleases(repo: string): Promise<ReleaseInfo[]> {
+  const r = await timeout(exec("gh", ["release", "list", "--repo", repo, "--limit", "15", "--json", "tagName,name,publishedAt,isPrerelease,isLatest,isDraft"]), 60000);
+  if (!r.ok) {
+    throw new Error(`gh release list: ${r.stderr.trim().split("\n")[0]}`);
+  }
+  return parseReleases(r.stdout);
+}
+
+// ---- the update itself, outside the lock ----
+
+export type HubCtx = { repo: string; dataPath: string; port: i64; log: string; self: string; dist: string };
+
+function phase(store: shared<Mutex<Store>>, p: string, tag: string, text: string, by: string, ctx: HubCtx): void {
+  say(ctx.log, `update: ${text}`);
+  store.with((s) => {
+    setUpdate(s, p, tag, text, by, Date.now() as i64, p !== "testing" && p !== "checking");
+  });
+}
+
+// The new build as a hub on a spare port, over a copy of the state, kept from everything else (a
+// home of its own, so no ~/.crew/env: no tunnel, alert webhooks or token; CREW_TRIAL turns off
+// discovery, GitHub and the alerts in builds that know it). "" when it loaded the state and
+// answered with the same tasks and sessions, else why not.
+export async function trialHub(exe: string, dataPath: string, port: i64): Promise<string> {
+  const dir = `${home()}/trial`;
+  try {
+    removeSync(dir, { recursive: true });
+  } catch (e) {
+    // none
+  }
+  mkdirSync(dir, { recursive: true });
+  const copy = `${dir}/hub-state.json`;
+  copyFileSync(dataPath, copy);
+  let tasks: i64 = -1;
+  let sessions: i64 = -1;
+  try {
+    const st = JSON.parse<State>(readFileSync(copy));
+    tasks = st.tasks.length as i64;
+    sessions = (st.sessions ?? []).length as i64;
+  } catch (e) {
+    return `the current state doesn't read (${e.message}): not updating from it`;
+  }
+  const token = hexEncode(randomBytes(16));
+  const env = new Map<string, string>();
+  env.set("HOME", dir);
+  env.set("USERPROFILE", dir);
+  env.set("CREW_TRIAL", "1");
+  env.set("CREW_TOKEN", token);
+  env.set("CREW_REPO", "");
+  env.set("CREW_SUPERVISED", "");
+  const log = `${dir}/hub.log`;
+  const child = spawnChild(exe, ["hub", "--port", `${port}`, "--data", copy, "--log", log], { env, cwd: dir, stdout: "ignore", stderr: "ignore" });
+  let why = "it did not answer within 30 s";
+  try {
+    for (let i = 0; i < 60; i++) {
+      await delay(500);
+      if (child.exitCode != null) {
+        why = `it exited (code ${child.exitCode})`;
+        break;
+      }
+      try {
+        const h = await timeout(fetch(`http://127.0.0.1:${port}/health`), 3000);
+        if (h.status !== 200) continue;
+        const res = await timeout(fetch(`http://127.0.0.1:${port}/rpc`, {
+          method: "POST", headers: { "content-type": "application/json", "x-crew-token": token }, body: JSON.stringify({ op: "snapshot", as: "operator" }),
+        }), 10000);
+        const body = await res.text();
+        if (res.status !== 200) {
+          why = `its snapshot failed (${res.status}): ${body.slice(0, 200)}`;
+          break;
+        }
+        const snap = JSON.parse<{ tasks: { id: i64 }[]; sessions?: { id: string }[] }>(body);
+        const gotSessions = (snap.sessions ?? []).length as i64;
+        why = (snap.tasks.length as i64) === tasks && gotSessions === sessions ? "" : `it loaded ${snap.tasks.length} tasks and ${gotSessions} sessions of ${tasks} and ${sessions}`;
+        break;
+      } catch (e) {
+        // not up yet
+      }
+    }
+  } finally {
+    try {
+      child.kill("SIGKILL");
+      await timeout(child.wait(), 10000);
+    } catch (e) {
+      // gone
+    }
+  }
+  if (why !== "" && existsSync(log)) {
+    const lines = readFileSync(log).trim().split("\n");
+    why += `; its log: ${lines.slice(lines.length > 3 ? lines.length - 3 : 0).join(" | ").slice(0, 400)}`;
+  }
+  return why;
+}
+
+function backupState(dataPath: string, from: string): string {
+  const dir = `${home()}/backups`;
+  mkdirSync(dir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  const file = `${dir}/hub-state-${stamp}-${from}.json`;
+  copyFileSync(dataPath, file);
+  // The newest 10.
+  const all = readDirSync(dir).filter((n) => n.startsWith("hub-state-")).toSorted();
+  for (let i: i64 = 0; i < (all.length as i64) - 10; i++) {
+    try {
+      removeSync(`${dir}/${all[i]}`);
+    } catch (e) {
+      // kept
+    }
+  }
+  return file;
+}
+
+// The newest backup an update made, for a hub whose state and its .prev are both unreadable.
+export function newestBackup(): string {
+  const dir = `${home()}/backups`;
+  try {
+    const all = readDirSync(dir).filter((n) => n.startsWith("hub-state-")).toSorted();
+    return all.length > 0 ? `${dir}/${all[all.length - 1]}` : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+// Download, check, try, back up, stage, restart. Any failure leaves the running hub as it was.
+export async function updateHub(store: shared<Mutex<Store>>, ctx: HubCtx, tag: string, by: string): Promise<void> {
+  const from = versionDirOf(ctx.self) !== "" ? versionDirOf(ctx.self) : `installed ${VERSION}`;
+  try {
+    phase(store, "downloading", tag, `hub update to ${tag} (asked by ${by}): downloading the release`, by, ctx);
+    const rel = `${home()}/releases/${tag}`;
+    try {
+      removeSync(rel, { recursive: true });
+    } catch (e) {
+      // none yet
+    }
+    mkdirSync(rel, { recursive: true });
+    const dl = await timeout(exec("gh", ["release", "download", tag, "--repo", ctx.repo, "--dir", rel, "--clobber"]), 900000);
+    if (!dl.ok) {
+      throw new Error(`gh release download: ${dl.stderr.trim().split("\n")[0]}`);
+    }
+    phase(store, "checking", tag, `hub update to ${tag}: checking checksums`, by, ctx);
+    if (!existsSync(`${rel}/SHA256SUMS`)) {
+      throw new Error("the release has no SHA256SUMS");
+    }
+    const sums = parseSums(readFileSync(`${rel}/SHA256SUMS`));
+    for (const name of readDirSync(rel)) {
+      if (name === "SHA256SUMS") continue;
+      const why = checkSum(sums, name, `${rel}/${name}`);
+      if (why !== "") {
+        throw new Error(why);
+      }
+    }
+    const asset = assetName();
+    if (!existsSync(`${rel}/${asset}`)) {
+      throw new Error(`the release has no ${asset} for this machine`);
+    }
+    const vdir = `${versionsDir()}/${tag}`;
+    mkdirSync(vdir, { recursive: true });
+    const exe = `${vdir}/${exeFile()}`;
+    // The same build there already (a runner on this machine may run it: Windows can't replace a
+    // running executable) stays; anything else is replaced.
+    if (!existsSync(exe) || checkSum(sums, asset, exe) !== "") {
+      if (existsSync(exe)) {
+        removeSync(exe);
+      }
+      copyFileSync(`${rel}/${asset}`, exe);
+      if (exeFile() === "crew") {
+        await exec("chmod", ["755", exe]);
+      }
+    }
+    if (existsSync(`${rel}/crew-web.tar.gz`)) {
+      try {
+        removeSync(`${vdir}/web`, { recursive: true });
+      } catch (e) {
+        // none yet
+      }
+      mkdirSync(`${vdir}/web`, { recursive: true });
+      // Relative paths: Windows' tar would take "C:..." for a remote host.
+      const t = await timeout(exec("tar", ["-xzf", "crew-web.tar.gz", "-C", `../../versions/${tag}/web`], { cwd: rel }), 120000);
+      if (!t.ok || !existsSync(`${vdir}/web/dist/index.html`)) {
+        throw new Error(`the dashboard in crew-web.tar.gz doesn't unpack: ${t.stderr.trim().slice(0, 200)}`);
+      }
+    }
+    if (existsSync(`${rel}/crew.md`)) {
+      copyFileSync(`${rel}/crew.md`, `${vdir}/crew.md`);
+    }
+    phase(store, "testing", tag, `hub update to ${tag}: trying the new build`, by, ctx);
+    const said = await checkBinary(exe);
+    const tried = await trialHub(exe, ctx.dataPath, ctx.port + 100);
+    if (tried !== "") {
+      throw new Error(`the new build as a hub over a copy of the state: ${tried}`);
+    }
+    const backup = backupState(ctx.dataPath, from.replaceAll(" ", "-"));
+    await stage("hub", ctx.self, tag, rel, by, Date.now() as i64);
+    phase(store, "restarting", tag, `hub update to ${tag} (crew ${versionOf(said)}): checks passed, state backed up to ${backup}; restarting into it (on trial: crew goes back to ${from} by itself if it fails)`, by, ctx);
+    // Let the saver write that down, then hand over to the supervisor.
+    for (let i = 0; i < 20; i++) {
+      await delay(250);
+      const dirty: bool = store.with((s) => s.dirty);
+      if (!dirty) break;
+    }
+    await delay(1000);
+    exit(RESTART_CODE as i32);
+  } catch (e) {
+    const text = `hub update to ${tag} failed, nothing changed: ${e.message}`;
+    say(ctx.log, `update: ${text}`);
+    store.with((s) => {
+      const now = Date.now() as i64;
+      setUpdate(s, "failed", tag, text, by, now);
+      recordUpdate(s, { at: now, from, to: tag, outcome: "failed", text: e.message, by });
+    });
+  }
+}
+
+// Back to the version before (what the last update replaced): staged like an update, and on trial
+// too.
+export async function rollbackHub(store: shared<Mutex<Store>>, ctx: HubCtx, by: string): Promise<void> {
+  const rs = readRole("hub");
+  const prev = rs.previous ?? "";
+  if (prev === "" || !existsSync(`${versionsDir()}/${prev}/${exeFile()}`)) {
+    store.with((s) => {
+      setUpdate(s, "failed", "", "no version to go back to", by, Date.now() as i64);
+    });
+    return;
+  }
+  phase(store, "restarting", prev, `hub going back to ${prev} (asked by ${by})`, by, ctx);
+  await stage("hub", ctx.self, prev, "", by, Date.now() as i64);
+  for (let i = 0; i < 20; i++) {
+    await delay(250);
+    const dirty: bool = store.with((s) => s.dirty);
+    if (!dirty) break;
+  }
+  await delay(1000);
+  exit(RESTART_CODE as i32);
+}
+
+// After a start: a version on trial says it is healthy once it has served for a minute (and then
+// hands its release out at /dl/); a hub the supervisor went back to says why.
+export async function probation(store: shared<Mutex<Store>>, ctx: HubCtx): Promise<void> {
+  const rs = readRole("hub");
+  const state = rs.state ?? "";
+  const me = versionDirOf(ctx.self);
+  if (state === "rolled-back" && !(rs.reported ?? false)) {
+    const text = `hub update to ${rs.failed ?? "?"} failed its trial (${rs.reason ?? "?"}): crew went back to ${me !== "" ? me : `installed ${VERSION}`}, which runs now`;
+    say(ctx.log, `update: ${text}`);
+    store.with((s) => {
+      const now = Date.now() as i64;
+      setUpdate(s, "rolled-back", rs.failed ?? "", text, rs.by ?? "", now);
+      recordUpdate(s, { at: now, from: rs.from ?? "", to: rs.failed ?? "", outcome: "rolled-back", text: rs.reason ?? "", by: rs.by ?? "" });
+      s.hubSelf.previous = "";
+    });
+    rs.reported = true;
+    writeRole("hub", rs);
+    return;
+  }
+  if (!onTrial("hub", ctx.self)) {
+    return;
+  }
+  say(ctx.log, `update: ${me} on trial; healthy in ${HEALTHY_AFTER_MS / 1000} s if all goes well`);
+  await delay(HEALTHY_AFTER_MS);
+  try {
+    const h = await timeout(fetch(`http://127.0.0.1:${ctx.port}/health`), 10000);
+    if (h.status !== 200) {
+      say(ctx.log, `update: /health answered ${h.status}: not keeping ${me}`);
+      return;
+    }
+    const saveError: string = store.with((s) => s.saveError.split("").join(""));
+    if (saveError !== "") {
+      say(ctx.log, `update: the state doesn't save (${saveError}): not keeping ${me}`);
+      return;
+    }
+  } catch (e) {
+    say(ctx.log, `update: /health: ${e.message}: not keeping ${me}`);
+    return;
+  }
+  const good = await markGood("hub", ctx.self, Date.now() as i64);
+  let dist = "";
+  const rel = good.release ?? "";
+  if (rel !== "" && existsSync(rel) && ctx.dist !== "") {
+    try {
+      mkdirSync(ctx.dist, { recursive: true });
+      for (const n of readDirSync(rel)) {
+        if ((n.startsWith("crew-") && n !== "crew-web.tar.gz") || n === "SHA256SUMS" || n === "crew.md") {
+          copyFileSync(`${rel}/${n}`, `${ctx.dist}/${n}`);
+        }
+      }
+      writeFileSync(`${ctx.dist}/VERSION`, me);
+      dist = me;
+    } catch (e) {
+      say(ctx.log, `update: copying the release to ${ctx.dist}: ${e.message}`);
+    }
+  }
+  const text = `hub updated to ${me} (crew ${VERSION}) from ${good.from ?? "?"}: healthy, kept${dist !== "" ? `; runners can update to it now (Fleet > Updates, or crew update runners)` : ""}`;
+  say(ctx.log, `update: ${text}`);
+  store.with((s) => {
+    const now = Date.now() as i64;
+    setUpdate(s, "done", me, text, good.by ?? "", now);
+    recordUpdate(s, { at: now, from: good.from ?? "", to: me, outcome: "installed", text: `crew ${VERSION}`, by: good.by ?? "" });
+    if (dist !== "") {
+      s.hubSelf.dist = dist;
+    }
+    s.hubSelf.previous = good.previous ?? "";
+  });
+}
+
+// Every 6 hours, at start and when asked: the repository's releases.
+export async function releaseLoop(store: shared<Mutex<Store>>, repo: string, logPath: string): Promise<void> {
+  await delay(10000);
+  while (true) {
+    const now = Date.now() as i64;
+    const due: bool = store.with((s) => (s.s.releasesWanted ?? false) || now - (s.s.releasesAt ?? 0) >= 6 * 3600000);
+    if (due && repo !== "") {
+      let note = "";
+      let rels: ReleaseInfo[] = [];
+      try {
+        rels = await readReleases(repo);
+      } catch (e) {
+        note = e.message;
+        say(logPath, `releases: ${note}`);
+      }
+      store.with((s) => {
+        s.s.releasesWanted = false;
+        s.s.releasesNote = note;
+        s.s.releasesAt = Date.now() as i64;
+        if (note === "") {
+          s.s.releases = rels;
+        }
+        s.dirty = true;
+      });
+    } else if (due) {
+      store.with((s) => {
+        s.s.releasesWanted = false;
+        s.s.releasesNote = "no repository: CREW_RELEASE_REPO=owner/name in ~/.crew/env, or crew hub --repo owner/name";
+        s.s.releasesAt = Date.now() as i64;
+      });
+    }
+    await delay(5000);
+  }
+}

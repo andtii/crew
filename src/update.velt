@@ -1,0 +1,558 @@
+// Updating crew in place without losing it when the new build is bad.
+//
+// `crew supervise hub|runner <its options>` is what the service (Task Scheduler, launchd,
+// systemd) runs: it starts `crew hub` / `crew runner` from ~/.crew/versions/<version>/ (or the
+// installed ~/.crew/bin binary) and starts it again when it ends. An update is staged by the
+// running hub or runner itself: it downloads and checks the new build into versions/<tag>/,
+// writes ~/.crew/update-<role>.json (state "staged") and exits with RESTART_CODE. The supervisor
+// then starts the new version on trial: it has TRIAL_MS to say it is healthy (it writes "good"
+// once it has run HEALTHY_AFTER_MS doing its job). If it exits twice, or never says so, the
+// supervisor goes back to the version before (state "rolled-back", with why), and the one it
+// went back to tells the crew. Only a version that passed its trial replaces ~/.crew/bin's crew,
+// the one on PATH that Claude Code's hooks run.
+//
+// The supervisor itself is a copy of crew (~/.crew/bin/crew-supervisor) that only the install
+// scripts replace, so a bad release can't break the thing that undoes it.
+
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readDirSync, copyFileSync, renameSync, removeSync, statSync, readFileBytesSync } from "velt/fs";
+import { spawn as spawnChild, exec } from "velt/process/child";
+import { exit } from "velt/process";
+import { platform, arch } from "velt/os";
+import { delay } from "velt/time";
+import { timeout } from "velt/task";
+import { sha256 } from "velt/crypto";
+import { hexEncode } from "velt/encoding";
+import { home, hubUrl } from "./client";
+import { say } from "./log";
+import { VERSION } from "./version";
+
+// "Start me again": after staging an update, or to restart into the same version.
+export const RESTART_CODE: i64 = 75;
+// A version on trial has this long to say it is healthy, and says so after running this long.
+export const TRIAL_MS: i64 = 240000;
+export const HEALTHY_AFTER_MS: i64 = 60000;
+// A hub on trial that does not answer /health this long is ended (the crew can't reach it meanwhile).
+export const HUB_ANSWER_MS: i64 = 90000;
+
+export type RoleState = {
+  current?: string; // the versions/<name> it runs ("" = the installed ~/.crew/bin binary)
+  previous?: string; // what it ran before the last switch: what a rollback goes back to
+  state?: string; // "" | staged | trial | good | rolled-back
+  to?: string; // staged: the version to switch to
+  from?: string; // staged/trial: the version it came from
+  since?: i64; // when the trial started
+  tries?: i64; // exits during the trial
+  reason?: string; // rolled-back: why
+  failed?: string; // rolled-back: the version that failed its trial
+  reported?: bool; // the last outcome was told to the crew
+  release?: string; // staged by the hub: the downloaded release (goes to the dist dir once good)
+  by?: string; // who asked
+  at?: i64; // when it was staged
+};
+
+export function exeFile(): string {
+  return platform() === "win32" ? "crew.exe" : "crew";
+}
+
+// The release asset for this machine: crew-<os>-<uname -m>[.exe].
+export function assetName(): string {
+  const machine = arch() === "x64" ? "x86_64" : arch() === "arm64" ? (platform() === "darwin" ? "arm64" : "aarch64") : arch();
+  return `crew-${platform()}-${machine}${platform() === "win32" ? ".exe" : ""}`;
+}
+
+export function versionsDir(): string {
+  return `${home()}/versions`;
+}
+
+export function binExe(): string {
+  return `${home()}/bin/${exeFile()}`;
+}
+
+function roleFile(role: string): string {
+  return `${home()}/update-${role}.json`;
+}
+
+function pidFile(role: string): string {
+  return `${home()}/${role}.pid`;
+}
+
+// Tags and version names that are safe as a directory name.
+export function validName(name: string): bool {
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) && !name.includes("..");
+}
+
+function norm(p: string): string {
+  const s = p.replaceAll("\\", "/").replace(/\/+$/, "");
+  return platform() === "win32" ? s.toLowerCase() : s;
+}
+
+function parentOf(p: string): string {
+  const s = p.replaceAll("\\", "/");
+  const cut = s.lastIndexOf("/");
+  return cut > 0 ? s.slice(0, cut) : "";
+}
+
+function baseOf(p: string): string {
+  const s = p.replaceAll("\\", "/");
+  return s.slice(s.lastIndexOf("/") + 1);
+}
+
+// The versions/<name> a binary runs from, or "" (the installed one, a checkout's build).
+export function versionDirOf(self: string, versions: string = versionsDir()): string {
+  const dir = parentOf(self);
+  return dir !== "" && norm(parentOf(dir)) === norm(versions) ? baseOf(dir) : "";
+}
+
+export function exeIn(version: string): string {
+  return version === "" ? binExe() : `${versionsDir()}/${version}/${exeFile()}`;
+}
+
+export function readRole(role: string): RoleState {
+  try {
+    if (existsSync(roleFile(role))) {
+      return JSON.parse<RoleState>(readFileSync(roleFile(role)));
+    }
+  } catch (e) {
+    // unreadable: as if none
+  }
+  return {};
+}
+
+export function writeRole(role: string, rs: RoleState): void {
+  mkdirSync(home(), { recursive: true });
+  const tmp = `${roleFile(role)}.tmp`;
+  writeFileSync(tmp, JSON.stringify(rs));
+  if (existsSync(roleFile(role))) {
+    removeSync(roleFile(role));
+  }
+  renameSync(tmp, roleFile(role));
+}
+
+// Whether this process runs under `crew supervise <role>` (which can restart it and undo an update).
+export function supervised(role: string): bool {
+  return (process.env.CREW_SUPERVISED ?? "") === role;
+}
+
+// ---- checking a download ----
+
+export function sha256File(path: string): string {
+  return hexEncode(sha256(readFileBytesSync(path)));
+}
+
+// SHA256SUMS (sha256sum's format, "<hex>  <name>" or "<hex> *<name>"): name -> hex.
+export function parseSums(text: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const raw of text.split("\n")) {
+    const m = raw.trim().match(/^([0-9a-fA-F]{64})\s+\*?(.+)$/);
+    if (m != null) {
+      out.set(m[2].trim(), m[1].toLowerCase());
+    }
+  }
+  return out;
+}
+
+// "" when `file` has the checksum SHA256SUMS lists for `name`, else why not.
+export function checkSum(sums: Map<string, string>, name: string, file: string): string {
+  const want = sums.get(name);
+  if (want == null) {
+    return `${name} is not in SHA256SUMS`;
+  }
+  const got = sha256File(file);
+  return got === want ? "" : `${name}: checksum ${got.slice(0, 12)}… is not the release's ${want.slice(0, 12)}…`;
+}
+
+// Runs `<exe> version`: what it printed ("crew 0.3.2  <path>..."), or throws why it can't run.
+export async function checkBinary(exe: string): Promise<string> {
+  const r = await timeout(exec(exe, ["version"]), 20000);
+  const out = r.stdout.trim();
+  if (!r.ok || !out.startsWith("crew ")) {
+    throw new Error(`${exe} version: exit ${r.code} ${(out + " " + r.stderr.trim()).trim().slice(0, 200)}`);
+  }
+  return out;
+}
+
+// The version number a `crew version` line says ("crew 0.3.2  /path ..." -> "0.3.2").
+export function versionOf(line: string): string {
+  const parts = line.trim().split(/\s+/);
+  return parts.length > 1 ? parts[1] : "";
+}
+
+async function makeExecutable(path: string): Promise<void> {
+  if (platform() !== "win32") {
+    await exec("chmod", ["755", path]);
+  }
+}
+
+// Puts `exe` in place as ~/.crew/bin's crew, the one on PATH. A running crew (a `crew watch`,
+// the hub of an older install) holds the file, and Windows can't overwrite a running executable
+// but can rename one: the old file moves aside and goes once nothing runs it.
+export async function promoteCli(exe: string): Promise<void> {
+  const bin = binExe();
+  if (norm(exe) === norm(bin)) {
+    return;
+  }
+  mkdirSync(parentOf(bin), { recursive: true });
+  const tmp = `${bin}.new`;
+  copyFileSync(exe, tmp);
+  await makeExecutable(tmp);
+  if (existsSync(bin)) {
+    renameSync(bin, `${parentOf(bin)}/.${exeFile()}.old-${Date.now() as i64}`);
+  }
+  renameSync(tmp, bin);
+  for (const n of readDirSync(parentOf(bin))) {
+    if (n.startsWith(`.${exeFile()}.old-`)) {
+      try {
+        removeSync(`${parentOf(bin)}/${n}`);
+      } catch (e) {
+        // still running: next time
+      }
+    }
+  }
+}
+
+// The version this process runs, as a versions/<name>: a binary from elsewhere (the installed
+// one, which a promotion will overwrite) is copied there first, so a rollback can go back to it.
+export async function keepCurrent(self: string): Promise<string> {
+  const mine = versionDirOf(self);
+  if (mine !== "") {
+    return mine;
+  }
+  const name = `installed-${VERSION}-${Date.now() as i64}`;
+  const dir = `${versionsDir()}/${name}`;
+  mkdirSync(dir, { recursive: true });
+  copyFileSync(self, `${dir}/${exeFile()}`);
+  await makeExecutable(`${dir}/${exeFile()}`);
+  return name;
+}
+
+// Stages `to` (a checked versions/<to>) for the supervisor; the caller exits with RESTART_CODE.
+export async function stage(role: string, self: string, to: string, release: string, by: string, now: i64): Promise<RoleState> {
+  const rs = readRole(role);
+  rs.current = await keepCurrent(self);
+  rs.state = "staged";
+  rs.to = to;
+  rs.from = rs.current;
+  rs.release = release;
+  rs.by = by;
+  rs.at = now;
+  rs.reason = "";
+  rs.failed = "";
+  rs.reported = false;
+  writeRole(role, rs);
+  return rs;
+}
+
+// Whether this process is a version on trial (it should say when it is healthy).
+export function onTrial(role: string, self: string): bool {
+  const rs = readRole(role);
+  return (rs.state ?? "") === "trial" && (rs.current ?? "") !== "" && rs.current === versionDirOf(self);
+}
+
+// A version on trial that works: the supervisor keeps it, and it becomes the crew on PATH.
+export async function markGood(role: string, self: string, now: i64): Promise<RoleState> {
+  const rs = readRole(role);
+  rs.state = "good";
+  rs.since = now;
+  writeRole(role, rs);
+  try {
+    await promoteCli(self);
+  } catch (e) {
+    // the CLI stays the one before; the service runs the new one
+  }
+  pruneVersions();
+  return rs;
+}
+
+// The versions kept: what either role runs or would go back to, and the newest 3 others.
+export function pruneVersions(): void {
+  try {
+    const keep: string[] = [];
+    for (const role of ["hub", "runner"]) {
+      const rs = readRole(role);
+      for (const v of [rs.current ?? "", rs.previous ?? "", rs.to ?? ""]) {
+        if (v !== "") keep.push(v);
+      }
+    }
+    const aged: { name: string; at: f64 }[] = [];
+    for (const n of readDirSync(versionsDir())) {
+      if (!keep.includes(n)) {
+        aged.push({ name: n, at: statSync(`${versionsDir()}/${n}`).mtimeMs });
+      }
+    }
+    const byAge = aged.toSorted((a, b) => b.at - a.at).map((x) => x.name);
+    for (let i: i64 = 3; i < (byAge.length as i64); i++) {
+      try {
+        removeSync(`${versionsDir()}/${byAge[i]}`, { recursive: true });
+      } catch (e) {
+        // in use: next time
+      }
+    }
+  } catch (e) {
+    // nothing to prune
+  }
+}
+
+// ---- the supervisor ----
+
+function optionIn(argv: string[], name: string): string {
+  for (let i: i64 = 0; i < (argv.length as i64) - 1; i++) {
+    if (argv[i] === `--${name}`) {
+      return argv[i + 1];
+    }
+  }
+  return "";
+}
+
+// The supervisor's decision after a version on trial ended: try once more, or go back.
+export function afterTrialExit(rs: RoleState, code: i64, timedOut: bool, now: i64, why: string = ""): RoleState {
+  const tries = (rs.tries ?? 0) + 1;
+  if (!timedOut && tries < 2) {
+    rs.tries = tries;
+    return rs;
+  }
+  const bad = rs.current ?? "";
+  rs.reason = why !== "" ? why : timedOut ? `it did not report healthy within ${TRIAL_MS / 60000} minutes` : `it exited (code ${code}) ${tries} times during its trial`;
+  rs.failed = bad;
+  rs.current = rs.previous ?? "";
+  rs.previous = "";
+  rs.state = "rolled-back";
+  rs.reported = false;
+  rs.since = now;
+  return rs;
+}
+
+// staged -> trial: the new version becomes current, the running one previous.
+export function startTrial(rs: RoleState, now: i64): RoleState {
+  rs.previous = rs.current ?? "";
+  rs.from = rs.current ?? "";
+  rs.current = rs.to ?? "";
+  rs.to = "";
+  rs.state = "trial";
+  rs.since = now;
+  rs.tries = 0;
+  return rs;
+}
+
+// A child left from a supervisor that was killed (Task Scheduler's Stop ends the supervisor, not
+// what it started): a second hub could not listen, a second runner would run sessions twice.
+async function killStale(role: string, tell: (m: string) => void): Promise<void> {
+  const f = pidFile(role);
+  if (!existsSync(f)) {
+    return;
+  }
+  const pid = parseInt(readFileSync(f).trim(), 10);
+  if (isNaN(pid) || pid <= 0) {
+    return;
+  }
+  try {
+    if (platform() === "win32") {
+      const r = await exec("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"]);
+      if (r.ok && r.stdout.toLowerCase().includes("\"crew.exe\"")) {
+        await exec("taskkill", ["/PID", `${pid}`, "/T", "/F"]);
+        tell(`ended pid ${pid}, a ${role} left from before`);
+      }
+    } else {
+      const r = await exec("ps", ["-p", `${pid}`, "-o", "command="]);
+      if (r.ok && r.stdout.includes("crew") && r.stdout.includes(` ${role}`)) {
+        await exec("kill", [`${pid}`]);
+        tell(`ended pid ${pid}, a ${role} left from before`);
+        await delay(2000);
+      }
+    }
+  } catch (e) {
+    // can't look: carry on
+  }
+}
+
+export async function supervise(argv: string[]): Promise<void> {
+  if (argv.length === 0 || (argv[0] !== "hub" && argv[0] !== "runner")) {
+    console.error("usage: crew supervise hub|runner [its options]");
+    exit(2);
+    return;
+  }
+  const role = argv[0];
+  const log = optionIn(argv, "log");
+  const port = optionIn(argv, "port") !== "" ? optionIn(argv, "port") : "4747";
+  const tell = (m: string): void => {
+    if (log === "") {
+      console.error(`crew supervise ${role}: ${m}`);
+    } else {
+      say(log, `supervise ${role}: ${m}`);
+    }
+  };
+  mkdirSync(home(), { recursive: true });
+  await killStale(role, tell);
+  let fastFails: i64 = 0;
+  while (true) {
+    let rs = readRole(role);
+    if ((rs.state ?? "") === "staged" && (rs.to ?? "") !== "") {
+      tell(`switching from ${(rs.current ?? "") !== "" ? rs.current : "the installed crew"} to ${rs.to}: on trial for ${TRIAL_MS / 60000} minutes`);
+      rs = startTrial(rs, Date.now() as i64);
+      writeRole(role, rs);
+    }
+    const exe = exeIn(rs.current ?? "");
+    if (!existsSync(exe)) {
+      if ((rs.current ?? "") !== "") {
+        tell(`${exe} is missing: back to the installed crew`);
+        rs.current = "";
+        if ((rs.state ?? "") === "trial") {
+          rs.state = "rolled-back";
+          rs.reason = `${exe} is missing`;
+          rs.reported = false;
+        }
+        writeRole(role, rs);
+        continue;
+      }
+      tell(`${exe} is missing: install crew again (install.ps1 / install.sh)`);
+      await delay(30000);
+      continue;
+    }
+    const trial = (rs.state ?? "") === "trial";
+    const env = new Map<string, string>();
+    env.set("CREW_SUPERVISED", role);
+    const started = Date.now() as i64;
+    let code: i64 = -1;
+    let timedOut = false;
+    let why = "";
+    try {
+      const child = spawnChild(exe, argv, { env });
+      try {
+        writeFileSync(pidFile(role), `${child.pid}`);
+      } catch (e) {
+        // no pid file: no stale check next time
+      }
+      tell(`started ${exe} (pid ${child.pid})${trial ? " on trial" : ""}`);
+      let lookedAt: i64 = 0;
+      // A hub on trial has to answer /health soon: while it doesn't, nobody reaches the crew.
+      let answered = role !== "hub";
+      while (child.exitCode == null) {
+        await delay(1000);
+        const now = Date.now() as i64;
+        if (trial && !timedOut && now - lookedAt >= 3000) {
+          lookedAt = now;
+          const cur = readRole(role);
+          if (!answered && (cur.state ?? "") === "trial") {
+            try {
+              const h = await timeout(fetch(`http://127.0.0.1:${port}/health`), 2000);
+              answered = h.status === 200;
+            } catch (e) {
+              // not yet
+            }
+          }
+          if ((cur.state ?? "") === "trial" && !answered && now - started > HUB_ANSWER_MS) {
+            tell(`${cur.current} did not answer on port ${port} within ${HUB_ANSWER_MS / 1000} s: ending it`);
+            timedOut = true;
+            why = `it did not answer on port ${port} within ${HUB_ANSWER_MS / 1000} s`;
+            child.kill("SIGKILL");
+          } else if ((cur.state ?? "") === "trial" && now - (cur.since ?? started) > TRIAL_MS) {
+            tell(`${cur.current} did not report healthy in time: ending it`);
+            timedOut = true;
+            child.kill("SIGKILL");
+          }
+        }
+      }
+      code = await child.wait();
+    } catch (e) {
+      tell(`cannot run ${exe}: ${e.message}`);
+    }
+    rs = readRole(role);
+    if ((rs.state ?? "") === "staged") {
+      tell(`restarting into ${rs.to}`);
+      continue;
+    }
+    if ((rs.state ?? "") === "trial") {
+      rs = afterTrialExit(rs, code, timedOut, Date.now() as i64, why);
+      writeRole(role, rs);
+      if ((rs.state ?? "") === "rolled-back") {
+        tell(`${rs.failed} failed its trial (${rs.reason}): back to ${rs.current !== "" ? rs.current : "the installed crew"}`);
+        continue;
+      }
+      tell(`the version on trial exited (code ${code}): trying it once more`);
+      await delay(3000);
+      continue;
+    }
+    if (code === RESTART_CODE) {
+      tell("restart asked");
+      continue;
+    }
+    const ran = (Date.now() as i64) - started;
+    fastFails = ran < 60000 ? fastFails + 1 : 0;
+    let wait: i64 = 1000;
+    for (let i: i64 = 0; i < fastFails && wait < 30000; i++) {
+      wait = wait * 2;
+    }
+    if (wait > 30000) wait = 30000;
+    tell(`exited (code ${code}) after ${ran / 1000} s; starting again in ${wait / 1000} s`);
+    await delay(wait);
+  }
+}
+
+// ---- downloads from the hub (runners, and `crew update self` on any machine) ----
+
+// curl is on every machine crew runs on (Windows 10 and later have it), and follows the
+// redirects and proxies a plain fetch would not.
+export async function download(url: string, file: string): Promise<void> {
+  const r = await timeout(exec("curl", ["-fsSL", "--retry", "2", "-o", file, url]), 600000);
+  if (!r.ok) {
+    throw new Error(`download ${url}: ${r.stderr.trim().slice(0, 200)}`);
+  }
+}
+
+// The hub's build for this machine into versions/<name>, checked against the hub's SHA256SUMS
+// and run once. Returns what `crew version` said.
+export async function fetchFromHub(hub: string, name: string): Promise<string> {
+  if (!validName(name)) {
+    throw new Error(`not a version name: ${name}`);
+  }
+  const dir = `${versionsDir()}/${name}`;
+  mkdirSync(dir, { recursive: true });
+  const exe = `${dir}/${exeFile()}`;
+  const tmp = `${dir}/${exeFile()}.download`;
+  await download(`${hub}/dl/SHA256SUMS`, `${dir}/SHA256SUMS.download`);
+  const sums = parseSums(readFileSync(`${dir}/SHA256SUMS.download`));
+  removeSync(`${dir}/SHA256SUMS.download`);
+  // Already here and the same (the hub on this machine runs it: Windows can't replace a running
+  // executable, and needn't).
+  if (existsSync(exe) && checkSum(sums, assetName(), exe) === "") {
+    return await checkBinary(exe);
+  }
+  await download(`${hub}/dl/${assetName()}`, tmp);
+  const why = checkSum(sums, assetName(), tmp);
+  if (why !== "") {
+    removeSync(tmp);
+    throw new Error(why);
+  }
+  if (existsSync(exe)) {
+    removeSync(exe);
+  }
+  renameSync(tmp, exe);
+  await makeExecutable(exe);
+  return await checkBinary(exe);
+}
+
+// `crew update self`: this machine's crew on PATH from the hub (for machines with no runner).
+export async function selfUpdate(): Promise<string> {
+  const hub = await hubUrl(false);
+  const name = `cli-${Date.now() as i64}`;
+  const said = await fetchFromHub(hub, name);
+  await promoteCli(exeIn(name));
+  removeSync(`${versionsDir()}/${name}`, { recursive: true });
+  return said;
+}
+
+// `crew update` on this machine: what runs where.
+export function updateStatusText(): string {
+  const lines: string[] = [`this crew: ${VERSION}`];
+  for (const role of ["hub", "runner"]) {
+    const rs = readRole(role);
+    if ((rs.state ?? "") === "" && (rs.current ?? "") === "") {
+      continue;
+    }
+    let line = `${role} here: ${(rs.current ?? "") !== "" ? rs.current : "installed crew"}`;
+    if ((rs.state ?? "") === "trial") line += ` (on trial since ${new Date((rs.since ?? 0) as f64).toISOString().slice(11, 16)}Z, from ${rs.previous ?? ""})`;
+    if ((rs.state ?? "") === "rolled-back") line += ` (rolled back from ${rs.failed ?? ""}: ${rs.reason ?? ""})`;
+    if ((rs.state ?? "") === "staged") line += ` (switching to ${rs.to ?? ""})`;
+    lines.push(line);
+  }
+  return lines.join("\n");
+}
