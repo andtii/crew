@@ -29,7 +29,7 @@ import { setting } from "./client";
 import { existsSync as fileExists, writeFileSync } from "velt/fs";
 
 // Keep in step with package.velt.
-const VERSION = "0.3.0";
+const VERSION = "0.3.1";
 
 const USAGE = `crew: hand tasks between Claude sessions on your network
 
