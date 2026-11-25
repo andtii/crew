@@ -1,7 +1,7 @@
 // The task board: open, in progress, finished; the side panel posts a task or shows one.
 
 import { MODEL_CHOICES, modelLabel, taskFor, type Task } from '../api';
-import { st, ui, form, now, agents, act, post, refresh, coordinator } from '../store';
+import { st, ui, form, now, agents, act, post, refresh, coordinator, cloudForTask } from '../store';
 import { ago, osLabel, refsIn } from '../util';
 import { Icon, Ref, Header } from '../ui';
 
@@ -282,6 +282,13 @@ function TaskDetail(t: Task) {
                         onClick={() => confirm(`Start a session for #${t.id}${t.model ? ` on ${modelLabel(t.model)}` : ''}?`) && act('spawn', { task: t.id, profile: 'any', ...(t.os ? { os: t.os } : {}) }).then(refresh)}
                     >
                         Start a session for it
+                    </button>
+                    <button
+                        class="btn"
+                        title="Start a Claude Code cloud session for it: a runner with a profile starts it; it joins the crew and takes the task"
+                        onClick={() => confirm(`Start a cloud session for #${t.id}${t.model ? ` on ${modelLabel(t.model)}` : ''}?`) && cloudForTask(t.id)}
+                    >
+                        …in the cloud
                     </button>
                 </div>
             )}

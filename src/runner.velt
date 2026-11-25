@@ -4,7 +4,8 @@
 
 import { spawn as spawnChild, exec, ChildProcess } from "velt/process/child";
 import { platform, hostname } from "velt/os";
-import { realpathSync, statSync, existsSync, mkdirSync, writeFileSync } from "velt/fs";
+import { realpathSync, statSync, existsSync, mkdirSync, writeFileSync, readFileSync } from "velt/fs";
+import { instructions, parseOutcome, CloudOutcome } from "./cloudstart";
 import { delay } from "velt/time";
 import { call, hubUrl, slug, setting } from "./client";
 import { Command, ProfileInfo, UsageWindow } from "./store";
@@ -539,6 +540,10 @@ async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now:
     spawn(probe(o, c.profile ?? "", now, auth.clone()));
     return;
   }
+  if (c.kind === "cloud") {
+    spawn(cloudStart(o, c, now));
+    return;
+  }
   if (c.kind === "start") {
     await start(o, c, procs, hub, now);
     return;
@@ -795,5 +800,134 @@ async function loginCodeIn(o: RunnerOptions, c: Command, logins: Logins): Promis
     await ch.write(`${c.text}\n`);
   } catch (e) {
     await loginSay(o, c.session, "failed", "", `cannot pass the code on: ${e.message}`);
+  }
+}
+
+// ---- cloud sessions (cloudstart.velt) ----
+
+type Routines = { entries: RoutineEntry[] };
+type RoutineEntry = { profile: string; trigger: string; env: string };
+
+// One start at a time on this machine: a routine's brief is set, then it runs.
+let cloudBusy = false;
+
+function routinesPath(o: RunnerOptions): string {
+  return `${o.crewHome}/cloud-routines.json`;
+}
+
+function readRoutines(o: RunnerOptions): RoutineEntry[] {
+  try {
+    return JSON.parse<Routines>(readFileSync(routinesPath(o))).entries;
+  } catch (e) {
+    return [];
+  }
+}
+
+function saveRoutine(o: RunnerOptions, profile: string, trigger: string, env: string): void {
+  const rest = readRoutines(o).filter((x) => x.profile !== profile);
+  if (trigger !== "") {
+    rest.push({ profile, trigger, env });
+  }
+  const r: Routines = { entries: rest };
+  try {
+    writeFileSync(routinesPath(o), JSON.stringify(r));
+  } catch (e) {
+    tell(o.log, `crew runner ${o.name}: cannot save ${routinesPath(o)}: ${e.message}`);
+  }
+}
+
+// CREW_CLOUD_ENV: one environment id for every profile, or profile=env_...,profile=env_...
+function envSetting(profile: string): string {
+  const v = setting("CREW_CLOUD_ENV").trim();
+  if (v === "") {
+    return "";
+  }
+  if (!v.includes("=")) {
+    return v;
+  }
+  for (const part of v.split(",")) {
+    const at = part.indexOf("=");
+    if (at > 0 && part.slice(0, at).trim() === profile) {
+      return part.slice(at + 1).trim();
+    }
+  }
+  return "";
+}
+
+// Claude Code, headless under the profile, does the routine calls with its own RemoteTrigger tool.
+async function routineCall(o: RunnerOptions, c: Command, now: Offer, trigger: string, env: string): Promise<CloudOutcome> {
+  const p = profileFor(now.profiles, c.profile ?? "");
+  const exe = resolveClaude(o.claude);
+  const args: string[] = [];
+  for (const a of exe.pre) {
+    args.push(a);
+  }
+  for (const a of ["-p", "--model", "sonnet", "--permission-mode", "bypassPermissions", "--allowedTools", "RemoteTrigger,ToolSearch,Skill", "--no-session-persistence"]) {
+    args.push(a);
+  }
+  const env2 = new Map<string, string>();
+  env2.set("CREW_DISABLE", "1");
+  if (p != null && p.dir !== "") {
+    env2.set("CLAUDE_CONFIG_DIR", p.dir);
+  }
+  const child = spawnChild(exe.program, args, { cwd: o.home, env: env2, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+  await child.write(instructions(trigger, env, c.dir, c.model, c.text, Date.now() as i64));
+  await child.closeStdin();
+  const out = await timeout(readAll(child), 300000);
+  try {
+    await child.wait();
+  } catch (e) {
+    // its answer is what counts
+  }
+  return parseOutcome(out, trigger, env);
+}
+
+async function readAll(child: ChildProcess): Promise<string> {
+  let out = "";
+  while (true) {
+    const chunk = await child.readStdout();
+    if (chunk === "") {
+      return out;
+    }
+    out = `${out}${chunk}`;
+  }
+}
+
+async function cloudStart(o: RunnerOptions, c: Command, now: Offer): Promise<void> {
+  while (cloudBusy) {
+    await delay(2000);
+  }
+  cloudBusy = true;
+  const profile = c.profile ?? "";
+  try {
+    await call({ op: "cloud-report", as: o.name, session: c.session, status: "starting" });
+    const known = readRoutines(o).find((x) => x.profile === profile);
+    const env = envSetting(profile) !== "" ? envSetting(profile) : known != null ? known.env : "";
+    let r = await routineCall(o, c, now, known != null ? known.trigger : "", env);
+    // The routine is gone (deleted at claude.ai): make a new one.
+    if (r.error !== "" && known != null) {
+      tell(o.log, `crew runner ${o.name}: cloud ${c.session} on ${profile}: routine ${known.trigger}: ${r.error}; making a new one`);
+      saveRoutine(o, profile, "", "");
+      r = await routineCall(o, c, now, "", env);
+    }
+    if (r.trigger !== "") {
+      saveRoutine(o, profile, r.trigger, r.env);
+    }
+    if (r.error !== "") {
+      tell(o.log, `crew runner ${o.name}: cloud ${c.session} on ${profile} failed: ${r.error}`);
+      await call({ op: "cloud-report", as: o.name, session: c.session, status: "failed", error: r.error });
+    } else {
+      tell(o.log, `crew runner ${o.name}: cloud ${c.session} on ${profile}: session ${r.session} (routine ${r.trigger})`);
+      await call({ op: "cloud-report", as: o.name, session: c.session, status: "started", cloudSession: r.session });
+    }
+  } catch (e) {
+    tell(o.log, `crew runner ${o.name}: cloud ${c.session} on ${profile}: ${e.message}`);
+    try {
+      await call({ op: "cloud-report", as: o.name, session: c.session, status: "failed", error: e.message });
+    } catch (e2) {
+      // the hub hears it from the next one
+    }
+  } finally {
+    cloudBusy = false;
   }
 }

@@ -1,4 +1,5 @@
 // crew: task delegation between Claude sessions on a local network.
+import { sessionUrl } from "./cloudstart";
 import { ArgParser, ParsedArgs } from "velt/cli";
 import { args, exit } from "velt/process";
 import { platform, hostname } from "velt/os";
@@ -14,7 +15,7 @@ import { ProfileRow, Handoff, kTokens } from "./fleet";
 import { PrRow } from "./prs";
 import { mkdirSync, realpathSync, readDirSync, statSync } from "velt/fs";
 import { exec } from "velt/process/child";
-import { Session, Runner, Alert, HandoffRecord, LoginRecord, Memory, Question } from "./store";
+import { CloudStart, Session, Runner, Alert, HandoffRecord, LoginRecord, Memory, Question } from "./store";
 import { optionOf, durationMs } from "./questions";
 import { Todo } from "./todos";
 import { HttpServer } from "http-server";
@@ -161,6 +162,10 @@ Loose ends (what you still have to follow up; the hub reminds you with REMIND li
   crew answer <id> <n | text>     answer one: an option's number, or your own words
 
 The coordinator and memory:
+  crew spawn --cloud <brief>|--task <id> [--model m] [--profile p|any] [--repo url]
+                                  a Claude Code cloud session, started by a runner's profile (CREW_CLOUD_ENV,
+                                  CREW_CLOUD_REPO); it joins the crew and takes the task
+  crew cloud                      the cloud sessions crew started
   crew spawn --task <id> [...]    a session for task #id: its brief, its model; the task is assigned to it
   crew spawn ... --coordinator    start the coordinator: one at a time, joins as maintainer and
                                   github (or --tags), passes the role on when it hands over
@@ -229,6 +234,7 @@ function parser(): ArgParser {
     .option("tag", {})
     .flag("force", {})
     .flag("coordinator", {})
+    .flag("cloud", {})
     .option("recommend", {})
     .option("decide-after", {})
     .flag("wait", {})
@@ -327,6 +333,8 @@ function eventLine(e: Event): string {
   switch (e.kind) {
     case "msg":
       return `MSG from ${e.from}${e.to == null ? " (to all)" : (e.to ?? "").startsWith("tag:") || (e.to ?? "").startsWith("machine:") ? ` (to ${e.to ?? ""})` : ""}: ${e.text}`;
+    case "cloud":
+      return `CLOUD${task} ${e.text}`;
     case "task.new":
       return `NEW TASK${task} from ${e.from}: ${e.text}  (crew show ${e.task}; crew claim ${e.task})`;
     case "task.claimed":
@@ -813,6 +821,18 @@ async function run(argv: string[]): Promise<void> {
     case "spawn": {
       const bodyFile = a.get("body-file");
       const prompt = bodyFile != null ? readFileSync(bodyFile) : rest(a, 1);
+      if (a.flag("cloud")) {
+        // A Claude Code cloud session, started through a runner's profile (its routine).
+        if (prompt.trim() === "" && a.getInt("task") == null) {
+          throw new UsageError("crew spawn --cloud <brief> | crew spawn --cloud --task <id>  [--model m] [--profile p|any] [--repo <github url>]");
+        }
+        const cs = JSON.parse<CloudStart>(await call({
+          op: "cloud-spawn", as: whoAmI(asFlag), text: prompt, task: a.getInt("task") ?? 0, model: a.get("model") ?? "",
+          profile: a.get("profile") ?? "any", repo: a.get("repo") ?? "",
+        }));
+        console.log(`${cs.id} queued: ${cs.runner}/${cs.profile} starts a cloud session${cs.model !== "" ? ` on ${cs.model}` : ""} in ${cs.repo}; CLOUD lines on your watch say when it started and joined (crew cloud lists them)`);
+        return;
+      }
       if (prompt.trim() === "" && a.getInt("task") == null && !a.flag("coordinator")) {
         throw new UsageError("crew spawn <prompt> | crew spawn --task <id> (a session for that task, on its model, the task assigned to it)");
       }
@@ -824,6 +844,24 @@ async function run(argv: string[]): Promise<void> {
         task: a.getInt("task") ?? 0,
       }));
       console.log(`${s.id} queued on ${s.runner} (mode ${s.mode}${(s.profile ?? "") !== "" ? `, profile ${s.profile ?? ""}` : ""}); it joins the crew as ${s.agent}. Its replies arrive on your watch as SESSION lines; crew log ${s.id} shows it all`);
+      return;
+    }
+    case "started": {
+      // crew started <cloud start id>: a cloud worker crew started, checking in.
+      const id = a.positionals[1] ?? "";
+      if (id === "") {
+        throw new UsageError("crew started <cloud start id, from your brief>");
+      }
+      const cs = JSON.parse<CloudStart>(await call({ op: "cloud-started", as: whoAmI(asFlag), session: id }));
+      console.log(cs.task > 0 ? `you are ${cs.id} for ${cs.by}; task #${cs.task} is assigned to you: crew claim ${cs.task}, then crew show ${cs.task}` : `you are ${cs.id} for ${cs.by}; your brief is your work`);
+      return;
+    }
+    case "cloud": {
+      const list = JSON.parse<CloudStart[]>(await call({ op: "cloud-starts", as: asFlag ?? "" }));
+      if (list.length === 0) console.log("no cloud sessions started by crew yet (crew spawn --cloud)");
+      for (const c of list.slice(list.length > 20 ? list.length - 20 : 0)) {
+        console.log(`${c.id} ${c.status} ${c.runner}/${c.profile}${c.model !== "" ? ` ${c.model}` : ""}${c.agent !== "" ? ` as ${c.agent}` : ""}${c.session !== "" ? ` ${sessionUrl(c.session)}` : ""}: ${c.title}  (by ${c.by}, ${ago(c.updated)})${c.error !== "" ? `  [${c.error}]` : ""}`);
+      }
       return;
     }
     case "model": {

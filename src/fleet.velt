@@ -3,8 +3,9 @@
 // and synchronous like the rest of the Store, so tests drive it directly.
 
 import { modelFor, modelOutUntil, familyOf, scopedFamily, modelLabel, plainModel, windowName } from "./models";
+import { cloudBrief, sessionUrl } from "./cloudstart";
 import { ImageIn, checkImages } from "./claude";
-import { Store, Runner, Session, Command, Line, CrewError, OPERATOR, ProfileInfo, UsageWindow, Task, Agent, LoginRecord, Memory } from "./store";
+import { CloudStart, Store, Runner, Session, Command, Line, CrewError, OPERATOR, ProfileInfo, UsageWindow, Task, Agent, LoginRecord, Memory } from "./store";
 
 // Claude Code's permission modes a session can run in. bypassPermissions (the default) only on
 // a runner that allows it: every runner does unless started with --no-bypass.
@@ -1264,4 +1265,125 @@ export function spawnForTask(st: Store, by: string, id: i64, on: string | null, 
   const s = spawnSession(st, by, on, os ?? t.os, dir, brief, mode, model !== "" ? model : (t.model ?? ""), `#${t.id} ${t.title}`, now, profile, force);
   st.assign(by === t.from || by === OPERATOR ? by : lead, t.id, s.agent, now);
   return s;
+}
+
+// ---- cloud sessions (cloudstart.velt) ----
+
+// Who may start a cloud session: the operator, the coordinator, and trusted members (not a cloud
+// session itself).
+function mayStartCloud(st: Store, who: string): bool {
+  if (who === OPERATOR || (st.lead() !== "" && who === st.lead())) {
+    return true;
+  }
+  const a = st.s.agents.find((x) => x.name === who);
+  return a != null && (a.tags.includes("trusted") || a.tags.includes("maintainer")) && !a.tags.includes("cloud");
+}
+
+// Asks a runner to start a Claude Code cloud session under one of its profiles: for task #task
+// (its brief and model, the task assigned to it once it joins) or with `text` as its brief.
+export function spawnCloud(st: Store, by: string, text: string, task: i64, model: string, profile: string, repo: string, now: i64): CloudStart {
+  if (!mayStartCloud(st, by)) {
+    throw new CrewError(403, "only the operator, the coordinator or a trusted member starts cloud sessions");
+  }
+  let body = text;
+  let title = firstLine(text, 80);
+  let m = model;
+  if (task > 0) {
+    const t = st.task(task);
+    if (t.status !== "open") {
+      throw new CrewError(409, `task #${task} is ${t.status}${t.claimedBy != null ? ` (by ${t.claimedBy})` : ""}`);
+    }
+    body = text !== "" ? `${text}\n\n# Task #${t.id}: ${t.title}\n\n${t.body}` : `# Task #${t.id}: ${t.title}\n\n${t.body}`;
+    title = `#${t.id} ${t.title}`;
+    if (m === "") {
+      m = t.model ?? "";
+    }
+  }
+  if (body.trim() === "") {
+    throw new CrewError(400, "a cloud session needs a brief or a task");
+  }
+  if (m !== "" && !plainModel(m)) {
+    throw new CrewError(400, `not a model name: ${m}`);
+  }
+  if (repo === "") {
+    throw new CrewError(400, "which repository does it work in? --repo <github url> (or CREW_CLOUD_REPO on the hub)");
+  }
+  let runnerName = "";
+  let prof = profile;
+  if (profile === "" || profile === "any") {
+    const pick = pickAny(st, null, null, now, "", true);
+    runnerName = pick.runner;
+    prof = pick.name;
+  } else {
+    runnerName = pickRunner(st, null, null, now, profile).name;
+  }
+  const n = st.s.nextCloud ?? 1;
+  st.s.nextCloud = n + 1;
+  const id = `c${n}`;
+  const cs: CloudStart = {
+    id, by, runner: runnerName, profile: prof, model: ownCopy(m), repo: ownCopy(repo), task, title: ownCopy(title),
+    status: "queued", at: now, updated: now, session: "", agent: "", error: "",
+  };
+  const list = st.s.cloudStarts ?? [];
+  list.push(cs);
+  st.s.cloudStarts = list.length > 100 ? list.slice(list.length - 100) : list;
+  const c = st.s.nextCommand ?? 1;
+  st.s.nextCommand = c + 1;
+  st.commands.push({ n: c, runner: runnerName, session: id, kind: "cloud", text: cloudBrief(id, by, task, body), dir: ownCopy(repo), mode: "", model: ownCopy(m), resume: "", profile: prof, agent: "", by });
+  st.emit(now, "cloud", by, null, task, `${id} queued: a cloud session on ${runnerName}/${prof}${m !== "" ? ` (${modelLabel(m)})` : ""}: ${title}`);
+  return cs;
+}
+
+export function cloudStart(st: Store, id: string): CloudStart {
+  const cs = (st.s.cloudStarts ?? []).find((x) => x.id === id);
+  if (cs == null) {
+    throw new CrewError(404, `no cloud start ${id}`);
+  }
+  return cs;
+}
+
+// The runner: starting, started (with the cloud session's id), or failed.
+export function cloudReport(st: Store, runnerName: string, id: string, status: string, session: string, error: string, now: i64): CloudStart {
+  runnerSeen(st, runnerName, now);
+  const cs = cloudStart(st, id);
+  if (cs.runner !== runnerName) {
+    throw new CrewError(403, `${id} is ${cs.runner}'s`);
+  }
+  if (status !== "starting" && status !== "started" && status !== "failed") {
+    throw new CrewError(400, `unknown status ${status}`);
+  }
+  if (cs.status === "joined") {
+    return cs;
+  }
+  cs.status = status;
+  cs.updated = now;
+  if (session !== "") {
+    cs.session = ownCopy(session);
+  }
+  cs.error = ownCopy(error);
+  if (status === "started") {
+    st.emit(now, "cloud", "crew", cs.by, cs.task, `${id} started on ${cs.runner}/${cs.profile}: ${sessionUrl(session)} (it joins the crew when its setup has run)`);
+  } else if (status === "failed") {
+    st.emit(now, "cloud", "crew", cs.by, cs.task, `${id} could not start a cloud session on ${cs.runner}/${cs.profile}: ${error}`);
+  }
+  return cs;
+}
+
+// The cloud session, once it has joined: `crew started <id>`. Its task is assigned to it.
+export function cloudStarted(st: Store, who: string, id: string, now: i64): CloudStart {
+  const cs = cloudStart(st, id);
+  if (cs.agent !== "" && cs.agent !== who) {
+    throw new CrewError(409, `${id} is ${cs.agent}`);
+  }
+  cs.agent = ownCopy(who);
+  cs.status = "joined";
+  cs.updated = now;
+  if (cs.task > 0) {
+    const t = st.task(cs.task);
+    if (t.status === "open") {
+      st.assign(OPERATOR, cs.task, who, now);
+    }
+  }
+  st.emit(now, "cloud", who, cs.by, cs.task, `${id} joined the crew as ${who}${cs.task > 0 ? ` for #${cs.task}` : ""}`);
+  return cs;
 }

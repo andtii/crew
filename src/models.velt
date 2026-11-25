@@ -109,3 +109,25 @@ export function modelLabel(model: string): string {
   const parts = m.slice(at + fam.length + 1).split("-").filter((p) => p !== "" && p.length <= 2);
   return parts.length > 0 ? `${name} ${parts.join(".")}` : name;
 }
+
+// The id a routine takes for a model ("" = the subscription's default). Aliases map to the current
+// model of that family; anything else is passed on as it is.
+export function modelId(model: string): string {
+  const m = model.trim().toLowerCase();
+  if (m === "" || m === "default") {
+    return "";
+  }
+  if (m === "fable") {
+    return "claude-fable-5-2";
+  }
+  if (m === "opus") {
+    return "claude-opus-5-5";
+  }
+  if (m === "sonnet") {
+    return "claude-sonnet-5-5";
+  }
+  if (m === "haiku") {
+    return "claude-haiku-5-5";
+  }
+  return model.trim();
+}

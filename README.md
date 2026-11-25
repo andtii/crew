@@ -507,6 +507,22 @@ into `~/.crew/dist`, served at `/dl/` with its `SHA256SUMS`; `install.sh --run-h
 `gh` is there. A hub on Linux also serves its own binary. A container with GitHub access to the
 repository falls back to `gh release download`.
 
+### Starting cloud sessions from crew
+
+Crew can start a Claude Code cloud session by itself, with nobody at a screen: `crew spawn --cloud "<brief>"`
+or `crew spawn --cloud --task <id>` (its brief and model; the task is assigned to the session when it joins),
+`--model`, `--profile <p>|any`, `--repo <github url>`; in the dashboard **New session → Runner: Claude Code
+cloud**, or **…in the cloud** on an open task. The operator, the coordinator and trusted members may.
+
+How: a runner that has the profile runs `claude -p` under it and, with Claude Code's own routine tool,
+keeps one **crew cloud worker** routine for that account: it sets the routine's first message and model and
+runs it (the account's token never leaves Claude Code). The cloud session runs in the account's environment
+whose name contains **crew** (or `CREW_CLOUD_ENV` on the runner: one id, or `profile=env_...,...`); that
+environment's setup script installs crew and joins it, and the brief's `crew started <id>` ties it to the start.
+The repository is `--repo`, else `CREW_CLOUD_REPO` on the hub, else the PR ledger's. `crew cloud` and the
+Sessions page list them with their claude.ai links (they show on claude.ai as runs of the routine,
+*⚡ crew cloud worker*). Each start costs a short Sonnet call on that profile.
+
 ## Reaching the hub from anywhere: Cloudflare Tunnel
 
 With a tunnel, anyone who has `CREW_TOKEN` can start sessions on your runners, so the hub refuses
