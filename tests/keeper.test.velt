@@ -76,3 +76,24 @@ export function test_fresh_start_limit_and_alert() {
   assertEq(keepCoordinator(st, 20 * MIN), "");
   assert(conditions(st, 20 * MIN).some((x) => x.key === "coordinator:down"));
 }
+
+// A fresh coordinator takes over what the one before it left running.
+export function test_fresh_coordinator_adopts() {
+  const st = setUp();
+  const c = spawnSession(st, OPERATOR, "pc", null, "", "/maintain", "", "", "coordinator", 0, "", true, "coordinator", [], "", true);
+  report(st, "pc", c.id, [], "working", "", -1.0, "", "", 1 * MIN);
+  const w = spawnSession(st, c.agent, "pc", null, "", "work", "", "", "", 1 * MIN, "", true);
+  report(st, "pc", w.id, [], "working", "w1", -1.0, "", "", 1 * MIN);
+  const t = st.post(c.agent, "do it", "", null, null, [], 1 * MIN);
+  // It fails before it ever got a Claude session id: nothing to resume.
+  report(st, "pc", c.id, [], "failed", "", -1.0, "exit code 1", "", 2 * MIN);
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [w.id], 2 * MIN);
+  assert(keepCoordinator(st, 2 * MIN).startsWith("started s"));
+  const fresh = coordinatorOf(st);
+  assert(fresh != null);
+  assertEq(st.sessions.find((x) => x.id === w.id)?.by ?? "", fresh?.agent ?? "");
+  assertEq(st.task(t.id).from, fresh?.agent ?? "");
+  const h = (st.s.handoffs ?? [])[0];
+  assertEq(`${h.fromSession}>${h.toSession}`, `${c.id}>${fresh?.id ?? ""}`);
+  assert(fresh?.lines.some((l) => l.text.includes(`session ${w.id}`)) ?? false);
+}

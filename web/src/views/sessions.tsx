@@ -91,6 +91,7 @@ export function Sessions() {
                         <span class={`machine os-${s.os}`} title={`Runs on ${s.runner} (${osLabel(s.os)})`}>
                             {s.runner}
                         </span>
+                        {depth === 0 && s.by && s.by !== 'operator' && <span title="Started by">by {s.by}</span>}
                         {s.profile && <span>{s.profile}</span>}
                         <span class={s.wantModel ? 'warn' : ''} title={s.wantModel ? `Asked ${modelLabel(s.wantModel)}; its week is used up` : 'Model'}>{sessionModel(s)}</span>
                         {s.cost > 0 && <span>{money(s.cost)}</span>}

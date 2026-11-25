@@ -68,8 +68,42 @@ export function keepCoordinator(st: Store, now: i64): string {
   tries.push(now);
   st.s.keeperTries = tries;
   try {
-    const s = spawnSession(st, OPERATOR, setup.runner, null, setup.dir, setup.prompt, "", setup.model ?? "", "coordinator", now, setup.profile, true, "coordinator", setup.tags, "", true);
-    st.emit(now, "coordinator", "crew", null, 0, `started a new coordinator ${s.id} on ${s.runner}: none was running${last != null ? ` (${last.id} ${last.status})` : ""}`);
+    // What the coordinators before it left running: it takes them over, as in a handover.
+    const olds = st.sessions.filter((x) => (x.role ?? "") === "coordinator" && ended(x)).map((x) => x.agent);
+    const kids = st.sessions.filter((x) => olds.includes(x.by) && !ended(x));
+    const posted = st.s.tasks.filter((t) => olds.includes(t.from) && (t.status === "open" || t.status === "claimed"));
+    const held = st.s.tasks.filter((t) => t.status === "claimed" && t.claimedBy != null && olds.includes(t.claimedBy ?? ""));
+    const lines: string[] = [];
+    for (const x of kids) {
+      lines.push(`- session ${x.id} (${x.agent}) on ${x.runner}, ${x.status}: ${x.title}`);
+    }
+    for (const t of posted) {
+      lines.push(`- task #${t.id} (${t.status}${t.claimedBy != null ? ` by ${t.claimedBy}` : ""}): ${t.title}`);
+    }
+    const inherit = lines.length > 0 ? `\n\n[crew] You start fresh: the coordinator before you (${last != null ? `${last.id}, ${last.status}` : "gone"}) could not be resumed. You take over what it left (crew sessions, crew tasks; crew memory coordinator-live has its notes):\n${lines.join("\n")}` : "";
+    const s = spawnSession(st, OPERATOR, setup.runner, null, setup.dir, `${setup.prompt}${inherit}`, "", setup.model ?? "", "coordinator", now, setup.profile, true, "coordinator", setup.tags, "", true);
+    for (const x of kids) {
+      x.by = s.agent;
+    }
+    for (const t of posted) {
+      t.from = s.agent;
+    }
+    for (const t of held) {
+      t.claimedBy = s.agent;
+      t.notes.push({ at: now, by: "crew", text: `taken over by the new coordinator ${s.agent}` });
+    }
+    if (last != null) {
+      const hid = st.s.nextHandoff ?? 1;
+      st.s.nextHandoff = hid + 1;
+      const records = st.s.handoffs ?? [];
+      records.push({
+        id: hid, at: now, from: last.agent, fromSession: last.id, to: s.agent, toSession: s.id, runner: s.runner, profile: s.profile ?? "",
+        notes: `started fresh by crew: ${last.id} ${last.status} and could not be resumed`, sessions: kids.map((x) => x.id),
+        tasks: posted.map((t) => t.id).concat(held.map((t) => t.id)), auto: "crew keeper",
+      });
+      st.s.handoffs = records.length > 100 ? records.slice(records.length - 100) : records;
+    }
+    st.emit(now, "coordinator", "crew", null, 0, `started a new coordinator ${s.id} on ${s.runner}: none was running${last != null ? ` (${last.id} ${last.status})` : ""}; it takes over ${kids.length} session(s), ${posted.length + held.length} task(s)`);
     return `started ${s.id}`;
   } catch (e) {
     st.emit(now, "coordinator", "crew", null, 0, `could not start a coordinator: ${e.message}`);
