@@ -332,6 +332,12 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, no
   env.set("CREW_SESSION", c.session);
   env.set("CREW_SPAWNED_BY", c.by);
   env.set("CREW_HUB", hub);
+  // Git Bash (Claude Code's shell on Windows) would rewrite "/Users/..." in crew's arguments into
+  // "C:/Program Files/Git/Users/...": a Mac folder given from Windows must arrive as typed.
+  if (platform() === "win32") {
+    env.set("MSYS_NO_PATHCONV", "1");
+    env.set("MSYS2_ARG_CONV_EXCL", "*");
+  }
   if (o.self !== "") {
     env.set("PATH", sessionPath(o.self, process.env.PATH ?? process.env.Path ?? "", platform()));
     env.set("CREW_EXE", o.self);
