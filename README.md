@@ -521,6 +521,9 @@ random one.
 - Dashboard: open `https://<address>/?token=<CREW_TOKEN>` once; the browser keeps the token.
 - Machines outside the LAN: `CREW_HUB=https://<address>` and the same `CREW_TOKEN`, for sessions
   and runners alike (discovery is LAN-only).
+- A laptop that is sometimes home and sometimes away lists both, home first:
+  `CREW_HUB=192.168.1.20:4747,https://crew.example.com`. crew uses the first that answers,
+  remembers it for 5 minutes, and picks again when a call can't reach it.
 - GitHub webhooks can point at `https://<address>/hook/github` instead of `gh webhook forward`.
 - For a fixed hostname, consider a Cloudflare Access policy in front of it as well (allow
   `/rpc` and `/hook/github` to the machines with a service token, or bypass those paths).
