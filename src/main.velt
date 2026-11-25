@@ -943,9 +943,12 @@ async function run(argv: string[]): Promise<void> {
         op: "relieve", as: whoAmI(asFlag), session: sessionArg(a), text: a.get("reason") ?? rest(a, 2),
         force: a.flag("now"), profile: a.get("profile") ?? "",
       }));
-      console.log(a.flag("now") || (s.continues ?? "") !== ""
-        ? `crew handed ${sessionArg(a)} over to ${s.agent} (${s.id} on ${s.runner}/${s.profile ?? ""}) from its transcript`
-        : `${s.id} was asked to wind down and hand over; you hear HANDOFF when it has`);
+      // A successor comes back when crew handed over itself; the session itself when it was only
+      // asked (a session that continues an earlier one says so too: that is not this handover).
+      const asked = sessionArg(a);
+      console.log(s.id !== asked && s.agent !== asked
+        ? `crew handed ${asked} over to ${s.agent} (${s.id} on ${s.runner}/${s.profile ?? ""}) from its transcript`
+        : `${s.id} was asked to wind down and hand over${(a.get("profile") ?? "") !== "" ? ` to profile ${a.get("profile")}` : ""}; you hear HANDOFF when it has`);
       return;
     }
     case "ask": {
