@@ -719,11 +719,29 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
   let profile = asked === "" ? "any" : asked;
   if (profile === "any") {
     // A successor replaces the session handing over (it stops after), so it needs no free room;
-    // with --keep both run, and the room counts.
-    const pick = pickAny(st, on, os, now, avoid, !keep);
+    // with --keep both run, and the room counts. Its work in progress (worktrees, builds) is on
+    // the machine it ran on: stay there, on another profile, else on the same one if it isn't
+    // limited (a context handover), and only then go to another machine.
+    let pick: ProfileRow | null = null;
+    if (on == null && os == null && me != null) {
+      try {
+        pick = pickAny(st, me.runner, null, now, avoid, !keep);
+      } catch (e) {
+        try {
+          pick = pickAny(st, me.runner, null, now, "", !keep);
+        } catch (e2) {
+          pick = null;
+        }
+      }
+    }
+    if (pick == null) {
+      pick = pickAny(st, on, os, now, avoid, !keep);
+    }
     profile = pick.name;
     target = pick.runner;
   }
+  const moved = me != null && target != null && target !== me.runner;
+  const elsewhere = moved && me != null ? `Note: you run on ${target ?? ""}, not on ${me.runner} where this work ran (in ${me.dir}). Its local worktrees and build output are not here: continue from the pushed branches; if something only exists on ${me.runner}, say so in your report.\n\n` : "";
   const mine = st.sessions.filter((x) => x.by === who && !ended(x));
   const posted = st.s.tasks.filter((t) => t.from === who && (t.status === "open" || t.status === "claimed"));
   const held = st.s.tasks.filter((t) => t.status === "claimed" && t.claimedBy === who);
@@ -741,10 +759,11 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
   const role = me != null ? (me.title.startsWith("continues ") ? me.title : `continues ${me.id}: ${me.title}`) : `continues ${who}`;
   const header = `[crew handoff] You continue the work of ${who}${me != null ? ` (${me.id})` : ""}, which handed over${auto !== "" ? ` (${auto})` : " because its subscription is running low"}. ${by} started that work and hears from you now; end each turn with a short report for them. ` +
     `What you inherit (crew tasks, crew sessions, crew log <id>):\n${lines.length > 0 ? lines.join("\n") : "- no tasks or sessions"}\n\n` +
-    `First: start \`crew watch\` with the Monitor tool; then read the notes below and check the branch and working tree before you change anything. When your own profile runs low (USAGE LOW on your watch, or crew usage), wind down and hand over the same way. The notes:\n\n`;
+    `${elsewhere}First: start \`crew watch\` with the Monitor tool; then read the notes below and check the branch and working tree before you change anything. When your own profile runs low (USAGE LOW on your watch, or crew usage), wind down and hand over the same way. The notes:\n\n`;
   // The successor's folder: the one asked for, else the session's, if it looks like a path at
-  // all (a damaged one would keep it from starting: the runner's first root instead).
-  const inherited = dir !== "" ? dir : (me != null ? plausibleDir(me.dir) : "");
+  // all (a damaged one would keep it from starting: the runner's first root instead), and only on
+  // the same machine: another machine starts in its own first root.
+  const inherited = dir !== "" ? dir : (me != null && !moved ? plausibleDir(me.dir) : "");
   const next = spawnSession(st, by, target, os, inherited, `${header}${brief}`,
     mode !== "" ? mode : (me != null ? me.mode : ""), model !== "" ? model : (me != null ? me.model : ""), role, now, profile,
     !keep, me != null ? (me.role ?? "") : "", me != null ? (me.tags ?? []) : [], me != null ? me.id : "");

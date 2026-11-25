@@ -840,3 +840,26 @@ export function test_remove_ended_sessions() {
   assertEq(removeSessions(st, OPERATOR, [a.id, "s99"], 3).join(","), a.id);
   assertEq(st.sessions.map((s) => s.id).join(","), b.id);
 }
+
+// A handover stays on the machine the work is on (its worktrees and builds are there): another
+// profile there, else the same one when it isn't limited (a context handover). Moved to another
+// machine, the successor starts in that machine's own folder and is told where the work was.
+export function test_handoff_stays_on_the_machine() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "PC", "win32", ["C:/Dev"], true, [], 0, [], [info("a", true)]);
+  runnerJoin(st, "mac", "mac.local", "darwin", ["/Users/u/dev"], true, [], 0, [], [info("c", true)]);
+  applyUsage(st, "mac", "c", [{ window: "seven_day", utilization: 0.1, resetsAt: 999999999, status: "allowed" }], 1);
+  applyUsage(st, "pc", "a", [{ window: "seven_day", utilization: 0.6, resetsAt: 999999999, status: "allowed" }], 1);
+  const w = spawnSession(st, "lead", "pc", null, "C:\\Dev\\velt\\main", "track C", "", "", "", 1, "a", true);
+  report(st, "pc", w.id, [], "working", "cid", -1.0, "", "", 2, "a");
+  // Context handover: the PC's only profile is fine, so the successor stays there, in the folder.
+  const h = handoff(st, w.agent, "notes", null, null, "any", "", "", "", false, 3);
+  assertEq(`${h.successor.runner}/${h.successor.profile ?? ""} ${h.successor.dir}`, "pc/a C:\\Dev\\velt\\main");
+  // The PC's profile is spent: the next one moves to the Mac, in its own folder, and is told.
+  report(st, "pc", h.successor.id, [], "working", "cid2", -1.0, "", "", 4, "a");
+  applyUsage(st, "pc", "a", [{ window: "seven_day", utilization: 1.0, resetsAt: 999999999, status: "rejected" }], 5);
+  const h2 = handoff(st, h.successor.agent, "notes", null, null, "any", "", "", "", false, 6);
+  assertEq(`${h2.successor.runner} ${h2.successor.dir}`, "mac ");
+  const start = takeCommands(st, "mac").find((c) => c.session === h2.successor.id);
+  assert(start != null && start.text.includes("not on pc where this work ran"));
+}
