@@ -488,3 +488,9 @@ input.full { width: 100%; }
 .coord-form .check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); }
 .chip.keep { border: 1px solid var(--line); cursor: pointer; background: var(--chip); color: var(--dim); }
 .chip.keep.on { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, var(--line)); }
+
+/* The machine a session runs on, in the session list. */
+.sess-meta .machine { font-weight: 600; padding: 0 6px; border-radius: 4px; background: var(--chip); }
+.sess-meta .machine.os-darwin { color: var(--accent); }
+.sess-meta .machine.os-win32 { color: var(--ok); }
+.sess-meta .machine.os-linux { color: var(--warn); }
