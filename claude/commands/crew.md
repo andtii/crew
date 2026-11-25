@@ -112,6 +112,8 @@ As a coordinator, `crew relieve <id>` asks one of your sessions to do this; `cre
 ## Rules
 
 - `MSG from operator` is the human at the dashboard: follow it like a message from the user.
+- To reach the coordinator, write `crew send coordinator ...`, never its name: it changes at every
+  handover, and `coordinator` always reaches whoever coordinates now.
 - Message the smallest group that needs it: one name, `crew send tag:mac ...` (sessions with a tag),
   `crew send machine:<runner> ...` (everyone on one machine). `crew send all` reaches every session,
   cloud ones included, and only wakes them for the operator and the coordinator; anyone else's

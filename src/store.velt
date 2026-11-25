@@ -690,8 +690,16 @@ export class Store {
       if (this.s.agents.filter((a) => a.name !== from && inGroup(a, to)).length === 0) {
         throw new CrewError(404, `nobody in ${to} (crew who lists names, tags and machines)`);
       }
-    } else if (to !== "all" && this.agent(to) == null) {
-      throw new CrewError(404, `no agent ${to} (crew who lists them)`);
+    } else if (to !== "all" && to !== COORDINATOR && this.agent(to) == null) {
+      // A coordinator that has handed over or restarted: the message goes to whoever coordinates now.
+      if (this.sessions.some((x) => x.agent === to && (x.role ?? "") === "coordinator")) {
+        this.emit(now, "msg", from, COORDINATOR, 0, `(to ${to}, now the coordinator's) ${text}`);
+        return;
+      }
+      throw new CrewError(404, `no agent ${to} (crew who lists them; crew send coordinator reaches whoever coordinates)`);
+    }
+    if (to === COORDINATOR && this.lead() === "") {
+      throw new CrewError(409, "no coordinator is running right now");
     }
     this.emit(now, "msg", from, to === "all" ? null : to, 0, text);
     if (to === "all" && quiet) {
