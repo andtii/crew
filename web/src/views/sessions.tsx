@@ -70,6 +70,11 @@ export function Sessions() {
                     )}
                     <span class="sess-meta">
                         <span class={`chip st-${s.status}`}>{s.status}</span>
+                        {/* Which machine it runs on: workers sit under the session that started them,
+                            so a Mac worker under a PC coordinator would otherwise look like the rest. */}
+                        <span class={`machine os-${s.os}`} title={`Runs on ${s.runner} (${osLabel(s.os)})`}>
+                            {s.runner}
+                        </span>
                         {s.profile && <span>{s.profile}</span>}
                         {s.cost > 0 && <span>{money(s.cost)}</span>}
                         <span>{s.status === 'working' ? `turn ${s.turns + 1}` : `${s.turns} turns`} · {s.steps ?? 0} steps</span>
