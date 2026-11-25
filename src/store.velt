@@ -168,7 +168,7 @@ export type Question = {
 export type Memory = { name: string; text: string; updated: i64; by: string };
 
 // How the last coordinator was started, so the dashboard starts the next one the same way.
-export type CoordinatorSetup = { runner: string; dir: string; profile: string; prompt: string; tags: string[]; keep?: bool };
+export type CoordinatorSetup = { runner: string; dir: string; profile: string; prompt: string; tags: string[]; keep?: bool; model?: string };
 
 // A Claude Code session a runner started for the crew.
 export type Session = {
@@ -188,6 +188,8 @@ export type Session = {
   turns: i64; // turns finished
   steps?: i64; // tool calls so far, all turns: moves while a turn runs (turns and cost change when it ends)
   context?: i64; // tokens in its context now (the last prompt it sent, cache included)
+  runModel?: string; // the model Claude Code says it runs (model is what was asked, "" = its default)
+  wantModel?: string; // the model asked for, while crew runs another because its week is used up
   tokensOut?: i64; // output tokens, all turns
   tokensSpent?: i64; // every token sent and written, all turns
   contextWarned?: i64; // told about its context (automatic handovers off)

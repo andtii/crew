@@ -1,0 +1,78 @@
+import { emptyState, Store, OPERATOR, ProfileInfo } from "../src/store";
+import { runnerJoin, spawnSession, report, takeCommands, setSessionModel, followModels, profileRows } from "../src/fleet";
+import { familyOf, modelLabel, windowName, modelFor } from "../src/models";
+
+const MIN: i64 = 60000;
+const DAY: i64 = 86400000;
+
+function setUp(): Store {
+  const st = new Store(emptyState());
+  const info: ProfileInfo[] = [{ name: "andy", note: "", account: "", loggedIn: true, limitedUntil: 0, limit: "" }];
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0, ["andy"], info);
+  return st;
+}
+
+export function test_names() {
+  assertEq(familyOf("claude-fable-5-2"), "fable");
+  assertEq(familyOf("opus[1m]"), "opus");
+  assertEq(familyOf("claude-sonnet-5-5"), "sonnet");
+  assertEq(familyOf(""), "");
+  assertEq(modelLabel("claude-fable-5-2"), "Fable 5.2");
+  assertEq(modelLabel("claude-opus-5-5"), "Opus 5.5");
+  assertEq(modelLabel("opus"), "Opus");
+  assertEq(windowName("seven_day_overage_included"), "seven_day_fable");
+  assertEq(modelFor(null, "fable", 0), "fable");
+}
+
+// The Fable week runs out mid-session: the session goes on with Opus on the same profile (the
+// profile isn't taken out), and back to Fable once that week has reset.
+export function test_falls_back_and_returns() {
+  const st = setUp();
+  const s = spawnSession(st, "lead", "mac", null, "", "go", "", "fable", "", 0, "andy");
+  takeCommands(st, "mac");
+  report(st, "mac", s.id, [], "working", "c1", -1.0, "", "", 1 * MIN, "andy");
+  report(st, "mac", s.id, [{ kind: "limit", text: "usage limit reached (seven_day_overage_included)" }], "", "", -1.0, "", "", 2 * MIN, "andy", 3 * DAY,
+    [{ window: "seven_day_overage_included", utilization: 1.0, resetsAt: 3 * DAY, status: "rejected" }]);
+  const p = profileRows(st, 2 * MIN).find((x) => x.name === "andy");
+  assertEq(p?.state ?? "", "ready");
+  const cmd = takeCommands(st, "mac");
+  assertEq(cmd.map((c) => `${c.kind}:${c.text}`).join(","), "model:opus");
+  assertEq(st.sessions[0].model, "opus");
+  assertEq(st.sessions[0].wantModel ?? "", "fable");
+  // Nothing changes until the week resets; then it goes back.
+  assertEq(followModels(st, 10 * MIN), 0);
+  assertEq(followModels(st, 3 * DAY + MIN), 1);
+  assertEq(takeCommands(st, "mac").map((c) => `${c.kind}:${c.text}`).join(","), "model:fable");
+  assertEq(st.sessions[0].model, "fable");
+}
+
+// A new session asking for a model whose week is used up starts on the next one.
+export function test_spawn_starts_on_what_is_left() {
+  const st = setUp();
+  const s = spawnSession(st, "lead", "mac", null, "", "go", "", "", "", 0, "andy");
+  report(st, "mac", s.id, [], "working", "c1", -1.0, "", "", 1 * MIN, "andy", -1,
+    [{ window: "seven_day_fable", utilization: 1.0, resetsAt: 3 * DAY, status: "rejected" }]);
+  const t = spawnSession(st, "lead", "mac", null, "", "go", "", "fable", "", 2 * MIN, "andy");
+  assertEq(t.model, "opus");
+  assertEq(t.wantModel ?? "", "fable");
+}
+
+// Switching by hand: whoever may control it; a live one gets set_model, an ended one resumes on it.
+export function test_switch_by_hand() {
+  const st = setUp();
+  const s = spawnSession(st, "lead", "mac", null, "", "go", "", "", "", 0, "andy");
+  takeCommands(st, "mac");
+  report(st, "mac", s.id, [], "idle", "c1", -1.0, "", "", 1 * MIN, "andy");
+  let refused = false;
+  try {
+    setSessionModel(st, "stranger", s.id, "haiku", 2 * MIN);
+  } catch (e) {
+    refused = e.status === 403;
+  }
+  assert(refused);
+  setSessionModel(st, OPERATOR, s.id, "fable", 2 * MIN);
+  assertEq(takeCommands(st, "mac").map((c) => `${c.kind}:${c.text}`).join(","), "model:fable");
+  setSessionModel(st, OPERATOR, s.id, "", 3 * MIN);
+  assertEq(takeCommands(st, "mac").map((c) => `${c.kind}:${c.text}`).join(","), "model:default");
+  assertEq(st.sessions[0].model, "");
+}

@@ -68,7 +68,7 @@ export function keepCoordinator(st: Store, now: i64): string {
   tries.push(now);
   st.s.keeperTries = tries;
   try {
-    const s = spawnSession(st, OPERATOR, setup.runner, null, setup.dir, setup.prompt, "", "", "coordinator", now, setup.profile, true, "coordinator", setup.tags, "", true);
+    const s = spawnSession(st, OPERATOR, setup.runner, null, setup.dir, setup.prompt, "", setup.model ?? "", "coordinator", now, setup.profile, true, "coordinator", setup.tags, "", true);
     st.emit(now, "coordinator", "crew", null, 0, `started a new coordinator ${s.id} on ${s.runner}: none was running${last != null ? ` (${last.id} ${last.status})` : ""}`);
     return `started ${s.id}`;
   } catch (e) {

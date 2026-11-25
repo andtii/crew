@@ -142,6 +142,10 @@ export type Session = {
     title: string;
     mode: string;
     model: string;
+    /** The model Claude Code says it runs (model is what was asked; "" = the subscription's default). */
+    runModel?: string;
+    /** What was asked, while crew runs another because that model's week is used up. */
+    wantModel?: string;
     profile?: string;
     agent: string;
     status: 'queued' | 'starting' | 'working' | 'idle' | 'stopping' | 'exited' | 'failed' | 'lost';
@@ -290,4 +294,38 @@ export async function rpc<T>(op: string, args: Record<string, unknown> = {}): Pr
         throw new RpcError(res.status, msg);
     }
     return JSON.parse(text) as T;
+}
+
+/** The models to pick from ("" = the subscription's default). */
+export const MODEL_CHOICES: [string, string][] = [
+    ['', 'Default for the subscription'],
+    ['fable', 'Fable'],
+    ['opus', 'Opus'],
+    ['sonnet', 'Sonnet'],
+    ['haiku', 'Haiku'],
+];
+
+const FAMILIES = ['fable', 'opus', 'sonnet', 'haiku'];
+
+/** fable, opus, sonnet or haiku for an id or alias, else ''. */
+export function modelFamily(model: string): string {
+    const m = model.toLowerCase();
+    return FAMILIES.find((f) => m === f || m.startsWith(`${f}[`) || m.startsWith(`${f}-`) || m.includes(`-${f}-`)) ?? '';
+}
+
+/** What a person reads: claude-fable-5-2 -> Fable 5.2, opus -> Opus. */
+export function modelLabel(model: string): string {
+    const f = modelFamily(model);
+    if (!f) return model;
+    const name = f.charAt(0).toUpperCase() + f.slice(1);
+    const at = model.toLowerCase().indexOf(`${f}-`);
+    if (at < 0) return name;
+    const parts = model.slice(at + f.length + 1).split('-').filter((p) => p !== '' && p.length <= 2);
+    return parts.length ? `${name} ${parts.join('.')}` : name;
+}
+
+/** The model a session runs, as a person reads it. */
+export function sessionModel(s: Session): string {
+    if (s.runModel) return modelLabel(s.runModel);
+    return s.model ? modelLabel(s.model) : 'default';
 }

@@ -1,6 +1,6 @@
 // What needs the operator right now, then how the crew is doing.
 
-import type { Alert, CrewEvent } from '../api';
+import { MODEL_CHOICES, type Alert, type CrewEvent } from '../api';
 import {
     st,
     ui,
@@ -260,6 +260,12 @@ function CoordinatorCard() {
                     <select model={() => co.profile}>
                         <option value="any">any (most usage left)</option>
                         {profiles.map((p) => <option key={p.name} value={p.name}>{p.name} ({p.state})</option>)}
+                    </select>
+                </label>
+                <label>
+                    Model
+                    <select model={() => co.model}>
+                        {MODEL_CHOICES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                     </select>
                 </label>
                 <label class="wide">

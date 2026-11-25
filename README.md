@@ -340,6 +340,19 @@ ended. crew then writes the notes from the end of its transcript, what it held a
 worked (the successor is told to check git there first), and kills it. A plain `relieve` of such a
 session does the same. The dashboard has Relieve and Hand over now buttons.
 
+### Models
+
+A session runs the subscription's default model (Opus 5.5 on Max) unless one is picked: **Model** in the
+dashboard's New session and coordinator forms, `crew spawn --model fable|opus|sonnet|haiku`, or a full id.
+Each session shows the model it actually runs. Switch a running one from its page (**Model**) or with
+`crew model <session> <model>`: the same conversation carries on, and its next request runs on the new model.
+
+Some models have a weekly limit of their own on top of the subscription's (Fable's week). When that runs out
+crew doesn't move the work to another subscription: the session carries on with the next model on the same
+one (Fable, then Opus, then Sonnet), a new session asking for it starts on the next one, and both go back
+once that week resets. The session's page says so (*asked Fable: its week is used up*). Only the shared
+session and week windows take a profile out.
+
 ## Running unattended (away from the machine)
 
 For a hub, runner and coordinator that keep going while nobody is at the machine:

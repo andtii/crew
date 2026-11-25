@@ -494,3 +494,8 @@ input.full { width: 100%; }
 .sess-meta .machine.os-darwin { color: var(--accent); }
 .sess-meta .machine.os-win32 { color: var(--ok); }
 .sess-meta .machine.os-linux { color: var(--warn); }
+
+/* The model switcher among a session's controls. */
+.controls .ctl-model { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+.controls .ctl-model select { min-width: 10rem; }
+.sess-meta .warn { color: var(--warn); }

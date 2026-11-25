@@ -3,6 +3,7 @@
 // stdout. The same frames @sigx/ai-agent-claude-code maps to agent events; crew only needs a
 // readable transcript, the session id, the cost and when a turn ends.
 
+import { windowName } from "./models";
 import { platform } from "velt/os";
 import { existsSync } from "velt/fs";
 import { UsageWindow } from "./store";
@@ -98,6 +99,12 @@ export function checkImages(images: ImageIn[]): string {
 
 // Stops the running turn (the session stays, waiting for the next message), as the Agent SDK's
 // `interrupt()` does.
+export function modelFrame(id: string, model: string): string {
+  const f: ModelControl = { type: "control_request", request_id: id, request: { subtype: "set_model", model } };
+  return `${JSON.stringify(f)}\n`;
+}
+type ModelControl = { type: string; request_id: string; request: { subtype: string; model: string } };
+
 export function interruptFrame(id: string): string {
   const f: ControlFrame = { type: "control_request", request_id: id, request: { subtype: "interrupt" } };
   return `${JSON.stringify(f)}\n`;
@@ -126,7 +133,7 @@ export type Frame = {
 function window(name: string, w: JsonValue | null): UsageWindow {
   const util = w == null ? -1.0 : (w.get("utilization")?.asNumber() ?? -1.0);
   const resets = w == null ? 0.0 : (w.get("resetsAt")?.asNumber() ?? 0.0);
-  return { window: name, utilization: util, resetsAt: (resets * 1000.0) as i64, status: str(w, "status") };
+  return { window: windowName(name), utilization: util, resetsAt: (resets * 1000.0) as i64, status: str(w, "status") };
 }
 
 // The usage windows in a rate_limit_event: `unifiedWindows` when the CLI sends it, else the one
@@ -311,6 +318,9 @@ export function parseFrame(line: string): Frame {
     const msg = v.get("message");
     // A subagent's messages (parent_tool_use_id set) don't add to this session's context.
     const u = type === "assistant" && msg != null && !nested ? msg.get("usage") : null;
+    if (type === "assistant" && msg != null && !nested && str(msg, "model") !== "" && str(msg, "model") !== "<synthetic>") {
+      f.model = str(msg, "model");
+    }
     if (u != null && u.isObject()) {
       const n = (k: string): f64 => u.get(k)?.asNumber() ?? 0.0;
       f.msgId = str(msg, "id");
