@@ -57,3 +57,17 @@ export function test_log_rotates() {
   assert(readFileSync(path).includes("after rotation"));
   assert(readFileSync(path).length < 100);
 }
+
+// Ended sessions go after CREW_SESSION_KEEP_DAYS (3), sooner than tasks; live ones stay.
+export function test_ended_sessions_go_after_three_days() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 0);
+  const old = spawnSession(st, "lead", "pc", null, "", "a", "", "", "", 0, "", true);
+  const live = spawnSession(st, "lead", "pc", null, "", "b", "", "", "", 0, "", true);
+  report(st, "pc", old.id, [], "failed", "", -1.0, "x", "", 1 * DAY);
+  report(st, "pc", live.id, [], "working", "c", -1.0, "", "", 1 * DAY);
+  tidy(st, 3 * DAY, 14, 3);
+  assertEq(st.sessions.length, 2);
+  tidy(st, 5 * DAY, 14, 3);
+  assertEq(st.sessions.map((s) => s.id).join(","), live.id);
+}
