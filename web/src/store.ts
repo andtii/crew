@@ -17,7 +17,7 @@ import {
     type Alert,
     type HandoffRecord,
     type LoginRecord,
-    type PrRow, type CoordinatorSetup, type Memory, type Question, type Todo } from './api';
+    type PrRow, type CoordinatorSetup, type Memory, type Question, type Todo, type CloudStart } from './api';
 
 export type View = 'overview' | 'sessions' | 'tasks' | 'prs' | 'fleet';
 export const VIEWS: View[] = ['overview', 'sessions', 'tasks', 'prs', 'fleet'];
@@ -39,6 +39,7 @@ export const st = signal({
     prsSyncedAt: 0,
     prsSyncNote: '',
     coordinatorSetup: null as CoordinatorSetup | null,
+    cloudStarts: [] as CloudStart[],
     memories: [] as Memory[],
     questions: [] as Question[],
     contextLimit: 500000,
@@ -61,7 +62,7 @@ export const ui = signal({
 });
 
 export const tr = signal({ id: '', lines: [] as Line[], last: 0 });
-export const sp = signal({ on: '', dir: '', mode: '', model: '', profile: '', prompt: '' });
+export const sp = signal({ on: '', dir: '', mode: '', model: '', profile: '', prompt: '', repo: '' });
 // The message box: its text, and images pasted or dropped into it (sent with the next message).
 export type Pasted = { mediaType: string; data: string; preview: string };
 export const talk = signal({ text: '', images: [] as Pasted[], busy: false, error: '' });
@@ -214,6 +215,7 @@ export async function refresh() {
     st.prsSyncedAt = s.prsSyncedAt ?? 0;
     st.prsSyncNote = s.prsSyncNote ?? '';
     st.coordinatorSetup = s.coordinatorSetup ?? null;
+    st.cloudStarts = s.cloudStarts ?? [];
     st.memories = s.memories ?? [];
     st.questions = s.questions ?? [];
     st.contextLimit = s.contextLimit ?? 500000;
@@ -480,6 +482,19 @@ export async function saveMemory(ev?: Event) {
 export async function spawnSession(ev: Event) {
     ev.preventDefault();
     if (!sp.prompt.trim()) return;
+    if (sp.on === CLOUD) {
+        // A Claude Code cloud session: a runner with that profile starts it; it joins the crew.
+        try {
+            await rpc<CloudStart>('cloud-spawn', { text: sp.prompt, model: sp.model, profile: sp.profile || 'any', repo: sp.repo });
+            sp.prompt = '';
+            st.error = '';
+            await refresh();
+            backToSessions();
+        } catch (e) {
+            st.error = (e as Error).message;
+        }
+        return;
+    }
     try {
         const s = await rpc<Session>('spawn', { on: sp.on, dir: sp.dir, mode: sp.mode, model: sp.model, profile: sp.profile, text: sp.prompt });
         sp.prompt = '';
@@ -604,4 +619,18 @@ export function stop() {
     window.removeEventListener('hashchange', readHash);
     clearInterval(tick);
     clearInterval(tail);
+}
+
+/** The New session form's runner choice for a Claude Code cloud session. */
+export const CLOUD = '__cloud__';
+
+/** Starts a cloud session for an open task (its brief and model). */
+export async function cloudForTask(task: number) {
+    try {
+        await rpc<CloudStart>('cloud-spawn', { task, profile: 'any' });
+        st.error = '';
+        await refresh();
+    } catch (e) {
+        st.error = (e as Error).message;
+    }
 }

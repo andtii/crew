@@ -1,0 +1,74 @@
+import { emptyState, Store, OPERATOR, ProfileInfo, COORDINATOR } from "../src/store";
+import { runnerJoin, runnerSeen, takeCommands, spawnCloud, cloudReport, cloudStarted } from "../src/fleet";
+import { instructions, parseOutcome, createBody, uuidFrom, cloudBrief } from "../src/cloudstart";
+
+const MIN: i64 = 60000;
+const REPO = "https://github.com/velt-lang/velt";
+
+function setUp(): Store {
+  const st = new Store(emptyState());
+  const info: ProfileInfo[] = [{ name: "claude2", note: "", account: "", loggedIn: true, limitedUntil: 0, limit: "" }];
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 0, ["claude2"], info);
+  st.join("mac-1", "Mac.lan", "darwin", ["mac", "trusted"], "/x", 0);
+  st.join("cloud-x", "vm", "linux", ["cloud", "linux"], "/x", 0);
+  return st;
+}
+
+// A task goes to a cloud session: the runner gets the brief and the task's model; the session
+// checks in and the task is assigned to it.
+export function test_cloud_start_for_a_task() {
+  const st = setUp();
+  const t = st.post(OPERATOR, "fix #1", "the brief", COORDINATOR, null, [], 1 * MIN, "fable");
+  runnerSeen(st, "pc", 2 * MIN);
+  const cs = spawnCloud(st, OPERATOR, "", t.id, "", "claude2", REPO, 2 * MIN);
+  assertEq(`${cs.id} ${cs.runner}/${cs.profile} ${cs.model} ${cs.status}`, "c1 pc/claude2 fable queued");
+  const cmd = takeCommands(st, "pc")[0];
+  assertEq(`${cmd.kind} ${cmd.session} ${cmd.model} ${cmd.dir}`, `cloud c1 fable ${REPO}`);
+  assert(cmd.text.includes("crew started c1") && cmd.text.includes("the brief") && cmd.text.includes(`crew claim ${t.id}`));
+  cloudReport(st, "pc", "c1", "started", "cse_1", "", 3 * MIN);
+  st.join("cloud-new", "vm", "linux", ["cloud"], "/x", 4 * MIN);
+  cloudStarted(st, "cloud-new", "c1", 4 * MIN);
+  assertEq(st.task(t.id).to ?? "", "cloud-new");
+  assertEq(st.claim("cloud-new", t.id, 5 * MIN).claimedBy ?? "", "cloud-new");
+  assertEq(st.s.cloudStarts?.[0].status ?? "", "joined");
+}
+
+// Only the operator, the coordinator and trusted members start them; a cloud session can't.
+export function test_who_may_start_one() {
+  const st = setUp();
+  spawnCloud(st, "mac-1", "look at #2", 0, "", "claude2", REPO, 1 * MIN);
+  let refused = false;
+  try {
+    spawnCloud(st, "cloud-x", "more", 0, "", "claude2", REPO, 2 * MIN);
+  } catch (e) {
+    refused = e.status === 403;
+  }
+  assert(refused);
+  let noRepo = false;
+  try {
+    spawnCloud(st, OPERATOR, "x", 0, "", "claude2", "", 3 * MIN);
+  } catch (e) {
+    noRepo = e.status === 400;
+  }
+  assert(noRepo);
+}
+
+export function test_routine_bodies_and_answers() {
+  const body = createBody("env_1", REPO, "fable", "say \"hi\"\nthen stop", 0);
+  const v = JSON.parse<JsonValue>(body);
+  assertEq(v.get("job_config")?.get("ccr")?.get("environment_id")?.asString() ?? "", "env_1");
+  assertEq(v.get("job_config")?.get("ccr")?.get("session_context")?.get("model")?.asString() ?? "", "claude-fable-5-2");
+  const ev = v.get("job_config")?.get("ccr")?.get("events")?.at(0);
+  const data = ev != null ? ev.get("data") : null;
+  assertEq(data?.get("message")?.get("content")?.asString() ?? "", "say \"hi\"\nthen stop");
+  assert(data?.get("parent_tool_use_id")?.isNull() ?? false);
+  assert(uuidFrom(42).length === 36 && uuidFrom(42).charAt(14) === "4");
+  assert(instructions("", "", REPO, "", "b", 0).includes("ENV_ID"));
+  assert(instructions("trig_9", "env_1", REPO, "", "b", 0).includes("action update, trigger_id trig_9"));
+  const ok = parseOutcome("Done.\ntrigger trig_A\nenv env_B\nsession cse_C\n", "", "");
+  assertEq(`${ok.trigger} ${ok.env} ${ok.session} ${ok.error}`, "trig_A env_B cse_C ");
+  const bad = parseOutcome("error not found", "trig_A", "env_B");
+  assertEq(bad.error, "not found");
+  assert(parseOutcome("I could not", "", "").error.startsWith("no session"));
+  assert(cloudBrief("c3", "op", 0, "x").includes("crew started c3"));
+}

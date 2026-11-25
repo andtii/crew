@@ -217,6 +217,7 @@ export type Snapshot = {
     publicUrl: string;
     prs?: PrRow[];
     coordinatorSetup?: CoordinatorSetup | null;
+    cloudStarts?: CloudStart[];
     memories?: Memory[];
     contextLimit?: number;
     coordinatorTodos?: Todo[];
@@ -338,4 +339,27 @@ export const COORDINATOR = 'coordinator';
 /** Who a task is for, as a person reads it. */
 export function taskFor(to: string | null | undefined): string {
     return to === COORDINATOR ? 'the coordinator' : (to ?? '');
+}
+
+/** A Claude Code cloud session crew started through a runner's profile. */
+export type CloudStart = {
+    id: string;
+    by: string;
+    runner: string;
+    profile: string;
+    model: string;
+    repo: string;
+    task: number;
+    title: string;
+    status: 'queued' | 'starting' | 'started' | 'joined' | 'failed';
+    at: number;
+    updated: number;
+    session: string;
+    agent: string;
+    error: string;
+};
+
+/** A cloud session's page on claude.ai. */
+export function cloudUrl(session: string): string {
+    return session ? `https://claude.ai/code/session_${session.startsWith('cse_') ? session.slice(4) : session}` : '';
 }

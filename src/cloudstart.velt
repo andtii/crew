@@ -1,0 +1,125 @@
+// Starting Claude Code cloud sessions for the crew, with nobody at a screen. Claude Code starts a
+// cloud session from the command line only in its interactive mode, but a routine (a saved cloud
+// job: environment, repository, model, first message) can be started headless. So a runner keeps
+// one "crew cloud worker" routine per profile: for each start it sets the routine's first message
+// (the brief) and model, then runs it. It does that through `claude -p` under the profile with
+// Claude Code's own RemoteTrigger tool, so the account's token never leaves Claude Code. The cloud
+// session's environment (its setup script) installs crew and joins it; its brief says
+// `crew started <id>`, which ties it to this start and hands it its task.
+//
+// A run ignores a first message passed when it starts (it runs the routine's saved one): hence
+// update, then run, one start at a time per profile.
+
+import { modelId } from "./models";
+
+export type CloudOutcome = { trigger: string; env: string; session: string; error: string };
+
+type Msg = { content: string; role: string };
+type EventData = { uuid: string; session_id: string; type: string; parent_tool_use_id: string | null; message: Msg };
+type Ev = { data: EventData };
+type Source = { git_repository: { url: string } };
+type Context = { model?: string; sources: Source[]; allowed_tools: string[] };
+type Ccr = { environment_id: string; session_context: Context; events: Ev[] };
+type JobConfig = { ccr: Ccr };
+type CreateBody = { name: string; run_once_at: string; enabled: bool; clear_mcp_connections: bool; job_config: JobConfig };
+type UpdateBody = { run_once_at: string; enabled: bool; job_config: JobConfig };
+
+// What a crew worker may use in the cloud.
+function tools(): string[] {
+  return ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "WebFetch", "WebSearch", "TodoWrite", "Monitor", "Task", "Skill", "NotebookEdit"];
+}
+
+// A lowercase v4-shaped id from a seed (the API wants one per message; it need not be secret).
+export function uuidFrom(seed: i64): string {
+  let h = "";
+  let x = seed < 0 ? -seed : seed;
+  for (let i = 0; i < 32; i++) {
+    x = (x * 1103515245 + 12345 + i) % 2147483648;
+    h = `${h}${"0123456789abcdef".charAt((x % 16) as i64)}`;
+  }
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+function jobConfig(env: string, repo: string, model: string, brief: string, uuid: string): JobConfig {
+  const ctx: Context = { sources: repo !== "" ? [{ git_repository: { url: repo } }] : [], allowed_tools: tools() };
+  const id = modelId(model);
+  if (id !== "") {
+    ctx.model = id;
+  }
+  return {
+    ccr: {
+      environment_id: env,
+      session_context: ctx,
+      events: [{ data: { uuid, session_id: "", type: "user", parent_tool_use_id: null, message: { content: brief, role: "user" } } }],
+    },
+  };
+}
+
+// The routine never fires by itself: its one-off time is a year out, pushed on with every start.
+function farOff(now: i64): string {
+  return new Date((now + 365 * 86400000) as f64).toISOString();
+}
+
+export function createBody(env: string, repo: string, model: string, brief: string, now: i64): string {
+  const b: CreateBody = { name: "crew cloud worker", run_once_at: farOff(now), enabled: true, clear_mcp_connections: true, job_config: jobConfig(env, repo, model, brief, uuidFrom(now)) };
+  return JSON.stringify(b);
+}
+
+export function updateBody(env: string, repo: string, model: string, brief: string, now: i64): string {
+  const b: UpdateBody = { run_once_at: farOff(now), enabled: true, job_config: jobConfig(env, repo, model, brief, uuidFrom(now)) };
+  return JSON.stringify(b);
+}
+
+// What the headless Claude Code is told to do. The bodies are passed verbatim; ENV_ID stands in
+// for the environment when it has to be found first.
+export function instructions(trigger: string, env: string, repo: string, model: string, brief: string, now: i64): string {
+  const head = "You are a helper of crew's runner. Use the RemoteTrigger tool (load it with ToolSearch \"select:RemoteTrigger\") exactly as below, passing each body verbatim (valid JSON; do not change anything in it). Do nothing else: no other tools, no comments. Reply with only the result lines at the end.";
+  const out = "Result lines, one per line: `trigger <routine id>`, `env <environment id>`, `session <the session_id the run call returned>`. If any call fails, reply only `error <what the API said, on one line>`.";
+  const findEnv = "First find the environment: load the schedule skill with the Skill tool (skill \"schedule\", args \"list environments only\") and take the id of the environment whose name contains \"crew\" (any case). If there is none, reply only `error no cloud environment named crew on this account (create one at claude.ai/code with crew's setup script)`. Below, put that id where it says ENV_ID.";
+  const e = env !== "" ? env : "ENV_ID";
+  if (trigger !== "") {
+    return `${head}\n\n${env === "" ? `${findEnv}\n\n` : ""}1) action update, trigger_id ${trigger}, body:\n${updateBody(e, repo, model, brief, now)}\n\n2) action run, trigger_id ${trigger}, no body.\n\n${out}`;
+  }
+  return `${head}\n\n${env === "" ? `${findEnv}\n\n` : ""}1) action create, body:\n${createBody(e, repo, model, brief, now)}\n\n2) action run, trigger_id = the id the create call returned, no body.\n\n${out}`;
+}
+
+// The headless call's answer.
+export function parseOutcome(text: string, trigger: string, env: string): CloudOutcome {
+  const o: CloudOutcome = { trigger, env, session: "", error: "" };
+  for (const raw of text.split("\n")) {
+    const l = raw.trim().replace(/^`+|`+$/g, "").trim();
+    const sp = l.indexOf(" ");
+    if (sp < 0) {
+      continue;
+    }
+    const k = l.slice(0, sp).toLowerCase();
+    const v = l.slice(sp + 1).trim();
+    if (k === "trigger" && v.startsWith("trig_")) {
+      o.trigger = v;
+    } else if (k === "env" && v.startsWith("env_")) {
+      o.env = v;
+    } else if (k === "session" && v !== "") {
+      o.session = v;
+    } else if (k === "error") {
+      o.error = v;
+    }
+  }
+  if (o.session === "" && o.error === "") {
+    o.error = `no session in the answer: ${text.trim().slice(0, 300)}`;
+  }
+  return o;
+}
+
+// A cloud session's page on claude.ai (cse_X -> https://claude.ai/code/session_X).
+export function sessionUrl(session: string): string {
+  if (session === "") {
+    return "";
+  }
+  return `https://claude.ai/code/session_${session.startsWith("cse_") ? session.slice(4) : session}`;
+}
+
+// The first message of a crew cloud worker.
+export function cloudBrief(id: string, by: string, task: i64, body: string): string {
+  const what = task > 0 ? `Your task is crew task #${task}: \`crew started ${id}\` assigns it to you; then \`crew claim ${task}\`, post progress with \`crew note ${task} "..."\`, and finish with \`crew done ${task} "<result, PR link>"\` (or \`crew fail ${task} "<why>"\`).` : "Your work is the brief below.";
+  return `[crew] You are a crew cloud worker (cloud start ${id}, started by ${by}). This environment's setup installed crew and joined you to the crew. First run \`crew started ${id}\` (an older crew without it: \`crew claim\` your task, or ask the coordinator with \`crew send coordinator\`), then follow /crew: start \`crew watch\` with the Monitor tool, keep \`crew status\` current. ${what}\n\n${body}`;
+}

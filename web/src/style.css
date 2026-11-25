@@ -499,3 +499,8 @@ input.full { width: 100%; }
 .controls .ctl-model { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
 .controls .ctl-model select { min-width: 10rem; }
 .sess-meta .warn { color: var(--warn); }
+
+/* Cloud sessions crew started, under the session list. */
+.cloud-list { border-top: 1px solid var(--line); margin-top: 8px; padding: 10px 14px; }
+.cloud-row { padding: 6px 0; }
+.cloud-row .err { color: var(--bad); }

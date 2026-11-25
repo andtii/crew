@@ -1,7 +1,7 @@
 // Sessions crew started: workers under the coordinator that started them, one open at a time.
 
-import { MODES, MODEL_CHOICES, ended, modelLabel, sessionModel, type Session, type Line } from '../api';
-import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, go, onPaste, onDrop, dropImage } from '../store';
+import { MODES, MODEL_CHOICES, ended, modelLabel, sessionModel, cloudUrl, type Session, type Line } from '../api';
+import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage } from '../store';
 import { ago, osLabel, money } from '../util';
 import { Icon, Header } from '../ui';
 import { Markdown } from '../markdown';
@@ -129,6 +129,7 @@ export function Sessions() {
                         </div>
                     )}
                     {all.length > 0 && shown.length === 0 && <div class="empty-row">No {ui.sessFilter} sessions.</div>}
+                    {CloudList()}
                     {shown.map((s) => (
                         <div key={s.id} class="sess-group">
                             {Item(s, 0)}
@@ -182,6 +183,7 @@ function SpawnOrEmpty(empty: boolean) {
                                 {r.name} ({osLabel(r.os)})
                             </option>
                         ))}
+                        <option value={CLOUD}>Claude Code cloud (started by a runner)</option>
                     </select>
                 </label>
                 <label class="field">
@@ -214,10 +216,17 @@ function SpawnOrEmpty(empty: boolean) {
                     </select>
                 </label>
             </div>
-            <label class="field">
-                Directory
-                <input placeholder="Default: the runner's first root" model={() => sp.dir} />
-            </label>
+            {sp.on === CLOUD ? (
+                <label class="field">
+                    Repository
+                    <input placeholder="Default: the hub's (CREW_CLOUD_REPO or its PR ledger repo)" model={() => sp.repo} />
+                </label>
+            ) : (
+                <label class="field">
+                    Directory
+                    <input placeholder="Default: the runner's first root" model={() => sp.dir} />
+                </label>
+            )}
             <div>
                 <button class="btn primary" type="submit">
                     Start session
@@ -708,3 +717,32 @@ function Detail(cur: Session, workers: Session[]) {
     );
 }
 
+
+// Cloud sessions crew started: where each is, with its page on claude.ai.
+function CloudList() {
+    const list = st.cloudStarts.filter((c) => c.status !== 'joined' || now.value - c.updated < 86400000).slice(-8).reverse();
+    if (list.length === 0) return null;
+    return (
+        <div class="cloud-list">
+            <h3 class="subhead">Cloud sessions crew started</h3>
+            {list.map((c) => (
+                <div key={c.id} class="cloud-row">
+                    <span class="mono dim">{c.id}</span> <span class={`chip st-${c.status === 'failed' ? 'failed' : c.status === 'joined' ? 'working' : 'idle'}`}>{c.status}</span>{' '}
+                    <span>{c.title}</span>
+                    <div class="dim sm">
+                        {c.runner}/{c.profile}
+                        {c.model ? ` · ${modelLabel(c.model)}` : ''}
+                        {c.agent ? ` · as ${c.agent}` : ''} · {ago(c.updated, now.value)}
+                        {c.session && (
+                            <>
+                                {' · '}
+                                <a href={cloudUrl(c.session)} target="_blank" rel="noopener">open on claude.ai</a>
+                            </>
+                        )}
+                        {c.error && <div class="err">{c.error}</div>}
+                    </div>
+                </div>
+            ))}
+        </div>
+    );
+}
