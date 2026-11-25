@@ -15,6 +15,62 @@ import { Profile, ProfileFile, readProfileFile, findProfiles, pickDefault, profi
 import { say } from "./log";
 import { LineIn } from "./fleet";
 import { claudeArgs, userFrame, interruptFrame, modelFrame, parseFrame, splitLines, resolveClaude, usageArgs, usageRequestFrame, parseUsageAnswer, UsageAnswer } from "./claude";
+import { VERSION } from "./version";
+import { exit } from "velt/process";
+import { RESTART_CODE, HEALTHY_AFTER_MS, versionDirOf, supervised, onTrial, markGood, readRole, writeRole, fetchFromHub, stage, exeIn, versionOf, validName } from "./update";
+
+// ---- updating this runner (update.velt, hubupdate.velt) ----
+
+async function runnerSays(o: RunnerOptions, text: string): Promise<void> {
+  tell(o.log, `crew runner ${o.name}: ${text}`);
+  try {
+    await call({ op: "runner-update", as: o.name, text });
+  } catch (e) {
+    // the hub hears it next time, or not
+  }
+}
+
+// The hub's build for this machine, checked, staged for the supervisor; then this runner exits
+// and the supervisor starts the new one on trial. With --force the sessions here end first (crew
+// say resumes each of them later).
+async function updateRunner(o: RunnerOptions, c: Command, hub: string, procs: Procs): Promise<void> {
+  const to = c.text;
+  if (!supervised("runner")) {
+    await runnerSays(o, "can't update: this runner doesn't run under crew supervise; install crew here again once (install.ps1 -RunRunner / install.sh --run-runner)");
+    return;
+  }
+  if (!validName(to)) {
+    await runnerSays(o, `failed: ${to} is not a version name`);
+    return;
+  }
+  if (to === versionDirOf(o.self)) {
+    await runnerSays(o, `updated to ${to} already`);
+    return;
+  }
+  try {
+    await runnerSays(o, `downloading ${to} from the hub`);
+    const said = await fetchFromHub(hub, to);
+    await stage("runner", o.self, to, "", c.by, Date.now() as i64);
+    const kids: ChildProcess[] = procs.with((m) => {
+      const out: ChildProcess[] = [];
+      for (const ch of m.values()) {
+        out.push(ch);
+      }
+      return out;
+    });
+    for (const ch of kids) {
+      try {
+        await killTree(ch, "SIGTERM");
+      } catch (e) {
+        // gone already
+      }
+    }
+    await runnerSays(o, `restarting into ${to} (crew ${versionOf(said)}), on trial${kids.length > 0 ? `; ${kids.length} session(s) stopped (crew say resumes them)` : ""}`);
+    exit(RESTART_CODE as i32);
+  } catch (e) {
+    await runnerSays(o, `failed to update to ${to}, nothing changed: ${e.message}`);
+  }
+}
 
 // The machine's profiles are read again on every poll, so `crew profile add` on this machine, or a
 // /login, reaches the crew without restarting the runner.
@@ -589,6 +645,13 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
   let failures = 0;
   let offered = "";
   let checked: i64 = 0;
+  // Updates (update.velt): the one asked for, kept until no session runs here; what this start
+  // still has to tell (a trial passed, a rollback).
+  let pending: Command | null = null;
+  let waitingSaid = "";
+  const startedAt = Date.now() as i64;
+  let trialDone = !onTrial("runner", o.self);
+  let rollbackTold = false;
   spawn(machineLoop(o, procs.clone()));
   tell(o.log, `crew runner ${o.name}: sessions may start in ${o.roots.join(", ")}${o.bypass ? " (bypassPermissions allowed)" : ""}`);
   while (true) {
@@ -609,7 +672,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
           }
           return ids;
         });
-        await call({ op: "runner-join", as: o.name, host: hostname(), os: platform(), roots: o.roots, bypass: o.bypass, ids: live, profileInfo: now.info });
+        await call({ op: "runner-join", as: o.name, host: hostname(), os: platform(), roots: o.roots, bypass: o.bypass, ids: live, profileInfo: now.info, version: VERSION, build: versionDirOf(o.self), supervised: supervised("runner") });
         joined = true;
         offered = key;
         tell(o.log, `crew runner ${o.name}: on the hub at ${hub}`);
@@ -630,7 +693,42 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
       failures = 0;
       for (const c of cmds) {
         tell(o.log, `crew runner ${o.name}: ${c.session} ${c.kind}`);
+        if (c.kind === "update") {
+          pending = c;
+          waitingSaid = "";
+          continue;
+        }
         await act(o, c, procs.clone(), hub, offer(o, auth), auth.clone(), logins.clone());
+      }
+      // A version on trial that has run a minute, joined and polling: it keeps itself.
+      if (!trialDone && (Date.now() as i64) - startedAt >= HEALTHY_AFTER_MS) {
+        trialDone = true;
+        const good = await markGood("runner", o.self, Date.now() as i64);
+        tell(o.log, `crew runner ${o.name}: update to ${good.current ?? ""} kept`);
+        await runnerSays(o, `updated to ${good.current ?? ""} (crew ${VERSION}) from ${good.from ?? "?"}`);
+      }
+      if (!rollbackTold) {
+        rollbackTold = true;
+        const rs = readRole("runner");
+        if ((rs.state ?? "") === "rolled-back" && !(rs.reported ?? false)) {
+          rs.reported = true;
+          writeRole("runner", rs);
+          await runnerSays(o, `rolled back: ${rs.failed ?? "?"} failed its trial (${rs.reason ?? "?"}); runs ${(rs.current ?? "") !== "" ? rs.current : `installed ${VERSION}`} again`);
+        }
+      }
+      if (pending != null) {
+        const p = pending as Command;
+        const busy: i64 = procs.with((m) => m.size as i64);
+        if (busy === 0 || p.mode === "force") {
+          pending = null;
+          await updateRunner(o, p, hub, procs.clone());
+        } else {
+          const said = `waiting for ${busy} session(s) to end before updating to ${p.text}`;
+          if (said !== waitingSaid) {
+            waitingSaid = said;
+            await runnerSays(o, said);
+          }
+        }
       }
     } catch (e) {
       failures++;

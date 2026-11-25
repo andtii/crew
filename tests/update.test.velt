@@ -1,0 +1,120 @@
+import { writeFileSync, mkdirSync } from "velt/fs";
+import { tmpdir } from "velt/os";
+import { parseSums, checkSum, sha256File, versionDirOf, validName, startTrial, afterTrialExit, versionOf, RoleState } from "../src/update";
+import { pickRelease, queueRunnerUpdates, runnerUpdateReport, parseReleases, setUpdate, updateBusy } from "../src/hubupdate";
+import { emptyState, Store, OPERATOR } from "../src/store";
+import { runnerJoin, takeCommands } from "../src/fleet";
+import { conditions } from "../src/alerts";
+
+const MIN: i64 = 60000;
+
+// SHA256SUMS as sha256sum writes it; a file checks against it, a changed one doesn't.
+export function test_checksums() {
+  const dir = `${tmpdir()}/crew-update-test`;
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(`${dir}/crew-linux-x86_64`, "hello");
+  const sums = parseSums(`2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824  crew-linux-x86_64\nnot a line\n${"0".repeat(64)} *crew-win32-x86_64.exe\n`);
+  assertEq(sha256File(`${dir}/crew-linux-x86_64`), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+  assertEq(checkSum(sums, "crew-linux-x86_64", `${dir}/crew-linux-x86_64`), "");
+  assertEq(sums.get("crew-win32-x86_64.exe") ?? "", "0".repeat(64));
+  writeFileSync(`${dir}/crew-linux-x86_64`, "hello!");
+  assert(checkSum(sums, "crew-linux-x86_64", `${dir}/crew-linux-x86_64`).includes("checksum"));
+  assert(checkSum(sums, "crew-darwin-arm64", `${dir}/crew-linux-x86_64`).includes("not in SHA256SUMS"));
+}
+
+// Which version a binary runs from, Windows paths included; and what may name one.
+export function test_version_dirs_and_names() {
+  assertEq(versionDirOf("/home/a/.crew/versions/v0.3.2/crew", "/home/a/.crew/versions"), "v0.3.2");
+  assertEq(versionDirOf("/home/a/.crew/bin/crew", "/home/a/.crew/versions"), "");
+  assertEq(versionDirOf("/home/a/dev/crew/target/velt/crew", "/home/a/.crew/versions"), "");
+  assert(validName("v0.3.2"));
+  assert(validName("build-abc1234"));
+  assert(!validName("../etc"));
+  assert(!validName("v1/../../x"));
+  assert(!validName(""));
+  assertEq(versionOf("crew 0.3.2  /home/a/.crew/versions/v0.3.2/crew  built 2026-11-25 10:00Z"), "0.3.2");
+}
+
+// The supervisor's states: staged -> trial; one exit is tried again, a second goes back; a trial
+// that never says healthy goes back at once.
+export function test_trial_and_rollback() {
+  let rs: RoleState = { current: "v0.3.1", state: "staged", to: "v0.3.2" };
+  rs = startTrial(rs, 1000);
+  assertEq(`${rs.current}|${rs.previous}|${rs.state}|${rs.tries}`, "v0.3.2|v0.3.1|trial|0");
+  rs = afterTrialExit(rs, 1, false, 2000);
+  assertEq(`${rs.state}|${rs.tries}`, "trial|1");
+  rs = afterTrialExit(rs, 1, false, 3000);
+  assertEq(`${rs.current}|${rs.failed}|${rs.state}|${rs.previous}`, "v0.3.1|v0.3.2|rolled-back|");
+  assert((rs.reason ?? "").includes("2 times"));
+  assert(!(rs.reported ?? true));
+
+  let t: RoleState = startTrial({ current: "", state: "staged", to: "v0.4.0" }, 0);
+  t = afterTrialExit(t, -1, true, 5 * MIN);
+  // Back to the installed binary ("").
+  assertEq(`${t.current}|${t.failed}|${t.state}`, "|v0.4.0|rolled-back");
+  assert((t.reason ?? "").includes("did not report healthy"));
+}
+
+function hub(supervised: bool): Store {
+  const st = new Store(emptyState());
+  st.hubSelf = { version: "0.3.1", build: "v0.3.1", supervised, previous: "", dist: "" };
+  st.s.releases = parseReleases(`[
+    {"tagName":"v0.3.3","name":"crew v0.3.3","publishedAt":"2026-11-25T10:00:00Z","isPrerelease":true,"isLatest":false,"isDraft":false},
+    {"tagName":"v0.3.2","name":"crew v0.3.2","publishedAt":"2026-11-24T10:00:00Z","isPrerelease":false,"isLatest":true,"isDraft":false},
+    {"tagName":"v0.3.9","name":"draft","publishedAt":"","isPrerelease":false,"isLatest":false,"isDraft":true}
+  ]`);
+  return st;
+}
+
+// What a hub update may install: a listed release, latest by default; never under no supervisor,
+// never two at once.
+export function test_pick_release() {
+  const st = hub(true);
+  assertEq((st.s.releases ?? []).length, 2);
+  assertEq(pickRelease(st, "", 0), "v0.3.2");
+  assertEq(pickRelease(st, "v0.3.3", 0), "v0.3.3");
+  assertThrows(() => pickRelease(st, "v0.3.9", 0));
+  assertThrows(() => pickRelease(st, "../x", 0));
+  assertThrows(() => pickRelease(hub(false), "v0.3.2", 0));
+  setUpdate(st, "testing", "v0.3.2", "trying", OPERATOR, 0, false);
+  assert(updateBusy(st, MIN));
+  assertThrows(() => pickRelease(st, "v0.3.2", MIN));
+  // Stuck for 15 minutes (the hub died mid-way): free again.
+  assert(!updateBusy(st, 16 * MIN));
+}
+
+// Runners update to what the hub hands out: the live, supervised ones not on it yet.
+export function test_runner_updates() {
+  const st = hub(true);
+  runnerJoin(st, "pc", "h", "win32", [], true, [], 0);
+  runnerJoin(st, "mac", "m", "darwin", [], true, [], 0);
+  runnerJoin(st, "old", "o", "linux", [], true, [], 0);
+  st.runners[0].version = "0.3.1";
+  st.runners[0].supervised = true;
+  st.runners[1].version = "0.3.2";
+  st.runners[1].build = "v0.3.2";
+  st.runners[1].supervised = true;
+  // Nothing handed out yet.
+  assertThrows(() => queueRunnerUpdates(st, "all", false, OPERATOR, MIN));
+  st.hubSelf.dist = "v0.3.2";
+  assertEq(queueRunnerUpdates(st, "all", false, OPERATOR, MIN).join(","), "pc");
+  const c = takeCommands(st, "pc")[0];
+  assertEq(`${c.kind}|${c.text}|${c.mode}`, "update|v0.3.2|");
+  // An older runner can't: it says how to fix it.
+  assertThrows(() => queueRunnerUpdates(st, "old", true, OPERATOR, MIN));
+  assertEq(queueRunnerUpdates(st, "pc", true, OPERATOR, MIN).join(","), "pc");
+  assertEq(takeCommands(st, "pc")[0].mode, "force");
+  runnerUpdateReport(st, "pc", "updated to v0.3.2 (crew 0.3.2) from v0.3.1", 2 * MIN);
+  assertEq(st.runners[0].update ?? "", "updated to v0.3.2 (crew 0.3.2) from v0.3.1");
+  assert(st.s.events[st.s.events.length - 1].text.includes("runner pc: updated"));
+}
+
+// A rolled-back update is an alert until the next one, or for a day.
+export function test_rollback_alert() {
+  const st = hub(true);
+  setUpdate(st, "rolled-back", "v0.3.2", "it exited", OPERATOR, 0);
+  assertEq(conditions(st, MIN).filter((c) => c.key.startsWith("update:")).length, 1);
+  assertEq(conditions(st, 25 * 60 * MIN).filter((c) => c.key.startsWith("update:")).length, 0);
+  setUpdate(st, "done", "v0.3.2", "kept", OPERATOR, 2 * MIN);
+  assertEq(conditions(st, 3 * MIN).filter((c) => c.key.startsWith("update:")).length, 0);
+}

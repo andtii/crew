@@ -95,6 +95,28 @@ export type Runner = {
     profiles?: string[];
     machine?: MachineStats;
     lastSeen: number;
+    version?: string; // missing: older than updates from the dashboard
+    build?: string; // its versions/<tag> ('' = the installed binary)
+    supervised?: boolean; // under crew supervise: can update itself and roll back
+    update?: string; // how its update goes
+    updateAt?: number;
+};
+
+// The hub's own update (src/hubupdate.velt).
+export type UpdateInfo = { phase: '' | 'downloading' | 'checking' | 'testing' | 'restarting' | 'done' | 'failed' | 'rolled-back'; tag: string; text: string; at: number; by: string };
+export type UpdateRecord = { at: number; from: string; to: string; outcome: 'installed' | 'failed' | 'rolled-back'; text: string; by: string };
+export type ReleaseInfo = { tag: string; name: string; publishedAt: string; prerelease: boolean; latest: boolean };
+export type HubInfo = {
+    version: string;
+    build: string;
+    supervised: boolean;
+    previous: string;
+    dist: string;
+    update: UpdateInfo | null;
+    updates: UpdateRecord[];
+    releases: ReleaseInfo[];
+    releasesAt: number;
+    releasesNote: string;
 };
 
 export type UsageWindow = { window: string; utilization: number; resetsAt: number; status: string };
@@ -224,6 +246,7 @@ export type Snapshot = {
     questions?: Question[];
     prsSyncedAt?: number;
     prsSyncNote?: string;
+    hub?: HubInfo;
 };
 
 // The hub's PR ledger: one row per open PR with what is due.

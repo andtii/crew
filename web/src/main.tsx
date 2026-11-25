@@ -118,6 +118,19 @@ const AppView = component(({ onMounted, onUnmounted }) => {
                             </button>
                         </div>
                     )}
+                    {st.hub && st.hub.update && ['downloading', 'checking', 'testing', 'restarting'].includes(st.hub.update.phase) && now.value - st.hub.update.at < 900000 && (
+                        <div class="error" role="status">
+                            <span class="grow">
+                                {st.hub.update.text} <a href="#/fleet" onClick={(e: Event) => { e.preventDefault(); go('fleet'); }}>Updates</a>
+                            </span>
+                        </div>
+                    )}
+                    {st.hub && st.pageBuild !== null && st.hub.build !== st.pageBuild && (
+                        <div class="error" role="status">
+                            <span class="grow">The hub runs {st.hub.build || `installed ${st.hub.version}`} now: reload for its dashboard.</span>
+                            <button class="btn sm" onClick={() => location.reload()}>Reload</button>
+                        </div>
+                    )}
                     {ui.view === 'overview' && Overview()}
                     {ui.view === 'sessions' && Sessions()}
                     {ui.view === 'tasks' && Tasks()}
