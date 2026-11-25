@@ -340,6 +340,15 @@ ended. crew then writes the notes from the end of its transcript, what it held a
 worked (the successor is told to check git there first), and kills it. A plain `relieve` of such a
 session does the same. The dashboard has Relieve and Hand over now buttons.
 
+### Tasks for the coordinator
+
+A task posted from the dashboard goes to **the coordinator** by default (*The coordinator decides*;
+`crew post ... --to coordinator`): whoever coordinates at the time gets it, also after a handover, and
+hands it on to a running session (`crew assign`) or a new one (`crew spawn --task <id>`, on the task's
+**Model**). *Anyone matching* lets the first matching session claim it; an agent's name assigns it
+directly; **Start a session for it** on an open task does it yourself. A task addressed to someone who
+has left goes to the coordinator.
+
 ### Messages to a group
 
 `crew send <name> ...` reaches one session; `crew send tag:mac ...` every session with that tag (machines

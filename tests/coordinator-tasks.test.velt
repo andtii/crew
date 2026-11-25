@@ -1,0 +1,70 @@
+import { emptyState, Store, OPERATOR, COORDINATOR } from "../src/store";
+import { runnerJoin, spawnSession, report, takeCommands, spawnForTask, handoff } from "../src/fleet";
+
+const MIN: i64 = 60000;
+
+function setUp(): Store {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 0);
+  const c = spawnSession(st, OPERATOR, "pc", null, "", "/maintain", "", "", "coordinator", 0, "", true, "coordinator", [], "", true);
+  report(st, "pc", c.id, [], "working", "c1", -1.0, "", "", 1 * MIN);
+  st.join(c.agent, "h", "win32", ["maintainer"], "C:/Dev", 1 * MIN);
+  st.join("mac-1", "Mac.lan", "darwin", ["mac"], "/x", 1 * MIN);
+  return st;
+}
+
+function heard(st: Store, name: string): string {
+  return st.eventsFor(name, 0).filter((e) => e.kind === "task.new").map((e) => `#${e.task}`).join(",");
+}
+
+// A task for the coordinator reaches only whoever coordinates, keeps its model, and the coordinator
+// hands it on: to an agent, or to a session it starts for it (on the task's model).
+export function test_coordinator_hands_on() {
+  const st = setUp();
+  const lead = st.lead();
+  assertEq(lead, "pc-s1");
+  const t = st.post(OPERATOR, "fix the thing", "brief", COORDINATOR, null, [], 2 * MIN, "fable");
+  assertEq(heard(st, lead), `#${t.id}`);
+  assertEq(heard(st, "mac-1"), "");
+  let refused = false;
+  try {
+    st.claim("mac-1", t.id, 3 * MIN);
+  } catch (e) {
+    refused = e.status === 403;
+  }
+  assert(refused);
+  const s = spawnForTask(st, lead, t.id, "pc", null, "", "", "", "", true, 4 * MIN);
+  assertEq(s.model, "fable");
+  assertEq(st.task(t.id).to ?? "", s.agent);
+  assert(s.title.startsWith(`#${t.id} `));
+  const cmd = takeCommands(st, "pc").find((c) => c.session === s.id);
+  assert(cmd != null && cmd.text.includes(`crew claim ${t.id}`) && cmd.model === "fable");
+  // Or straight to someone.
+  const u = st.post(OPERATOR, "on the mac", "", COORDINATOR, null, [], 5 * MIN);
+  st.assign(lead, u.id, "mac-1", 6 * MIN);
+  assertEq(st.claim("mac-1", u.id, 7 * MIN).claimedBy ?? "", "mac-1");
+}
+
+// Addressed to someone who left: the task goes to the coordinator (and follows its handover).
+export function test_orphans_go_to_the_coordinator() {
+  const st = setUp();
+  const t = st.post("mac-1", "for mac-1's helper", "", null, null, [], 2 * MIN);
+  st.join("mac-2", "Mac.lan", "darwin", [], "/x", 2 * MIN);
+  st.assign("mac-1", t.id, "mac-2", 3 * MIN);
+  st.leave("mac-2", 4 * MIN);
+  assertEq(st.task(t.id).to ?? "", COORDINATOR);
+  assert(heard(st, "pc-s1").includes(`#${t.id}`));
+  // Posting to someone unknown is refused; the coordinator address always works.
+  let unknown = false;
+  try {
+    st.post(OPERATOR, "x", "", "ghost", null, [], 5 * MIN);
+  } catch (e) {
+    unknown = e.status === 404;
+  }
+  assert(unknown);
+  // A runner's session that never joined is still present.
+  const w = spawnSession(st, "pc-s1", "pc", null, "", "go", "", "", "", 6 * MIN, "", true);
+  const v = st.post("pc-s1", "for the worker", "", w.agent, null, [], 6 * MIN);
+  assertEq(st.rehome(7 * MIN), 0);
+  assertEq(st.task(v.id).to ?? "", w.agent);
+}

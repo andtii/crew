@@ -8,7 +8,7 @@ import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe } from "./github";
 import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow, MachineStats, Session } from "./store";
-import { LineIn, runner, profileRows, applyUsage, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, getMemory, setMemory, coordinatorOf, removeSessions, setSessionModel, followModels } from "./fleet";
+import { LineIn, runner, profileRows, applyUsage, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, getMemory, setMemory, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask } from "./fleet";
 import { say } from "./log";
 import { runTunnel } from "./tunnel";
 import { cloudScript, extraCa } from "./cloud";
@@ -37,6 +37,7 @@ export type Rpc = {
   dir?: string;
   status?: string;
   id?: i64;
+  task?: i64;
   title?: string;
   body?: string;
   to?: string;
@@ -149,7 +150,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
     case "who":
       return ok(whoList(st));
     case "post":
-      return ok(st.post(need(r.as, "name"), need(r.title, "title"), r.body ?? "", orNull(r.to), orNull(r.os), r.tags ?? [], now));
+      return ok(st.post(need(r.as, "name"), need(r.title, "title"), r.body ?? "", orNull(r.to), orNull(r.os), r.tags ?? [], now, r.model ?? ""));
     case "tasks": {
       const all = r.all ?? false;
       return ok(st.s.tasks.filter((t) => all || t.status === "open" || t.status === "claimed"));
@@ -299,6 +300,9 @@ function apply(st: Store, r: Rpc, now: i64, repo: string): Reply {
     case "runner-join":
       return ok(runnerJoin(st, need(r.as, "runner name"), r.host ?? "", r.os ?? "", r.roots ?? [], r.bypass ?? false, r.ids ?? [], now, r.profiles ?? [], r.profileInfo ?? []));
     case "spawn":
+      if ((r.task ?? 0) > 0) {
+        return ok(summary(spawnForTask(st, need(r.as, "name"), r.task ?? 0, orNull(r.on), orNull(r.os), r.dir ?? "", r.mode ?? "", r.model ?? "", r.profile ?? "", r.force ?? false, now)));
+      }
       return ok(summary(spawnSession(st, need(r.as, "name"), orNull(r.on), orNull(r.os), r.dir ?? "", r.text ?? "", r.mode ?? "", r.model ?? "", r.title ?? "", now, r.profile ?? "", r.force ?? false, r.role ?? "", r.tags ?? [], "", r.keep ?? false)));
     case "coordinator-keep": {
       const c = st.s.coordinator;
@@ -867,6 +871,9 @@ async function watchdog(store: shared<Mutex<Store>>, logPath: string): Promise<v
         s.dirty = true;
       }
       if (followModels(s, nowMs()) > 0) {
+        s.dirty = true;
+      }
+      if (s.rehome(nowMs()) > 0) {
         s.dirty = true;
       }
     });

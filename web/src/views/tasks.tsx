@@ -1,7 +1,7 @@
 // The task board: open, in progress, finished; the side panel posts a task or shows one.
 
-import type { Task } from '../api';
-import { st, ui, form, now, agents, act, post } from '../store';
+import { MODEL_CHOICES, modelLabel, taskFor, type Task } from '../api';
+import { st, ui, form, now, agents, act, post, refresh, coordinator } from '../store';
 import { ago, osLabel, refsIn } from '../util';
 import { Icon, Ref, Header } from '../ui';
 
@@ -90,12 +90,13 @@ export function Tasks() {
                                                 <span class="mono">{t.claimedBy}</span>
                                             </span>
                                         )}
-                                        {t.to && !t.claimedBy && <span>for {t.to}</span>}
+                                        {t.to && !t.claimedBy && <span>for {taskFor(t.to)}</span>}
                                     </span>
                                     <span class="tcard-meta">
                                         {t.status === 'failed' && <span class="chip st-failed">failed</span>}
                                         {t.status === 'cancelled' && <span class="chip">cancelled</span>}
                                         {t.os && <span class="tag">{osLabel(t.os)}</span>}
+                                        {t.model && <span class="tag">{modelLabel(t.model)}</span>}
                                         {t.tags.map((g) => (
                                             <span key={g} class="tag">
                                                 {g}
@@ -138,11 +139,12 @@ function NewTask() {
                 <textarea rows={6} placeholder="Goal, what's ruled out, files to look at, and when it counts as done." model={() => form.body} />
             </label>
             <fieldset class="fields">
-                <legend>Who can take it</legend>
+                <legend>Who takes it</legend>
                 <label class="field">
                     Agent
                     <select model={() => form.to}>
-                        <option value="">Anyone matching</option>
+                        <option value="coordinator">The coordinator decides</option>
+                        <option value="">Anyone matching (first to claim it)</option>
                         {agents.value.map((a) => (
                             <option key={a.name} value={a.name}>
                                 {a.name}
@@ -160,12 +162,24 @@ function NewTask() {
                     </select>
                 </label>
             </fieldset>
+            {form.to !== 'coordinator' && (
+                <label class="field">
+                    Tags
+                    <input placeholder="comma separated, e.g. cloud, linux" model={() => form.tags} />
+                </label>
+            )}
             <label class="field">
-                Tags
-                <input placeholder="comma separated, e.g. cloud, linux" model={() => form.tags} />
+                Model
+                <select model={() => form.model}>
+                    {MODEL_CHOICES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                </select>
             </label>
             <p class="dim sm">
-                {matching.length === 0
+                {form.to === 'coordinator'
+                    ? coordinator.value
+                        ? `${coordinator.value.agent} gets it and hands it on: to a running session, or a new one on the right machine and model.`
+                        : 'No coordinator is running: it waits in Open for the next one.'
+                    : matching.length === 0
                     ? 'No agent matches right now; it waits until one joins.'
                     : `Matches ${matching.length} agent${matching.length === 1 ? '' : 's'}: ${matching.slice(0, 4).map((a) => a.name).join(', ')}${matching.length > 4 ? '…' : ''}`}
             </p>
@@ -204,7 +218,9 @@ function TaskDetail(t: Task) {
                 {t.claimedBy && <dt>Taken by</dt>}
                 {t.claimedBy && <dd class="mono">{t.claimedBy}</dd>}
                 {t.to && <dt>For</dt>}
-                {t.to && <dd class="mono">{t.to}</dd>}
+                {t.to && <dd class="mono">{taskFor(t.to)}</dd>}
+                {t.model && <dt>Model</dt>}
+                {t.model && <dd>{modelLabel(t.model)}</dd>}
                 {t.os && <dt>OS</dt>}
                 {t.os && <dd>{osLabel(t.os)}</dd>}
                 {t.tags.length > 0 && <dt>Tags</dt>}
@@ -243,6 +259,9 @@ function TaskDetail(t: Task) {
                     <label class="field grow">
                         Assign to
                         <select onChange={(e: Event) => act('assign', { id: t.id, to: (e.target as HTMLSelectElement).value })}>
+                            <option value="coordinator" selected={t.to === 'coordinator'}>
+                                The coordinator decides
+                            </option>
                             <option value="" selected={t.to == null}>
                                 Anyone matching
                             </option>
@@ -253,6 +272,17 @@ function TaskDetail(t: Task) {
                             ))}
                         </select>
                     </label>
+                </div>
+            )}
+            {t.status === 'open' && (
+                <div class="controls">
+                    <button
+                        class="btn"
+                        title="Start a new session for it now: its brief, its model, the task assigned to it"
+                        onClick={() => confirm(`Start a session for #${t.id}${t.model ? ` on ${modelLabel(t.model)}` : ''}?`) && act('spawn', { task: t.id, profile: 'any', ...(t.os ? { os: t.os } : {}) }).then(refresh)}
+                    >
+                        Start a session for it
+                    </button>
                 </div>
             )}
             {live && (

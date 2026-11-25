@@ -22,7 +22,7 @@ export type Task = {
   title: string;
   body: string;
   from: string;
-  to: string | null; // a named agent, or null for anyone who matches
+  to: string | null; // a named agent, "coordinator" (whoever coordinates now), or null for anyone who matches
   os: string | null; // "darwin" | "linux" | "win32", or null for any
   tags: string[]; // every tag must be on the claiming agent
   status: string; // open | claimed | done | failed | cancelled
@@ -32,6 +32,7 @@ export type Task = {
   created: i64;
   updated: i64;
   seenBy?: string[]; // who looked at it (crew show) since it finished: its poster's loose end ends
+  model?: string; // the model the session doing it should run ("" = the subscription's default)
 };
 
 // `to` null: every agent sees it (filtered by task match for task.new).
@@ -468,12 +469,46 @@ export class Store {
       released++;
     }
     this.s.agents = this.s.agents.filter((a) => a.name !== name);
+    this.rehome(now);
     return released;
+  }
+
+  // The current coordinator's crew name ("" when none runs): the newest coordinator session still going.
+  lead(): string {
+    let out = "";
+    for (const x of this.sessions) {
+      if ((x.role ?? "") === "coordinator" && x.status !== "exited" && x.status !== "failed" && x.status !== "lost" && x.status !== "stopping") {
+        out = x.agent;
+      }
+    }
+    return out;
+  }
+
+  // Whether `name` is still around: joined, or a session crew runs.
+  present(name: string): bool {
+    if (this.agent(name) != null) {
+      return true;
+    }
+    return this.sessions.some((x) => x.agent === name && x.status !== "exited" && x.status !== "failed" && x.status !== "lost");
+  }
+
+  // Open tasks addressed to someone who is gone go to the coordinator, which hands them on (or
+  // cancels them). Returns how many moved.
+  rehome(now: i64): i64 {
+    const gone = this.s.tasks.filter((t) => t.status === "open" && t.to != null && t.to !== COORDINATOR && !this.present(t.to ?? ""));
+    for (const t of gone) {
+      const was = t.to ?? "";
+      t.to = COORDINATOR;
+      t.notes.push({ at: now, by: "crew", text: `${was} is gone: for the coordinator to hand on (crew assign ${t.id} <agent>, crew spawn --task ${t.id}) or cancel` });
+      t.updated = now;
+      this.emit(now, "task.new", "crew", COORDINATOR, t.id, t.title);
+    }
+    return gone.length;
   }
 
   matches(t: Task, a: Agent): bool {
     if (t.to != null) {
-      return t.to === a.name;
+      return t.to === a.name || (t.to === COORDINATOR && a.name === this.lead());
     }
     if (t.os != null && t.os !== a.os) {
       return false;
@@ -495,9 +530,12 @@ export class Store {
     return parts.length > 0 ? parts.join(" ") : "anyone";
   }
 
-  post(from: string, title: string, body: string, to: string | null, os: string | null, tags: string[], now: i64): Task {
+  post(from: string, title: string, body: string, to: string | null, os: string | null, tags: string[], now: i64, model: string = ""): Task {
     if (title.trim() === "") {
       throw new CrewError(400, "a task needs a title");
+    }
+    if (to != null && to !== COORDINATOR && !this.present(to)) {
+      throw new CrewError(404, `no agent ${to} (crew who lists them; --to coordinator lets the coordinator pick)`);
     }
     const t: Task = {
       id: this.s.nextTask,
@@ -514,6 +552,9 @@ export class Store {
       created: now,
       updated: now,
     };
+    if (model !== "") {
+      t.model = model;
+    }
     this.s.nextTask++;
     this.s.tasks.push(t);
     this.emit(now, "task.new", from, to, t.id, t.title);
@@ -615,10 +656,12 @@ export class Store {
     if (t.status !== "open" && t.status !== "claimed") {
       throw new CrewError(409, `task #${id} is ${t.status}`);
     }
-    if (name !== t.from && name !== OPERATOR) {
-      throw new CrewError(403, `only ${t.from} can reassign #${id}`);
+    const lead = this.lead();
+    const leads = lead !== "" && name === lead && (t.to == null || t.to === COORDINATOR || t.to === lead);
+    if (name !== t.from && name !== OPERATOR && !leads) {
+      throw new CrewError(403, `only ${t.from}, the coordinator or the operator can reassign #${id}`);
     }
-    if (to !== "" && this.agent(to) == null) {
+    if (to !== "" && to !== COORDINATOR && !this.present(to)) {
       throw new CrewError(404, `no agent ${to}`);
     }
     if (t.status === "claimed") {
@@ -663,7 +706,7 @@ export class Store {
         return false;
       }
       if (e.to != null) {
-        return e.to === name || (a != null && isGroup(e.to ?? "") && inGroup(a, e.to ?? ""));
+        return e.to === name || (e.to === COORDINATOR && name === this.lead()) || (a != null && isGroup(e.to ?? "") && inGroup(a, e.to ?? ""));
       }
       if (e.kind.startsWith("session.")) {
         return false;
@@ -713,3 +756,6 @@ export function inGroup(a: Agent, to: string): bool {
   const host = a.host.toLowerCase();
   return a.name.toLowerCase().startsWith(`${g}-`) || host === g || host.startsWith(`${g}.`);
 }
+
+// A task or message for whoever coordinates at the time (it follows handovers).
+export const COORDINATOR = "coordinator";
