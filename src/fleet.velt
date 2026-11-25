@@ -423,6 +423,11 @@ function untilText(ms: i64): string {
 // How busy a profile is for `--profile any`: its fullest usage window (unknown counts as half
 // used), plus a little per session running on its account now. Two profiles signed in to one
 // account (on one machine or several) share its usage, so their sessions count together.
+// A profile from here on is running low (the first USAGE LOW): a handover leaves it.
+const LOW_USAGE: f64 = 0.8;
+// A profile from here on is picked by --profile any only when nothing else is ready.
+const NEARLY_FULL: f64 = 0.9;
+
 function load(p: ProfileRow, rows: ProfileRow[]): f64 {
   let running = p.running;
   if (p.account !== "") {
@@ -439,13 +444,23 @@ function load(p: ProfileRow, rows: ProfileRow[]): f64 {
 // For `--profile any`: the ready profile with the most usage left (and fewest sessions), on the
 // runners that --on and --os allow. A full machine is skipped unless `force`, and even then one
 // with room comes first; a profile that is limited or logged out is never picked.
-export function pickAny(st: Store, on: string | null, os: string | null, now: i64, avoid: string = "", force: bool = false): ProfileRow {
+// `roomy`: only a profile below NEARLY_FULL (throws when there is none).
+export function pickAny(st: Store, on: string | null, os: string | null, now: i64, avoid: string = "", force: bool = false, roomy: bool = false): ProfileRow {
   const all = profileRows(st, now);
   const rows = all.filter((p) => (on == null || p.runner === on) && (os == null || p.os === os) && `${p.runner}/${p.name}` !== avoid);
   // Ready, on a machine with room (or not known to be full); with force, full ones too.
   let ready = rows.filter((p) => p.state === "ready" && p.room !== 0);
   if (ready.length === 0 && force) {
     ready = rows.filter((p) => p.state === "ready");
+  }
+  // A profile at 90% or more counts as ready, but a session started there hits the limit soon:
+  // only when nothing else is ready.
+  const withRoom = ready.filter((p) => p.used < NEARLY_FULL);
+  if (withRoom.length > 0 || roomy) {
+    ready = withRoom;
+  }
+  if (ready.length === 0 && roomy) {
+    throw new CrewError(409, "no profile below 90% used");
   }
   if (ready.length === 0) {
     const why = rows.length === 0 ? "no runner offers a profile" : rows.map((p) => `${p.runner}/${p.name} ${p.state === "ready" && p.room === 0 ? "ready, machine full (--force uses it)" : p.state}${p.state === "limited" ? ` until ${untilText(p.limitedUntil)}` : ""}`).join(", ");
@@ -672,13 +687,16 @@ export function kill(st: Store, who: string, id: string, now: i64): Session {
 }
 
 // What a session is told when it should wind down and hand over (relieve, or its profile at 95%).
-export function windDownText(reason: string): string {
+// `profile`: the one the relieve asked for ("" = any: the same machine, and the same profile
+// unless it is running low).
+export function windDownText(reason: string, profile: string = ""): string {
+  const p = profile !== "" ? profile : "any";
   return `[crew] Wind down and hand over now: ${reason}. At the next safe point:\n` +
     `1. Start nothing new. Finish the step you are in, or undo it, so the work builds.\n` +
     `2. Commit work in progress to your branch (say WIP in the message) and push it.\n` +
     `3. Write handoff notes to a file, for a successor that knows nothing else: the goal; what is done (commits, PRs, task ids); what is left, in order; decisions made and why; open questions; how to verify; the exact branch, paths and commands.\n` +
-    `4. Run: crew handoff --brief-file <that file> --profile any\n` +
-    `A fresh session on another subscription continues from your notes; your tasks, the sessions you started and whoever started you move to it, and you stop.`;
+    `4. Run: crew handoff --brief-file <that file> --profile ${p}\n` +
+    `A fresh session${profile !== "" ? ` on profile ${profile}` : ""} continues from your notes; your tasks, the sessions you started and whoever started you move to it, and you stop.`;
 }
 
 // Notes for a session that can't write its own (at its limit, stuck, gone): its last words and
@@ -723,15 +741,34 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
     // the machine it ran on: stay there, on another profile, else on the same one if it isn't
     // limited (a context handover), and only then go to another machine.
     let pick: ProfileRow | null = null;
+    // Its own profile isn't running low (a context handover, a relieve for another reason): the
+    // successor takes the same machine and profile. Only a profile running low is left.
     if (on == null && os == null && me != null) {
+      const own = profileRows(st, now).find((p) => p.runner === me.runner && p.name === (me.profile ?? "")) ?? null;
+      if (own != null && own.state === "ready" && own.used < LOW_USAGE && (!keep || own.room !== 0)) {
+        pick = own;
+      }
+    }
+    // Then the first of: another profile on this machine with room, its own with room, another
+    // machine's with room; and only when no profile anywhere has room, one nearly full (this
+    // machine first).
+    const local = on == null && os == null && me != null ? me.runner : null;
+    const tries: { on: string | null; os: string | null; avoid: string; roomy: bool }[] = [];
+    if (local != null) {
+      tries.push({ on: local, os: null, avoid, roomy: true });
+      tries.push({ on: local, os: null, avoid: "", roomy: true });
+    }
+    tries.push({ on, os, avoid, roomy: true });
+    if (local != null) {
+      tries.push({ on: local, os: null, avoid, roomy: false });
+      tries.push({ on: local, os: null, avoid: "", roomy: false });
+    }
+    for (const t of tries) {
+      if (pick != null) break;
       try {
-        pick = pickAny(st, me.runner, null, now, avoid, !keep);
+        pick = pickAny(st, t.on, t.os, now, t.avoid, !keep, t.roomy);
       } catch (e) {
-        try {
-          pick = pickAny(st, me.runner, null, now, "", !keep);
-        } catch (e2) {
-          pick = null;
-        }
+        // the next
       }
     }
     if (pick == null) {
@@ -816,7 +853,7 @@ export function relieve(st: Store, who: string, id: string, reason: string, forc
   const stuck = s.status === "working" && now - s.updated > 20 * 60000;
   const why = reason !== "" ? reason : limited ? `profile ${s.profile ?? ""} hit its usage limit` : `asked by ${who}`;
   if (!force && !limited && !ended(s) && !stuck) {
-    say(st, OPERATOR, s.id, windDownText(why), now);
+    say(st, OPERATOR, s.id, windDownText(why, asked === "any" ? "" : asked), now);
     s.relievedAt = now;
     return s;
   }

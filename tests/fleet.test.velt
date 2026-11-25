@@ -863,3 +863,50 @@ export function test_handoff_stays_on_the_machine() {
   const start = takeCommands(st, "mac").find((c) => c.session === h2.successor.id);
   assert(start != null && start.text.includes("not on pc where this work ran"));
 }
+
+// The PC handovers of tracks s3/s7: a context-limit handover went to claude3 at 98% (its own
+// claude2 was avoided) or to the Mac. It keeps its own profile while that isn't running low; then
+// another profile there with room, its own below 90%, another machine with room; a nearly full
+// profile only when nothing has room.
+export function test_handover_keeps_its_profile_until_it_runs_low() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "PC", "win32", ["C:/Dev"], true, [], 0, [], [info("claude2", true), info("claude3", true)]);
+  runnerJoin(st, "mac", "mac.local", "darwin", ["/Users/u/dev"], true, [], 0, [], [info("claude2", true)]);
+  const use = (r: string, p: string, u: f64, at: i64) => applyUsage(st, r, p, [{ window: "seven_day", utilization: u, resetsAt: 999999999, status: "allowed" }], at);
+  use("pc", "claude2", 0.4, 1);
+  use("pc", "claude3", 0.98, 1);
+  use("mac", "claude2", 0.1, 1);
+  const w = spawnSession(st, "lead", "pc", null, "C:\\Dev\\velt\\b", "track B", "", "", "", 1, "claude2", true);
+  report(st, "pc", w.id, [], "working", "cid", -1.0, "", "", 2, "claude2");
+  // Context handover: claude2 at 40% stays, not claude3 at 98%, not the Mac.
+  const h = handoff(st, w.agent, "notes", null, null, "any", "", "", "", false, 3);
+  assertEq(`${h.successor.runner}/${h.successor.profile ?? ""} ${h.successor.dir}`, "pc/claude2 C:\\Dev\\velt\\b");
+  // claude2 at 85%, running low: claude3 at 98% has no room, so claude2 again, on the PC.
+  report(st, "pc", h.successor.id, [], "working", "cid2", -1.0, "", "", 4, "claude2");
+  use("pc", "claude2", 0.85, 5);
+  const h2 = handoff(st, h.successor.agent, "notes", null, null, "any", "", "", "", false, 6);
+  assertEq(`${h2.successor.runner}/${h2.successor.profile ?? ""}`, "pc/claude2");
+  // claude2 at 95%: nothing on the PC has room; the Mac does.
+  report(st, "pc", h2.successor.id, [], "working", "cid3", -1.0, "", "", 7, "claude2");
+  use("pc", "claude2", 0.95, 8);
+  const h3 = handoff(st, h2.successor.agent, "notes", null, null, "any", "", "", "", false, 9);
+  assertEq(`${h3.successor.runner}/${h3.successor.profile ?? ""}`, "mac/claude2");
+  // Nothing with room anywhere: the PC's least full, not an error.
+  report(st, "mac", h3.successor.id, [], "working", "cid4", -1.0, "", "", 10, "claude2");
+  use("mac", "claude2", 0.99, 11);
+  const h4 = handoff(st, h3.successor.agent, "notes", null, null, "any", "", "", "", false, 12);
+  assertEq(h4.successor.runner, "mac");
+}
+
+// crew relieve --profile p: the session is told to hand over to p, not to any.
+export function test_relieve_passes_the_profile_on() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "PC", "win32", ["C:/Dev"], true, [], 0, [], [info("claude2", true), info("claude3", true)]);
+  const w = spawnSession(st, "lead", "pc", null, "C:\\Dev\\x", "x", "", "", "", 1, "claude3", true);
+  report(st, "pc", w.id, [], "working", "cid", -1.0, "", "", 2, "claude3");
+  takeCommands(st, "pc");
+  const back = relieve(st, "lead", w.id, "move to claude2", false, "claude2", 3);
+  assertEq(back.id, w.id);
+  const said = takeCommands(st, "pc").find((c) => c.kind === "say" && c.session === w.id);
+  assert(said != null && said.text.includes("--profile claude2") && !said.text.includes("--profile any"));
+}
