@@ -250,9 +250,17 @@ export const OPERATOR = 'operator';
 const TOKEN_KEY = 'crew.token';
 
 function token(): string {
-    const fromUrl = new URLSearchParams(location.search).get('token');
+    const params = new URLSearchParams(location.search);
+    const fromUrl = params.get('token');
     try {
-        if (fromUrl) localStorage.setItem(TOKEN_KEY, fromUrl);
+        if (fromUrl) {
+            localStorage.setItem(TOKEN_KEY, fromUrl);
+            // Kept by the browser from now on: off the address bar and out of history, so it doesn't
+            // turn up in a screenshot, a synced tab or a shared link.
+            params.delete('token');
+            const rest = params.toString();
+            history.replaceState(history.state, '', `${location.pathname}${rest ? `?${rest}` : ''}${location.hash}`);
+        }
         return fromUrl ?? localStorage.getItem(TOKEN_KEY) ?? '';
     } catch {
         return fromUrl ?? '';
