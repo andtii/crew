@@ -108,7 +108,7 @@ const AppView = component(({ onMounted, onUnmounted }) => {
                 </div>
             </nav>
 
-            <main class="main">
+            <main class={`main view-${ui.view}`}>
                 <div class="container">
                     {st.error && (
                         <div class="error" role="alert">

@@ -550,11 +550,25 @@ input.full { width: 100%; }
 .chat .ln-user.ln-crew { align-self: stretch; max-width: none; padding: 8px 12px; border: 1px dashed var(--line); background: transparent; color: var(--muted); font-size: 13px; }
 .chat .ln-assistant { line-height: 1.6; }
 
-/* Wide screens: the Sessions page fits the window; the list and the chat scroll in place. */
+/* The list: its title, New and the filter on top (what a page header held), the totals and
+   Clear ended at the foot, the sessions scrolling between. */
+.list-pane { display: flex; flex-direction: column; }
+.list-top { display: flex; flex-direction: column; gap: 10px; padding: 14px 14px 10px; border-bottom: 1px solid var(--line-soft); }
+.list-title-row { display: flex; align-items: center; gap: 10px; }
+.list-title { flex: 1; margin: 0; font-size: 17px; font-weight: 700; }
+.seg-full { display: flex; align-self: stretch; }
+.seg-full button { flex: 1; padding: 0 8px; }
+.list-scroll { min-height: 0; }
+.list-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-top: 1px solid var(--line-soft); }
+
+/* Wide screens: the Sessions page is the whole window; the list and the chat scroll in place. */
 @media (min-width: 900px) {
-  .sess-page { height: calc(100vh - 84px); min-height: 520px; }
-  .sess-page > .sess-split { flex: 1; min-height: 0; flex-wrap: nowrap; align-items: stretch; }
-  .sess-page .list-pane { overflow: auto; max-width: 440px; }
+  .main.view-sessions { padding: 12px 16px; }
+  .main.view-sessions > .container { max-width: none; }
+  .sess-page { display: flex; flex-direction: column; height: calc(100vh - 24px); min-height: 520px; }
+  .sess-page > .sess-split { flex: 1; min-height: 0; flex-wrap: nowrap; align-items: stretch; gap: 12px; }
+  .sess-page .list-pane { flex: 0 0 340px; max-width: 340px; }
+  .sess-page .list-scroll { flex: 1; overflow: auto; }
   .sess-page .detail-pane { display: flex; flex-direction: column; }
   .detail-pane > .detail { flex: 1; }
   .detail-pane > :not(.detail) { overflow: auto; }

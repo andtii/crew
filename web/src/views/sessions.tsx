@@ -131,41 +131,26 @@ export function Sessions() {
     };
 
     return (
-        <div class="stack sess-page">
-            {Header(
-                'Sessions',
-                'Workers sit under the coordinator that started them. Pick one to read and steer it.',
-                <div class="row-gap wrap">
-                    <div class="seg" role="group" aria-label="Filter sessions">
-                        {(['all', 'active', 'ended'] as const).map((f) => (
-                            <button key={f} aria-pressed={ui.sessFilter === f ? 'true' : 'false'} class={ui.sessFilter === f ? 'on' : ''} onClick={() => (ui.sessFilter = f)}>
-                                {f === 'all' ? `All ${all.length}` : f === 'active' ? `Active ${active}` : `Ended ${all.length - active}`}
-                            </button>
-                        ))}
-                    </div>
-                    <span class="dim sm">
-                        {liveRunners.value.length} runners · {money(today)} today
-                    </span>
-                    {all.length - active > 0 && (
-                        <button
-                            class="btn"
-                            title="Take every ended session (failed, exited, lost) off the hub"
-                            onClick={() => {
-                                const ids = st.sessions.filter((x) => ended(x)).map((x) => x.id);
-                                if (confirm(`Remove ${ids.length} ended session${ids.length === 1 ? '' : 's'}? Their transcripts go; handover notes stay.`)) act('session-remove', { ids }).then(refresh);
-                            }}
-                        >
-                            Clear ended ({all.length - active})
-                        </button>
-                    )}
-                    <button class="btn primary" onClick={() => (ui.spawning = true)}>
-                        {Icon('plus', 16)} New session
-                    </button>
-                </div>,
-            )}
-
+        <div class="sess-page">
             <div class={`split sess-split ${ui.spawning || cur ? 'has-sel' : ''}`}>
                 <section class="card list-pane" aria-label="Session list">
+                    {/* What the page header held, at the top of the list (as Claude's sidebar has New chat). */}
+                    <div class="list-top">
+                        <div class="list-title-row">
+                            <h1 class="list-title">Sessions</h1>
+                            <button class="btn primary sm" onClick={() => (ui.spawning = true)} title="Start a session on a runner">
+                                {Icon('plus', 16)} New
+                            </button>
+                        </div>
+                        <div class="seg seg-full" role="group" aria-label="Filter sessions">
+                            {(['active', 'ended', 'all'] as const).map((f) => (
+                                <button key={f} aria-pressed={ui.sessFilter === f ? 'true' : 'false'} class={ui.sessFilter === f ? 'on' : ''} onClick={() => (ui.sessFilter = f)}>
+                                    {f === 'all' ? `All ${all.length}` : f === 'active' ? `Active ${active}` : `Ended ${all.length - active}`}
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+                    <div class="list-scroll">
                     {all.length === 0 && (
                         <div class="empty-row">
                             {st.runners.length === 0 ? 'No runners yet. On a machine: crew runner --root ~/code' : 'No sessions yet.'}
@@ -178,6 +163,24 @@ export function Sessions() {
                             {Item(s, 0)}
                         </div>
                     ))}
+                    </div>
+                    <div class="list-foot dim sm">
+                        <span>
+                            {liveRunners.value.length} runner{liveRunners.value.length === 1 ? '' : 's'} · {money(today)} today
+                        </span>
+                        {all.length - active > 0 && (
+                            <button
+                                class="btn sm ghost"
+                                title="Take every ended session (failed, exited, lost) off the hub"
+                                onClick={() => {
+                                    const ids = st.sessions.filter((x) => ended(x)).map((x) => x.id);
+                                    if (confirm(`Remove ${ids.length} ended session${ids.length === 1 ? '' : 's'}? Their transcripts go; handover notes stay.`)) act('session-remove', { ids }).then(refresh);
+                                }}
+                            >
+                                Clear {all.length - active} ended
+                            </button>
+                        )}
+                    </div>
                 </section>
 
                 <section class="card detail-pane" aria-label="Session">
