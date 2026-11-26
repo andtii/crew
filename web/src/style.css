@@ -571,7 +571,8 @@ input.full { width: 100%; }
   /* The window's height, whatever shows above the page (an update banner, an error): the page
      takes what is left, so the window itself never scrolls. */
   .main.view-sessions { display: flex; flex-direction: column; height: 100vh; min-height: 560px; padding: 12px 16px; }
-  .main.view-sessions > .container { flex: 1; min-height: 0; max-width: none; gap: 12px; }
+  /* width: a centred box (margin: auto) in a flex column is only as wide as what it holds. */
+  .main.view-sessions > .container { flex: 1; min-height: 0; width: 100%; max-width: none; gap: 12px; }
   .main.view-sessions > .container > :not(.sess-page) { flex: none; }
   .sess-page { display: flex; flex-direction: column; flex: 1; min-height: 0; }
   .sess-page > .sess-split { flex: 1; min-height: 0; flex-wrap: nowrap; align-items: stretch; gap: 12px; }
