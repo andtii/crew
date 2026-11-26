@@ -1,28 +1,157 @@
-// Who can work (agents), where (runners and their machines), on which account (profiles).
+// Where the crew works: machines (runners) with what runs on them, the members (agents) by machine,
+// the subscriptions (profiles), the hub's graphs, and updates; one tab at a time.
 
-import type { Runner, ProfileRow, UsageWindow } from '../api';
-import { st, ui, msg, lg, now, agents, agentTasks, liveRunners, checking, send, signIn, sendCode, expiresSoon, checkUsage, go } from '../store';
-import { ago, liveness, LIVENESS_TEXT, refsIn, osLabel, gb, windowLabel, usagePct } from '../util';
+import type { Runner, ProfileRow, UsageWindow, Agent, Session, StatSample, DayStat } from '../api';
+import { ended } from '../api';
+import { st, ui, msg, lg, now, agents, agentTasks, liveRunners, checking, send, signIn, sendCode, expiresSoon, checkUsage, go, stats, loadStats, type FleetTab } from '../store';
+import { ago, liveness, LIVENESS_TEXT, refsIn, osLabel, gb, windowLabel, usagePct, money } from '../util';
 import { Icon, Ref, Meter, Card, Header } from '../ui';
 import { Updates, RunnerUpdate } from './updates';
+import { LineChart, ColumnChart, niceMax, type Series } from '../charts';
+
+const HOUR = 3600000;
 
 export function Fleet() {
     const list = [...agents.value].sort((a, b) => b.lastSeen - a.lastSeen);
     const live = list.filter((a) => liveness(a, now.value) === 'live').length;
-    const lapsed = list.filter((a) => liveness(a, now.value) === 'lapsed').length;
     const ready = st.profiles.filter((p) => p.state === 'ready').length;
-
+    const behind = st.hub ? st.runners.filter((r) => now.value - r.lastSeen < 90000 && r.supervised && st.hub?.dist && r.build !== st.hub.dist).length : 0;
+    const tab = ui.fleetTab;
+    if (tab === 'stats') loadStats();
+    const TabBtn = (id: FleetTab, label: string) => (
+        <button key={id} role="tab" aria-selected={tab === id ? 'true' : 'false'} class={tab === id ? 'on' : ''} onClick={() => { ui.fleetTab = id; if (id === 'stats') loadStats(true); }}>
+            {label}
+        </button>
+    );
     return (
         <div class="stack">
-            {Header('Fleet', 'Who can work (agents), where (runners) and on which account (profiles).')}
+            {Header('Fleet', 'The machines the crew runs on, who is on them, the subscriptions they use, and how it has gone.')}
+            <nav class="tabs page-tabs" role="tablist" aria-label="Fleet">
+                {TabBtn('machines', `Machines ${liveRunners.value.length}/${st.runners.length}`)}
+                {TabBtn('members', `Members ${live} live`)}
+                {TabBtn('subs', `Subscriptions ${ready}/${st.profiles.length}`)}
+                {TabBtn('stats', 'Stats')}
+                {TabBtn('updates', behind > 0 ? `Updates · ${behind} behind` : 'Updates')}
+            </nav>
+            {tab === 'machines' && Machines()}
+            {tab === 'members' && Members(list)}
+            {tab === 'subs' && Subscriptions()}
+            {tab === 'stats' && StatsView()}
+            {tab === 'updates' && Updates()}
+        </div>
+    );
+}
 
+// ---------- machines: one card each, with what runs there ----------
+
+function Machines() {
+    if (st.runners.length === 0) return <div class="card empty-row">No runners. On a machine: crew runner --root ~/code</div>;
+    const order = [...st.runners].sort((a, b) => Number(now.value - b.lastSeen < 90000) - Number(now.value - a.lastSeen < 90000) || a.name.localeCompare(b.name));
+    return <div class="two">{order.map(MachineCard)}</div>;
+}
+
+function MachineCard(r: Runner) {
+    const up = now.value - r.lastSeen < 90000;
+    const m = r.machine;
+    const stale = m ? now.value - m.at > 120000 : false;
+    // Measured CPU (top, /proc/stat, Windows' own), not the load average, which also counts what
+    // waits for a core and so reads 100% whenever more runs than there are cores.
+    const cpu = m ? (m.cpu >= 0 ? m.cpu : m.load1 >= 0 ? m.load1 / Math.max(1, m.cores) : -1) : -1;
+    const here = st.sessions.filter((s) => s.runner === r.name && !ended(s));
+    const subs = st.profiles.filter((p) => p.runner === r.name);
+    const people = agents.value.filter((a) => a.host === r.host && liveness(a, now.value) === 'live' && !st.sessions.some((s) => s.agent === a.name));
+    return (
+        <section key={r.name} class="card" aria-label={r.name}>
+            <div class="card-head">
+                <h2>
+                    <span class="mono">{r.name}</span>{' '}
+                    <span class="count">
+                        {osLabel(r.os)}
+                        {m ? ` · ${m.cores} cores` : ''}
+                        {r.host && r.host !== r.name ? ` · ${r.host}` : ''}
+                    </span>
+                </h2>
+                {!up ? (
+                    <span class="chip st-failed">down · {ago(r.lastSeen, now.value)}</span>
+                ) : stale ? (
+                    <span class="chip st-failed">stale report</span>
+                ) : m && m.room === 0 ? (
+                    <span class="chip st-idle">full</span>
+                ) : (
+                    <span class="chip st-working">{m && m.room > 0 ? `room for ~${m.room}` : 'up'}</span>
+                )}
+            </div>
+            <div class="box">
+                {m && (
+                    <div class="meters">
+                        {cpu >= 0 && Meter('CPU', cpu, m.load1 >= 0 ? `load ${m.load1.toFixed(1)} on ${m.cores} cores` : '')}
+                        {m.memTotal > 0 && Meter('Memory', 1 - m.memAvail / m.memTotal, `${gb(m.memAvail)} free of ${gb(m.memTotal)}`)}
+                        {m.diskTotal > 0 && Meter('Disk', 1 - m.diskAvail / m.diskTotal, `${gb(m.diskAvail)} free`)}
+                    </div>
+                )}
+                <div class="dim sm row-gap wrap">
+                    {m && m.load1 >= 0 && <span>load {m.load1.toFixed(1)}</span>}
+                    {m && m.sessionsRss > 0 && <span>sessions use {gb(m.sessionsRss)}</span>}
+                    {m && m.maxSessions > 0 && <span>max {m.maxSessions}</span>}
+                    {r.roots.length > 0 && <span class="mono">{r.roots.join(', ')}</span>}
+                    {r.bypass && <span>bypass by default</span>}
+                </div>
+                {RunnerUpdate(r)}
+            </div>
+            <div class="box">
+                <div class="subhead inline">Sessions here <span class="count">{here.length}</span></div>
+                {here.length === 0 ? <span class="dim sm">None running.</span> : here.map(SessionLine)}
+            </div>
+            {subs.length > 0 && (
+                <div class="box">
+                    <div class="subhead inline">Subscriptions</div>
+                    {subs.map((p) => {
+                        const worst = p.usage.reduce((mx, w) => Math.max(mx, usagePct(w, now.value)), -1);
+                        return (
+                            <div key={p.name} class="mini-row">
+                                <span class="mono">{p.name}</span>
+                                <span class={`chip ${PSTATE[p.state]}`}>{p.state === 'limited' ? `limited ${ago(now.value, p.limitedUntil)}` : p.state}</span>
+                                <span class="dim sm">{p.running} running</span>
+                                <span class="push">{worst >= 0 ? Meter('Most used', worst / 100) : <span class="dim sm">usage unknown</span>}</span>
+                            </div>
+                        );
+                    })}
+                </div>
+            )}
+            {people.length > 0 && (
+                <div class="box">
+                    <div class="subhead inline">Also here</div>
+                    <div class="dim sm">{people.map((a) => a.name).join(', ')}</div>
+                </div>
+            )}
+        </section>
+    );
+}
+
+const SessionLine = (s: Session) => (
+    <a key={s.id} class="mini-row link-row" href={`#/sessions/${s.id}`} onClick={(e: Event) => { e.preventDefault(); go('sessions', s.id); }}>
+        <span class="mono dim">{s.id}</span>
+        <span class="grow ellipsis">{s.title}</span>
+        <span class={`chip st-${s.status}`}>{s.status}</span>
+        <span class="dim sm">{s.profile || 'default'}</span>
+    </a>
+);
+
+// ---------- members: by machine, the ones gone for a while folded away ----------
+
+function Members(list: Agent[]) {
+    const gone = list.filter((a) => liveness(a, now.value) === 'gone');
+    const shown = ui.showGone ? list : list.filter((a) => liveness(a, now.value) !== 'gone');
+    const hosts = [...new Set(shown.map((a) => a.host || 'elsewhere'))].sort((a, b) => count(shown, b) - count(shown, a) || a.localeCompare(b));
+    return (
+        <>
             <form class="card compose-bar" onSubmit={send}>
                 <span class="strong">Message</span>
                 <label>
                     <span class="sr-only">To</span>
                     <select model={() => msg.to}>
                         <option value="all">Everyone</option>
-                        {list.map((a) => (
+                        {list.filter((a) => liveness(a, now.value) !== 'gone').map((a) => (
                             <option key={a.name} value={a.name}>
                                 {a.name}
                             </option>
@@ -37,176 +166,193 @@ export function Fleet() {
                     Send
                 </button>
             </form>
-
-            {Card(
-                {
-                    title: 'Agents',
-                    count: `${list.length} · ${live} live${lapsed > 0 ? ` · ${lapsed} watch${lapsed === 1 ? '' : 'es'} stopped` : ''}`,
-                    id: 'fl-agents',
-                    right: (
-                        <span class="legend hide-sm">
-                            <span><span class="dot live" />Live</span>
-                            <span><span class="dot lapsed" />Watch stopped</span>
-                            <span><span class="dot quiet" />Quiet</span>
-                            <span><span class="dot gone" />Gone</span>
-                        </span>
-                    ),
-                },
-                list.length === 0 ? (
-                    <div class="empty-row">Nobody yet. In a session: crew join &lt;name&gt; --tags …</div>
-                ) : (
-                    <div class="agents">
-                        <div class="agent-row agent-headrow" aria-hidden="true">
-                            <span>Agent</span>
-                            <span>Runs on</span>
-                            <span>Doing</span>
-                            <span>Tags</span>
-                            <span class="right">Seen</span>
-                        </div>
-                        {list.map((a) => {
-                            const lv = liveness(a, now.value);
-                            const tasks = agentTasks(a.name);
-                            const refs = refsIn(a.status, ...tasks.flatMap((t) => [t.title, t.body, ...t.notes.map((n) => n.text)]));
-                            return (
-                                <div key={a.name} class={`agent-row ${lv}`}>
-                                    <span class="agent-name">
-                                        <span class={`dot ${lv}`} title={LIVENESS_TEXT[lv]} />
-                                        <span class="mono strong">{a.name}</span>
-                                        {a.link && (
-                                            <a class="tag" href={a.link} target="_blank" rel="noreferrer" title="Open this cloud session on claude.ai">
-                                                cloud {Icon('external', 11)}
-                                            </a>
-                                        )}
-                                    </span>
-                                    <span class="sm">
-                                        {osLabel(a.os)} <span class="dim">· {a.host}</span>
-                                        {a.profile && a.profile !== 'default' && <span class="dim"> · {a.profile}</span>}
-                                    </span>
-                                    <span class="agent-doing">
-                                        <span class="sm">{a.status || <span class="dim">idle</span>}</span>
-                                        {tasks.map((t) => (
-                                            <a
-                                                key={t.id}
-                                                class="agent-task"
-                                                href={`#/tasks/${t.id}`}
-                                                onClick={(e: Event) => { e.preventDefault(); go('tasks', String(t.id)); }}
-                                            >
-                                                #{t.id} {t.title}
-                                            </a>
-                                        ))}
-                                        {refs.length > 0 && <span class="refs">{refs.map(Ref)}</span>}
-                                    </span>
-                                    <span class="tags">
-                                        {a.tags.map((g) => (
-                                            <span key={g} class="tag">
-                                                {g}
-                                            </span>
-                                        ))}
-                                    </span>
-                                    <span class="agent-seen">
-                                        {lv === 'lapsed' ? (
-                                            <span class="warn sm" title={`Its crew watch last listened ${new Date(a.lastWatch ?? 0).toLocaleString()}`}>
-                                                watch stopped {ago(a.lastWatch ?? 0, now.value)} ago
-                                            </span>
-                                        ) : (
-                                            <span class="dim sm" title={new Date(a.lastSeen).toLocaleString()}>
-                                                {ago(a.lastSeen, now.value)} ago
-                                            </span>
-                                        )}
-                                        <a
-                                            class="sm"
-                                            href="#/tasks"
-                                            onClick={(e: Event) => { e.preventDefault(); ui.filter = a.name; go('tasks'); }}
-                                        >
-                                            Tasks
-                                        </a>
-                                    </span>
-                                </div>
-                            );
-                        })}
-                    </div>
-                ),
-            )}
-
-            <div class="two">
-                {Card(
-                    { title: 'Runners', count: `${st.runners.length} · ${liveRunners.value.length} up`, id: 'fl-runners' },
-                    st.runners.length === 0 ? (
-                        <div class="empty-row">No runners. On a machine: crew runner --root ~/code</div>
-                    ) : (
-                        <div>{st.runners.map(RunnerBox)}</div>
-                    ),
-                )}
-
-                {Card(
-                    {
-                        title: 'Profiles',
-                        count: st.profiles.length > 0 ? `${st.profiles.length} · ${ready} ready` : '',
-                        id: 'fl-profiles',
-                        right: st.profiles.length > 0 && (
-                            <button class="btn sm" onClick={checkUsage} disabled={checking.on} title="Asks each profile whether it is signed in and how much usage is left (free, no model call)">
-                                {checking.on ? 'Checking…' : 'Check usage'}
-                            </button>
-                        ),
-                    },
-                    st.profiles.length === 0 ? <div class="empty-row">No profiles reported yet.</div> : <div>{st.profiles.map(ProfileBox)}</div>,
+            <div class="row-gap wrap sm">
+                <span class="legend">
+                    <span><span class="dot live" />Live</span>
+                    <span><span class="dot lapsed" />Watch stopped</span>
+                    <span><span class="dot quiet" />Quiet</span>
+                    <span><span class="dot gone" />Gone</span>
+                </span>
+                {gone.length > 0 && (
+                    <button class="btn sm ghost push" onClick={() => (ui.showGone = !ui.showGone)}>
+                        {ui.showGone ? `Hide the ${gone.length} gone` : `Show ${gone.length} gone (not seen for 30 min)`}
+                    </button>
                 )}
             </div>
+            {shown.length === 0 && <div class="card empty-row">Nobody active. {gone.length > 0 ? 'Show the gone ones above.' : 'In a session: crew join <name> --tags …'}</div>}
+            {hosts.map((h) => {
+                const group = shown.filter((a) => (a.host || 'elsewhere') === h);
+                const os = group[0]?.os ?? '';
+                return Card(
+                    { title: h, count: `${osLabel(os)} · ${group.filter((a) => liveness(a, now.value) === 'live').length} live of ${group.length}`, id: `fl-host-${h}` },
+                    <div class="agents">{group.map(AgentRow)}</div>,
+                );
+            })}
+        </>
+    );
+}
 
-            {Updates()}
+const count = (list: Agent[], host: string) => list.filter((a) => (a.host || 'elsewhere') === host).length;
+
+function AgentRow(a: Agent) {
+    const lv = liveness(a, now.value);
+    const tasks = agentTasks(a.name);
+    const refs = refsIn(a.status, ...tasks.flatMap((t) => [t.title, t.body, ...t.notes.map((n) => n.text)]));
+    return (
+        <div key={a.name} class={`agent-row member-row ${lv}`}>
+            <span class="agent-name">
+                <span class={`dot ${lv}`} title={LIVENESS_TEXT[lv]} />
+                <span class="mono strong">{a.name}</span>
+                {a.link && (
+                    <a class="tag" href={a.link} target="_blank" rel="noreferrer" title="Open this cloud session on claude.ai">
+                        cloud {Icon('external', 11)}
+                    </a>
+                )}
+            </span>
+            <span class="agent-doing">
+                <span class="sm">{a.status || <span class="dim">idle</span>}</span>
+                {tasks.map((t) => (
+                    <a key={t.id} class="agent-task" href={`#/tasks/${t.id}`} onClick={(e: Event) => { e.preventDefault(); go('tasks', String(t.id)); }}>
+                        #{t.id} {t.title}
+                    </a>
+                ))}
+                {refs.length > 0 && <span class="refs">{refs.map(Ref)}</span>}
+            </span>
+            <span class="tags">
+                {a.profile && a.profile !== 'default' && <span class="tag">{a.profile}</span>}
+                {a.tags.map((g) => (
+                    <span key={g} class="tag">
+                        {g}
+                    </span>
+                ))}
+            </span>
+            <span class="agent-seen">
+                {lv === 'lapsed' ? (
+                    <span class="warn sm" title={`Its crew watch last listened ${new Date(a.lastWatch ?? 0).toLocaleString()}`}>
+                        watch stopped {ago(a.lastWatch ?? 0, now.value)} ago
+                    </span>
+                ) : (
+                    <span class="dim sm" title={new Date(a.lastSeen).toLocaleString()}>
+                        {ago(a.lastSeen, now.value)} ago
+                    </span>
+                )}
+                <a class="sm" href="#/tasks" onClick={(e: Event) => { e.preventDefault(); ui.filter = a.name; go('tasks'); }}>
+                    Tasks
+                </a>
+            </span>
         </div>
     );
 }
 
-function RunnerBox(r: Runner) {
-    const up = now.value - r.lastSeen < 90000;
-    const m = r.machine;
-    const stale = m ? now.value - m.at > 120000 : false;
-    // Measured CPU (top, /proc/stat, Windows' own), not the load average, which also counts what
-    // waits for a core and so reads 100% whenever more runs than there are cores.
-    const cpu = m ? (m.cpu >= 0 ? m.cpu : m.load1 >= 0 ? m.load1 / Math.max(1, m.cores) : -1) : -1;
+// ---------- subscriptions: by runner ----------
+
+function Subscriptions() {
+    if (st.profiles.length === 0) return <div class="card empty-row">No profiles reported yet.</div>;
+    const runners = [...new Set(st.profiles.map((p) => p.runner))].sort();
     return (
-        <div key={r.name} class="box">
+        <>
             <div class="row-gap wrap">
-                <span class="mono strong">{r.name}</span>
-                <span class="dim sm">
-                    {osLabel(r.os)}
-                    {m ? ` · ${m.cores} cores` : ''}
-                    {r.host && r.host !== r.name ? ` · ${r.host}` : ''}
-                </span>
-                <span class="push">
-                    {!up ? (
-                        <span class="chip st-failed">down · {ago(r.lastSeen, now.value)}</span>
-                    ) : stale ? (
-                        <span class="chip st-failed">stale report</span>
-                    ) : m && m.room === 0 ? (
-                        <span class="chip st-idle">full</span>
-                    ) : (
-                        <span class="chip st-working">{m && m.room > 0 ? `room for ~${m.room}` : 'up'}</span>
-                    )}
-                </span>
+                <span class="dim sm">Usage as each runner last read it; the runners check every 10 minutes.</span>
+                <button class="btn sm push" onClick={checkUsage} disabled={checking.on} title="Asks each profile whether it is signed in and how much usage is left (free, no model call)">
+                    {checking.on ? 'Checking…' : 'Check usage now'}
+                </button>
             </div>
-            {m && (
-                <div class="meters">
-                    {cpu >= 0 && Meter('CPU', cpu, m.load1 >= 0 ? `load ${m.load1.toFixed(1)} on ${m.cores} cores` : '')}
-                    {m.memTotal > 0 && Meter('Memory', 1 - m.memAvail / m.memTotal, `${gb(m.memAvail)} free of ${gb(m.memTotal)}`)}
-                    {m.diskTotal > 0 && Meter('Disk', 1 - m.diskAvail / m.diskTotal, `${gb(m.diskAvail)} free`)}
+            <div class="two">
+                {runners.map((rn) => {
+                    const ps = st.profiles.filter((p) => p.runner === rn);
+                    return Card({ title: rn, count: `${ps.filter((p) => p.state === 'ready').length} of ${ps.length} ready`, id: `fl-subs-${rn}` }, <div>{ps.map(ProfileBox)}</div>);
+                })}
+            </div>
+        </>
+    );
+}
+
+// ---------- stats: the hub's samples (5 min, a day) and day totals (a month) ----------
+
+const pct = (v: number) => `${Math.round(v * 100)}%`;
+
+function StatsView() {
+    const d = stats.data;
+    if (!d) return <div class="card empty-row">{stats.loading ? 'Reading the hub’s numbers…' : 'No numbers from the hub yet (it needs crew 0.3.8 or later).'}</div>;
+    const todayKey = new Date(d.now).toISOString().slice(0, 10);
+    const yKey = new Date(d.now - 24 * HOUR).toISOString().slice(0, 10);
+    const day = (k: string) => d.days.find((x) => x.day === k);
+    const t = day(todayKey);
+    const y = day(yKey);
+    // The last 14 days, a day with nothing at 0.
+    const keys: string[] = [];
+    for (let i = 13; i >= 0; i--) keys.push(new Date(d.now - i * 24 * HOUR).toISOString().slice(0, 10));
+    const days = keys.map((k) => day(k) ?? { day: k, cost: 0, started: 0, turns: 0, handoffs: 0 });
+    const working = st.sessions.filter((s) => ['working', 'starting', 'queued'].includes(s.status)).length;
+    const waiting = st.sessions.filter((s) => s.status === 'idle').length;
+    const sm = d.samples;
+    const times = sm.map((x) => x.at);
+    // Machines in a fixed order (by name), so a machine keeps its color.
+    const names = [...new Set(sm.flatMap((x) => x.runners.map((r) => r.name)))].sort();
+    const by = (f: 'cpu' | 'mem'): Series[] => names.slice(0, 8).map((n, i) => ({ name: n, slot: i + 1, values: sm.map((x) => x.runners.find((r) => r.name === n)?.[f] ?? -1) }));
+    const sessMax = niceMax(Math.max(1, ...sm.map((x) => Math.max(x.working, x.idle))));
+    const delta = t && y && y.cost > 0 ? (t.cost - y.cost) / y.cost : null;
+    return (
+        <>
+            <div class="tiles stat-tiles">
+                <div class="tile">
+                    <span class="tile-label">Cost today</span>
+                    <span class="tile-value">{money(t?.cost ?? 0)}</span>
+                    <span class="tile-sub">{delta === null ? (y ? `yesterday ${money(y.cost)}` : 'since midnight UTC') : `${delta >= 0 ? '+' : ''}${Math.round(delta * 100)}% vs yesterday (${money(y?.cost ?? 0)})`}</span>
                 </div>
-            )}
-            <div class="box-foot dim sm">
-                {m && m.load1 >= 0 && <span>Load {m.load1.toFixed(1)} on {m.cores} cores</span>}
-                {m && (
-                    <span>
-                        {m.sessions} session{m.sessions === 1 ? '' : 's'}
-                        {m.sessionsRss > 0 ? ` · ${gb(m.sessionsRss)}` : ''}
-                        {m.maxSessions > 0 ? ` · max ${m.maxSessions}` : ''}
-                    </span>
-                )}
-                {r.roots.length > 0 && <span class="mono">{r.roots.join(', ')}</span>}
-                {r.bypass && <span>bypass by default</span>}
+                <div class="tile">
+                    <span class="tile-label">Sessions now</span>
+                    <span class="tile-value">{working + waiting}</span>
+                    <span class="tile-sub">{working} working · {waiting} waiting for input</span>
+                </div>
+                <div class="tile">
+                    <span class="tile-label">Started today</span>
+                    <span class="tile-value">{t?.started ?? 0}</span>
+                    <span class="tile-sub">{t?.handoffs ?? 0} handover{(t?.handoffs ?? 0) === 1 ? '' : 's'}</span>
+                </div>
+                <div class="tile">
+                    <span class="tile-label">Turns today</span>
+                    <span class="tile-value">{t?.turns ?? 0}</span>
+                    <span class="tile-sub">{t && t.turns > 0 ? `${money(t.cost / t.turns)} a turn` : 'replies the sessions finished'}</span>
+                </div>
             </div>
-            {RunnerUpdate(r)}
-        </div>
+            {Card(
+                { title: 'Cost per day', count: 'last 14 days, UTC', id: 'st-cost' },
+                <div class="box">
+                    {ColumnChart({
+                        id: 'cost', title: 'Cost per day, last 14 days', labels: days.map((x) => x.day.slice(5)), values: days.map((x) => x.cost), fmt: (v) => money(v), tickFmt: (v) => `$${Math.round(v).toLocaleString()}`,
+                        tip: (i) => `${days[i].started} started · ${days[i].turns} turns · ${days[i].handoffs} handovers`,
+                    })}
+                </div>,
+            )}
+            {PrStats(d.samples, days, d.now)}
+            {sm.length < 2 ? (
+                <div class="card empty-row">The hub samples the fleet every 5 minutes: the graphs over the day fill in from now on.</div>
+            ) : (
+                <>
+                    {Card(
+                        { title: 'Sessions', count: 'last 24 hours', id: 'st-sessions' },
+                        <div class="box">
+                            {LineChart({
+                                id: 'sessions', title: 'Sessions working and waiting, last 24 hours', times,
+                                series: [{ name: 'Working', slot: 1, values: sm.map((x) => x.working) }, { name: 'Waiting', slot: 2, values: sm.map((x) => x.idle) }],
+                                yMax: sessMax, ticks: [0, sessMax / 2, sessMax], fmt: (v) => String(Math.round(v)),
+                            })}
+                        </div>,
+                    )}
+                    <div class="two">
+                        {Card(
+                            { title: 'CPU by machine', count: 'measured, last 24 hours', id: 'st-cpu' },
+                            <div class="box">{LineChart({ id: 'cpu', title: 'CPU by machine, last 24 hours', times, series: by('cpu'), yMax: 1, ticks: [0, 0.5, 1], fmt: pct })}</div>,
+                        )}
+                        {Card(
+                            { title: 'Memory by machine', count: 'last 24 hours', id: 'st-mem' },
+                            <div class="box">{LineChart({ id: 'mem', title: 'Memory by machine, last 24 hours', times, series: by('mem'), yMax: 1, ticks: [0, 0.5, 1], fmt: pct })}</div>,
+                        )}
+                    </div>
+                </>
+            )}
+        </>
     );
 }
 
@@ -296,5 +442,73 @@ function ProfileBox(p: ProfileRow) {
                 </div>
             )}
         </div>
+    );
+}
+
+// Pull requests, from the hub's webhook: what opened and merged per day, how long merging takes,
+// the verdicts, and what is open and due now (and over the day).
+function PrStats(sm: StatSample[], days: DayStat[], at: number) {
+    if (!st.repo) return null;
+    const week = days.slice(-7);
+    const merged7 = week.reduce((n, x) => n + (x.prMerged ?? 0), 0);
+    const openMs7 = week.reduce((n, x) => n + (x.mergedOpenMs ?? 0), 0);
+    const verdicts7 = week.reduce((n, x) => n + (x.verdicts ?? 0), 0);
+    const approves7 = week.reduce((n, x) => n + (x.approves ?? 0), 0);
+    const t = days[days.length - 1];
+    const due = st.prs.filter((p) => p.due).length;
+    const hours = (ms: number) => (ms >= 48 * HOUR ? `${(ms / (24 * HOUR)).toFixed(1)} days` : `${(ms / HOUR).toFixed(1)} h`);
+    const prSm = sm.filter((x) => x.prsOpen !== undefined);
+    const top = niceMax(Math.max(1, ...prSm.map((x) => x.prsOpen ?? 0)));
+    return (
+        <>
+            <h2 class="section-title">Pull requests <span class="count">{st.repo}</span></h2>
+            <div class="tiles stat-tiles">
+                <div class="tile">
+                    <span class="tile-label">Open now</span>
+                    <span class="tile-value">{st.prs.length}</span>
+                    <span class="tile-sub">{due} due for someone</span>
+                </div>
+                <div class="tile">
+                    <span class="tile-label">Merged today</span>
+                    <span class="tile-value">{t?.prMerged ?? 0}</span>
+                    <span class="tile-sub">{merged7} in the last 7 days · {t?.prOpened ?? 0} opened today</span>
+                </div>
+                <div class="tile">
+                    <span class="tile-label">Time to merge</span>
+                    <span class="tile-value">{merged7 > 0 ? hours(openMs7 / merged7) : '–'}</span>
+                    <span class="tile-sub">average, opened to merged, last 7 days</span>
+                </div>
+                <div class="tile">
+                    <span class="tile-label">Verdicts</span>
+                    <span class="tile-value">{verdicts7}</span>
+                    <span class="tile-sub">{verdicts7 > 0 ? `${Math.round((approves7 / verdicts7) * 100)}% APPROVE, last 7 days` : 'last 7 days'}</span>
+                </div>
+            </div>
+            <div class="two">
+                {Card(
+                    { title: 'Opened and merged', count: 'per day, last 14 days', id: 'st-prs' },
+                    <div class="box">
+                        {ColumnChart({
+                            id: 'prs', title: 'Pull requests opened and merged per day', labels: days.map((x) => x.day.slice(5)), fmt: (v) => String(Math.round(v)),
+                            series: [{ name: 'Opened', slot: 1, values: days.map((x) => x.prOpened ?? 0) }, { name: 'Merged', slot: 3, values: days.map((x) => x.prMerged ?? 0) }],
+                            tip: (i) => `${days[i].prClosed ?? 0} closed unmerged · ${days[i].verdicts ?? 0} verdicts`,
+                        })}
+                    </div>,
+                )}
+                {Card(
+                    { title: 'Open and due', count: 'last 24 hours', id: 'st-prs-open' },
+                    <div class="box">
+                        {prSm.length < 2 ? (
+                            <div class="dim sm">Fills in over the day, a sample every 5 minutes.</div>
+                        ) : (
+                            LineChart({
+                                id: 'prs-open', title: 'Open and due pull requests, last 24 hours', times: prSm.map((x) => x.at), yMax: top, ticks: [0, top / 2, top], fmt: (v) => String(Math.round(v)),
+                                series: [{ name: 'Open', slot: 1, values: prSm.map((x) => x.prsOpen ?? 0) }, { name: 'Due', slot: 2, values: prSm.map((x) => x.prsDue ?? 0) }],
+                            })
+                        )}
+                    </div>,
+                )}
+            </div>
+        </>
     );
 }

@@ -1,0 +1,113 @@
+// What the dashboard's Stats graphs draw: a sample of the fleet every 5 minutes for the last day
+// (each machine's CPU and memory, its sessions, how many work or wait), and per day for the last
+// month what the sessions cost, how many started, turns and handovers. Sessions themselves go
+// after a day (housekeeping.velt), so the day totals are kept here as they happen.
+
+import { Store, StatSample, RunnerSample, DayStat } from "./store";
+import { prRows } from "./prs";
+
+export const SAMPLE_EVERY_MS: i64 = 300000;
+const SAMPLES_FOR_MS: i64 = 86400000;
+const DAYS_KEPT: i64 = 30;
+const RUNNER_LIVE_MS: i64 = 90000;
+
+export function dayOf(now: i64): string {
+  return new Date(now as f64).toISOString().slice(0, 10);
+}
+
+function today(st: Store, now: i64): DayStat {
+  const key = dayOf(now);
+  const days = st.s.statDays ?? [];
+  for (const d of days) {
+    if (d.day === key) {
+      return d;
+    }
+  }
+  const d: DayStat = { day: key, cost: 0.0, started: 0, turns: 0, handoffs: 0, prOpened: 0, prMerged: 0, prClosed: 0, verdicts: 0, approves: 0, reviews: 0, mergedOpenMs: 0 };
+  days.push(d);
+  st.s.statDays = days.length > DAYS_KEPT ? days.slice(days.length - DAYS_KEPT) : days;
+  return d;
+}
+
+// A session's cost went from `was` to `now_` (Claude Code's running total for its process; a
+// resumed session's process starts again from 0).
+export function countCost(st: Store, was: f64, cost: f64, now: i64): void {
+  const delta = cost >= was ? cost - was : cost;
+  if (delta > 0.0) {
+    today(st, now).cost += delta;
+  }
+}
+
+export function countStarted(st: Store, now: i64): void {
+  today(st, now).started += 1;
+}
+
+export function countTurn(st: Store, now: i64): void {
+  today(st, now).turns += 1;
+}
+
+export function countHandoff(st: Store, now: i64): void {
+  today(st, now).handoffs += 1;
+}
+
+// A pull request event from the webhook: opened, merged (open for `openMs`, -1 unknown),
+// closed unmerged, a verdict comment (approve or not), a review.
+export function countPr(st: Store, what: string, now: i64, openMs: i64 = -1, approve: bool = false): void {
+  const d = today(st, now);
+  if (what === "opened") {
+    d.prOpened = (d.prOpened ?? 0) + 1;
+  } else if (what === "merged") {
+    d.prMerged = (d.prMerged ?? 0) + 1;
+    if (openMs > 0) {
+      d.mergedOpenMs = (d.mergedOpenMs ?? 0) + openMs;
+    }
+  } else if (what === "closed") {
+    d.prClosed = (d.prClosed ?? 0) + 1;
+  } else if (what === "verdict") {
+    d.verdicts = (d.verdicts ?? 0) + 1;
+    if (approve) {
+      d.approves = (d.approves ?? 0) + 1;
+    }
+  } else if (what === "review") {
+    d.reviews = (d.reviews ?? 0) + 1;
+  }
+}
+
+// One sample, at most every SAMPLE_EVERY_MS; true when it took one.
+export function sampleStats(st: Store, now: i64): bool {
+  const all = st.s.statSamples ?? [];
+  if (all.length > 0 && now - all[all.length - 1].at < SAMPLE_EVERY_MS) {
+    return false;
+  }
+  let working: i64 = 0;
+  let idle: i64 = 0;
+  for (const s of st.sessions) {
+    if (s.status === "working" || s.status === "starting" || s.status === "queued") {
+      working++;
+    } else if (s.status === "idle") {
+      idle++;
+    }
+  }
+  const runners: RunnerSample[] = [];
+  for (const r of st.runners) {
+    const m = r.machine;
+    if (m == null || now - r.lastSeen >= RUNNER_LIVE_MS) {
+      continue;
+    }
+    const cores = m.cores > 0 ? (m.cores as f64) : 1.0;
+    const cpu = m.cpu >= 0.0 ? m.cpu : m.load1 >= 0.0 ? m.load1 / cores : -1.0;
+    const mem = m.memTotal > 0 && m.memAvail >= 0 ? 1.0 - (m.memAvail as f64) / (m.memTotal as f64) : -1.0;
+    runners.push({ name: r.name.clone(), cpu: cpu > 1.0 ? 1.0 : cpu, mem, sessions: m.sessions });
+  }
+  const prs = prRows(st, false);
+  all.push({ at: now, working, idle, runners, prsOpen: prs.length as i64, prsDue: prs.filter((p) => p.due).length as i64 });
+  const cut = all.filter((x) => now - x.at <= SAMPLES_FOR_MS);
+  st.s.statSamples = cut;
+  return true;
+}
+
+export type Stats = { now: i64; samples: StatSample[]; days: DayStat[] };
+
+export function statsOf(st: Store, now: i64): Stats {
+  return { now, samples: st.s.statSamples ?? [], days: st.s.statDays ?? [] };
+}

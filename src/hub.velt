@@ -1,6 +1,7 @@
 // The hub: one per network. Holds the state behind a Mutex, saves it after every change, answers
 // RPCs over HTTP and discovery pings over UDP.
 
+import { statsOf, sampleStats } from "./stats";
 import { serve, serveFile, resolveUnder, HttpServer } from "http-server";
 import { bindUdp } from "velt/net/udp";
 import { existsSync, readFileSync, writeFile, rename, renameSync, mkdirSync, removeSync, readDirSync } from "velt/fs";
@@ -309,6 +310,8 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
     }
     case "profile-clear":
       return ok({ runners: clearLimit(st, need(r.as, "name"), need(r.profile, "profile"), orNull(r.on), now) });
+    case "stats":
+      return ok(statsOf(st, now));
     case "profile-usage": {
       applyUsage(st, need(r.as, "runner name"), need(r.profile, "profile"), r.usage ?? [], now, r.plan ?? "", r.text ?? "", true);
       return ok({ ok: true });
@@ -539,7 +542,7 @@ async function saver(store: shared<Mutex<Store>>, path: string, logPath: string)
 }
 
 // The RPCs that only read: they don't make the saver write the state.
-const READS = ["who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts", "handoffs", "login", "prs", "memory", "memories", "questions", "question", "todo"];
+const READS = ["stats", "who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts", "handoffs", "login", "prs", "memory", "memories", "questions", "question", "todo"];
 
 // The longest a long poll waits: a client asking for more gets an empty answer after this.
 const MAX_WAIT_S: i64 = 60;
@@ -1007,6 +1010,9 @@ async function watchdog(store: shared<Mutex<Store>>, logPath: string): Promise<v
       const seen = s.s.nextSeq - 1;
       if (decideDue(s, nowMs()) > 0) {
         wakeIdle(s, seen, nowMs());
+        s.dirty = true;
+      }
+      if (sampleStats(s, nowMs())) {
         s.dirty = true;
       }
       if (remind(s, nowMs()) > 0) {

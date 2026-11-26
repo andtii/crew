@@ -17,7 +17,7 @@ import {
     type Alert,
     type HandoffRecord,
     type LoginRecord,
-    type PrRow, type CoordinatorSetup, type Memory, type Question, type Todo, type CloudStart, type HubInfo } from './api';
+    type PrRow, type CoordinatorSetup, type Memory, type Question, type Todo, type CloudStart, type HubInfo , type Stats } from './api';
 
 export type View = 'overview' | 'sessions' | 'tasks' | 'prs' | 'fleet';
 export const VIEWS: View[] = ['overview', 'sessions', 'tasks', 'prs', 'fleet'];
@@ -53,6 +53,22 @@ export const st = signal({
 // What the operator is looking at.
 // The session page's tabs (Chat is where it opens).
 export type SessTab = 'chat' | 'details' | 'workers' | 'handoffs';
+export type FleetTab = 'machines' | 'members' | 'subs' | 'stats' | 'updates';
+
+// Fleet > Stats: the hub's samples and day totals, read when the tab shows (and every minute).
+export const stats = signal({ data: null as Stats | null, at: 0, loading: false });
+
+export async function loadStats(force = false) {
+    if (stats.loading || (!force && Date.now() - stats.at < 60000)) return;
+    stats.loading = true;
+    try {
+        stats.data = await rpc<Stats>('stats');
+        stats.at = Date.now();
+    } catch {
+        // the hub answers next time
+    }
+    stats.loading = false;
+}
 
 export const ui = signal({
     view: 'overview' as View,
@@ -61,6 +77,8 @@ export const ui = signal({
     session: '', // session id in the Sessions detail pane
     sessFilter: 'active' as 'all' | 'active' | 'ended',
     sessTab: 'chat' as SessTab, // the session page's tab: the chat first
+    fleetTab: 'machines' as FleetTab, // the Fleet page's tab
+    showGone: false, // Fleet > Members: the agents not seen for half an hour too
     spawning: false, // the Sessions pane shows the start form
     prAll: false, // PRs: every open one, not only what is due
     prClosed: [] as string[], // PR groups folded away

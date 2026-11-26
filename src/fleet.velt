@@ -2,6 +2,7 @@
 // sessions when an agent or the operator asks (`crew spawn`), and passes on what they say. Pure
 // and synchronous like the rest of the Store, so tests drive it directly.
 
+import { countCost, countTurn, countStarted, countHandoff } from "./stats";
 import { modelFor, modelOutUntil, familyOf, scopedFamily, modelLabel, plainModel, windowName } from "./models";
 import { cloudBrief, sessionUrl } from "./cloudstart";
 import { ImageIn, checkImages } from "./claude";
@@ -759,6 +760,7 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
     addLine(s, now, "user", prompt);
   }
   st.sessions.push(s);
+  countStarted(st, now);
   queue(st, s, "start", prompt, "");
   st.emit(now, "session.new", by, null, 0, `${id} on ${r.name}${dir !== "" ? ` in ${dir}` : ""}: ${s.title}`);
   prune(st);
@@ -1043,6 +1045,7 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
   }
   const hid = st.s.nextHandoff ?? 1;
   st.s.nextHandoff = hid + 1;
+  countHandoff(st, now);
   const records = st.s.handoffs ?? [];
   records.push({
     id: hid, at: now, from: who, fromSession: me != null ? me.id : "", to: next.agent, toSession: next.id,
@@ -1146,6 +1149,7 @@ export function report(st: Store, runnerName: string, id: string, lines: LineIn[
     s.claudeId = claudeId;
   }
   if (cost >= 0.0) {
+    countCost(st, s.cost, cost, now);
     s.cost = cost;
   }
   if (context >= 0) {
@@ -1181,6 +1185,7 @@ export function report(st: Store, runnerName: string, id: string, lines: LineIn[
     s.status = status;
     if (status === "idle") {
       s.turns++;
+      countTurn(st, now);
       const said = lastSaid(s);
       st.emit(now, "session.idle", s.agent, s.by, 0, `${s.id} waits for input (crew log ${s.id}; crew say ${s.id} ...): ${firstLine(said, 300)}`);
     } else if (endedStatus(status)) {
