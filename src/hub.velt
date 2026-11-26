@@ -984,7 +984,7 @@ async function watchdog(store: shared<Mutex<Store>>, logPath: string): Promise<v
   await delay(20000); // runners report in first
   let tidiedAt: i64 = 0;
   const keepDays = (parseInt(setting("CREW_KEEP_DAYS"), 10) || 14) as i64;
-  const sessionDays = (parseInt(setting("CREW_SESSION_KEEP_DAYS"), 10) || 3) as i64;
+  const sessionDays = (parseInt(setting("CREW_SESSION_KEEP_DAYS"), 10) || 1) as i64;
   while (true) {
     // Housekeeping (housekeeping.velt): at start, then every hour.
     if (nowMs() - tidiedAt >= 3600000) {

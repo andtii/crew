@@ -569,6 +569,40 @@ function SubagentStrip(cur: Session) {
 
 function Detail(cur: Session, workers: Session[]) {
     const live = !ended(cur);
+    // Asked to wind down and hand over, and it hasn't (nor been told otherwise since): shown for
+    // a few hours, with when; after that it has plainly carried on.
+    const winding = live && (cur.relievedAt ?? 0) > 0 && now.value - (cur.relievedAt ?? 0) < 6 * 3600000;
+    const WorkerRow = (w: Session) => (
+                        <div key={w.id} class="worker">
+                            <button class="linkish" onClick={() => go('sessions', w.id)}>
+                                <span class="mono dim">{w.id}</span> {w.title}
+                            </button>
+                            <span class={`chip st-${w.status}`}>{STATUS_TEXT[w.status] ?? w.status}</span>
+                            <span class="dim">{w.profile || 'default'} · {money(w.cost)}{(w.context ?? 0) > 0 ? ` · ${tok(w.context ?? 0)}` : ''}</span>
+                            {!ended(w) && (
+                                <span class="worker-ctl">
+                                    <button
+                                        class="btn sm ghost"
+                                        onClick={() => {
+                                            const text = prompt(`Message to ${w.id}`);
+                                            if (text && text.trim()) act('say', { session: w.id, text });
+                                        }}
+                                    >
+                                        Message
+                                    </button>
+                                    {w.status === 'working' && (
+                                        <button class="btn sm ghost" onClick={() => act('interrupt', { session: w.id })} title="Stop its current turn">
+                                            Interrupt
+                                        </button>
+                                    )}
+                                    <button class="btn sm ghost" onClick={() => confirm(`Stop ${w.id}?`) && act('stop', { session: w.id })}>
+                                        Stop
+                                    </button>
+                                </span>
+                            )}
+                        </div>
+    );
+
     const meta: [string, string][] = [
         ['Runner', `${cur.runner}${cur.os ? ` (${osLabel(cur.os)})` : ''}`],
         ['Crew name', cur.agent || '—'],
@@ -607,7 +641,7 @@ function Detail(cur: Session, workers: Session[]) {
                     ))}
                 </dl>
                 {ContextBar(cur)}
-                {(cur.exit || cur.continues || ((cur.relievedAt ?? 0) > 0 && live)) && (
+                {(cur.exit || cur.continues || winding) && (
                     <div class="row-gap wrap sm">
                         {cur.exit && <span class="bad">{cur.exit}</span>}
                         {cur.continues && (
@@ -615,7 +649,7 @@ function Detail(cur: Session, workers: Session[]) {
                                 Continues {cur.continues}
                             </a>
                         )}
-                        {(cur.relievedAt ?? 0) > 0 && live && <span class="chip st-stopping">winding down</span>}
+                        {winding && <span class="chip st-stopping" title="It was asked to wind down and hand over; a message to it ends that">asked to hand over {ago(cur.relievedAt ?? 0, now.value)} ago</span>}
                     </div>
                 )}
             </div>
@@ -623,36 +657,16 @@ function Detail(cur: Session, workers: Session[]) {
             {workers.length > 0 && (
                 <div class="pane-strip sub-strip">
                     <span class="subhead inline">Workers it started</span>
-                    {workers.map((w) => (
-                        <div key={w.id} class="worker">
-                            <button class="linkish" onClick={() => go('sessions', w.id)}>
-                                <span class="mono dim">{w.id}</span> {w.title}
-                            </button>
-                            <span class={`chip st-${w.status}`}>{STATUS_TEXT[w.status] ?? w.status}</span>
-                            <span class="dim">{w.profile || 'default'} · {money(w.cost)}{(w.context ?? 0) > 0 ? ` · ${tok(w.context ?? 0)}` : ''}</span>
-                            {!ended(w) && (
-                                <span class="worker-ctl">
-                                    <button
-                                        class="btn sm ghost"
-                                        onClick={() => {
-                                            const text = prompt(`Message to ${w.id}`);
-                                            if (text && text.trim()) act('say', { session: w.id, text });
-                                        }}
-                                    >
-                                        Message
-                                    </button>
-                                    {w.status === 'working' && (
-                                        <button class="btn sm ghost" onClick={() => act('interrupt', { session: w.id })} title="Stop its current turn">
-                                            Interrupt
-                                        </button>
-                                    )}
-                                    <button class="btn sm ghost" onClick={() => confirm(`Stop ${w.id}?`) && act('stop', { session: w.id })}>
-                                        Stop
-                                    </button>
-                                </span>
-                            )}
-                        </div>
-                    ))}
+                    {workers.filter((w) => !ended(w)).map((w) => WorkerRow(w))}
+                    {workers.filter((w) => !ended(w)).length === 0 && <span class="dim sm">none running</span>}
+                    {workers.some((w) => ended(w)) && (
+                        <details class="ended-workers">
+                            <summary class="dim sm">
+                                {workers.filter((w) => ended(w)).length} ended ({summary(workers.filter((w) => ended(w)))}): Clear ended removes them
+                            </summary>
+                            {workers.filter((w) => ended(w)).map((w) => WorkerRow(w))}
+                        </details>
+                    )}
                 </div>
             )}
 
