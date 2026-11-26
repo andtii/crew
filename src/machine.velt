@@ -109,11 +109,13 @@ export function roomFor(m: MachineStats, running: i64, maxSessions: i64): i64 {
     room = spare > 0 ? spare / (per > 0 ? per : 700 * MB) : 0;
   }
   const cores = m.cores > 0 ? (m.cores as f64) : 1.0;
+  // Cores in use: measured CPU first; the load average (which counts what waits for a core as
+  // well, and lags) only where there is no measurement.
   let busy = -1.0;
-  if (m.load1 >= 0.0) {
-    busy = m.load1;
-  } else if (m.cpu >= 0.0) {
+  if (m.cpu >= 0.0) {
     busy = m.cpu * cores;
+  } else if (m.load1 >= 0.0) {
+    busy = m.load1;
   }
   if (busy >= 0.0) {
     const free = cores - busy;
@@ -204,18 +206,50 @@ async function macos(m: MachineStats): Promise<void> {
   } catch (e) {
     // no memory_pressure
   }
+  // How busy the CPU is, as Activity Monitor says: top's second sample (the first one covers
+  // the time since boot). Not the load average: that counts what waits for a core too, so it
+  // reads 100% and more whenever more runs than there are cores, and lags minutes behind.
   try {
-    let sum = 0.0;
-    for (const l of (await exec("ps", ["-A", "-o", "%cpu="])).stdout.split("\n")) {
-      const x = fnum(l);
-      if (x > 0.0) {
-        sum += x;
-      }
-    }
-    m.cpu = sum / 100.0 / (m.cores > 0 ? (m.cores as f64) : 1.0);
+    m.cpu = topBusy((await exec("top", ["-l", "2", "-n", "0", "-s", "1"])).stdout);
   } catch (e) {
-    // no ps
+    // no top
   }
+  if (m.cpu < 0.0) {
+    // ps's %cpu decays over a minute, so this reads low; better than nothing.
+    try {
+      let sum = 0.0;
+      for (const l of (await exec("ps", ["-A", "-o", "%cpu="])).stdout.split("\n")) {
+        const x = fnum(l);
+        if (x > 0.0) {
+          sum += x;
+        }
+      }
+      m.cpu = sum / 100.0 / (m.cores > 0 ? (m.cores as f64) : 1.0);
+    } catch (e) {
+      // no ps
+    }
+  }
+}
+
+// macOS `top -l 2 -n 0`: 1 - the idle share of the last "CPU usage: 62.42% user, 15.80% sys,
+// 21.77% idle" line; -1 when there is none.
+export function topBusy(out: string): f64 {
+  let line = "";
+  for (const l of out.split("\n")) {
+    if (l.startsWith("CPU usage:")) {
+      line = l;
+    }
+  }
+  const at = line.indexOf("% idle");
+  if (at < 0) {
+    return -1.0;
+  }
+  const before = line.slice(0, at);
+  const idle = fnum(before.slice(before.lastIndexOf(" ") + 1));
+  if (idle < 0.0 || idle > 100.0) {
+    return -1.0;
+  }
+  return 1.0 - idle / 100.0;
 }
 
 const WIN_QUERY = "$o=Get-CimInstance Win32_OperatingSystem; $c=(Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average; $d=Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='$($env:SystemDrive)'\"; \"$($o.TotalVisibleMemorySize) $($o.FreePhysicalMemory) $c $($d.Size) $($d.FreeSpace)\"; Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $([math]::Round($_.WorkingSetSize/1024))\" }";
