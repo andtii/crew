@@ -2,7 +2,7 @@
 
 import { signal } from 'sigx';
 import { MODES, MODEL_CHOICES, ended, modelLabel, sessionModel, cloudUrl, type Session, type Line, type HandoffRecord } from '../api';
-import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage } from '../store';
+import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage, toBottom, type SessTab } from '../store';
 import { ago, osLabel, money } from '../util';
 import { Icon, Header } from '../ui';
 import { Markdown } from '../markdown';
@@ -131,41 +131,26 @@ export function Sessions() {
     };
 
     return (
-        <div class="stack">
-            {Header(
-                'Sessions',
-                'Workers sit under the coordinator that started them. Pick one to read and steer it.',
-                <div class="row-gap wrap">
-                    <div class="seg" role="group" aria-label="Filter sessions">
-                        {(['all', 'active', 'ended'] as const).map((f) => (
-                            <button key={f} aria-pressed={ui.sessFilter === f ? 'true' : 'false'} class={ui.sessFilter === f ? 'on' : ''} onClick={() => (ui.sessFilter = f)}>
-                                {f === 'all' ? `All ${all.length}` : f === 'active' ? `Active ${active}` : `Ended ${all.length - active}`}
-                            </button>
-                        ))}
-                    </div>
-                    <span class="dim sm">
-                        {liveRunners.value.length} runners · {money(today)} today
-                    </span>
-                    {all.length - active > 0 && (
-                        <button
-                            class="btn"
-                            title="Take every ended session (failed, exited, lost) off the hub"
-                            onClick={() => {
-                                const ids = st.sessions.filter((x) => ended(x)).map((x) => x.id);
-                                if (confirm(`Remove ${ids.length} ended session${ids.length === 1 ? '' : 's'}? Their transcripts go; handover notes stay.`)) act('session-remove', { ids }).then(refresh);
-                            }}
-                        >
-                            Clear ended ({all.length - active})
-                        </button>
-                    )}
-                    <button class="btn primary" onClick={() => (ui.spawning = true)}>
-                        {Icon('plus', 16)} New session
-                    </button>
-                </div>,
-            )}
-
+        <div class="sess-page">
             <div class={`split sess-split ${ui.spawning || cur ? 'has-sel' : ''}`}>
                 <section class="card list-pane" aria-label="Session list">
+                    {/* What the page header held, at the top of the list (as Claude's sidebar has New chat). */}
+                    <div class="list-top">
+                        <div class="list-title-row">
+                            <h1 class="list-title">Sessions</h1>
+                            <button class="btn primary sm" onClick={() => (ui.spawning = true)} title="Start a session on a runner">
+                                {Icon('plus', 16)} New
+                            </button>
+                        </div>
+                        <div class="seg seg-full" role="group" aria-label="Filter sessions">
+                            {(['active', 'ended', 'all'] as const).map((f) => (
+                                <button key={f} aria-pressed={ui.sessFilter === f ? 'true' : 'false'} class={ui.sessFilter === f ? 'on' : ''} onClick={() => (ui.sessFilter = f)}>
+                                    {f === 'all' ? `All ${all.length}` : f === 'active' ? `Active ${active}` : `Ended ${all.length - active}`}
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+                    <div class="list-scroll">
                     {all.length === 0 && (
                         <div class="empty-row">
                             {st.runners.length === 0 ? 'No runners yet. On a machine: crew runner --root ~/code' : 'No sessions yet.'}
@@ -178,6 +163,24 @@ export function Sessions() {
                             {Item(s, 0)}
                         </div>
                     ))}
+                    </div>
+                    <div class="list-foot dim sm">
+                        <span>
+                            {liveRunners.value.length} runner{liveRunners.value.length === 1 ? '' : 's'} · {money(today)} today
+                        </span>
+                        {all.length - active > 0 && (
+                            <button
+                                class="btn sm ghost"
+                                title="Take every ended session (failed, exited, lost) off the hub"
+                                onClick={() => {
+                                    const ids = st.sessions.filter((x) => ended(x)).map((x) => x.id);
+                                    if (confirm(`Remove ${ids.length} ended session${ids.length === 1 ? '' : 's'}? Their transcripts go; handover notes stay.`)) act('session-remove', { ids }).then(refresh);
+                                }}
+                            >
+                                Clear {all.length - active} ended
+                            </button>
+                        )}
+                    </div>
                 </section>
 
                 <section class="card detail-pane" aria-label="Session">
@@ -286,13 +289,18 @@ const LineView = (l: Line) => {
                 <div class="ln-prose ln-md">{Markdown(l.text)}</div>
             </li>
         );
-    if (l.kind === 'user')
+    if (l.kind === 'user') {
+        // "(andii-alien01-s1) text": said by someone other than who started it; "[crew] ...": crew's own.
+        const m = /^\(([^)\s]+)\) ([\s\S]*)$/.exec(l.text);
+        const from = m ? m[1] : '';
+        const text = m ? m[2] : l.text;
         return (
-            <li key={l.n} class="ln ln-user">
-                <span class="ln-who">message</span>
-                <div class="ln-prose ln-md">{Markdown(l.text)}</div>
+            <li key={l.n} class={`ln ln-user${text.startsWith('[crew]') ? ' ln-crew' : ''}`}>
+                {from && <span class="ln-who">{from}</span>}
+                <div class="ln-prose ln-md">{Markdown(text)}</div>
             </li>
         );
+    }
     if (l.kind === 'result')
         return (
             <li key={l.n} class="ln ln-result">
@@ -617,52 +625,123 @@ function Detail(cur: Session, workers: Session[]) {
         ['Started', new Date(cur.created).toLocaleString()],
     ];
     const handoffs = st.handoffs.filter((h) => h.toSession === cur.id);
+    const running = workers.filter((w) => !ended(w));
+    // A tab this session doesn't have (it started no workers, took over from nobody): its chat.
+    const tab: SessTab = (ui.sessTab === 'workers' && workers.length === 0) || (ui.sessTab === 'handoffs' && handoffs.length === 0) ? 'chat' : ui.sessTab;
+    const TabBtn = (id: SessTab, label: string) => (
+        <button key={id} role="tab" aria-selected={tab === id ? 'true' : 'false'} class={tab === id ? 'on' : ''} onClick={() => { ui.sessTab = id; if (id === 'chat') toBottom(); }}>
+            {label}
+        </button>
+    );
+    const relieve = () => act('relieve', { session: cur.id });
+    const handOver = () => confirm(live ? `Hand ${cur.id} over now, from its transcript?` : `Continue ${cur.id}'s work in a new session?`) && act('relieve', { session: cur.id, force: true }).then(refresh);
     return (
         <div class="detail">
-            <div class="pane-body detail-head">
-                <div>
-                    <button class="btn sm back" onClick={backToSessions}>
-                        ← All sessions
+            <div class="detail-top">
+                <div class="top-row">
+                    <button class="btn sm ghost back" onClick={backToSessions} aria-label="All sessions">
+                        ←
                     </button>
-                </div>
-                <div class="row-gap wrap">
                     <span class="mono dim">{cur.id}</span>
-                    <h2 class="detail-title">{cur.title || '(untitled)'}</h2>
-                    <span class={`chip lg st-${cur.status}`}>{STATUS_TEXT[cur.status] ?? cur.status}</span>
-                </div>
-                <dl class="meta">
-                    {meta.map(([k, v]) => (
-                        <div key={k}>
-                            <dt>{k}</dt>
-                            <dd class="mono" title={v}>
-                                {v}
-                            </dd>
-                        </div>
-                    ))}
-                </dl>
-                {ContextBar(cur)}
-                {(cur.exit || cur.continues || winding) && (
-                    <div class="row-gap wrap sm">
-                        {cur.exit && <span class="bad">{cur.exit}</span>}
-                        {cur.continues && (
-                            <a href={`#/sessions/${cur.continues}`} onClick={(e: Event) => { e.preventDefault(); go('sessions', cur.continues as string); }}>
-                                Continues {cur.continues}
-                            </a>
+                    <h2 class="detail-title" title={cur.title}>
+                        {cur.title || '(untitled)'}
+                    </h2>
+                    <span class={`chip st-${cur.status}`}>{STATUS_TEXT[cur.status] ?? cur.status}</span>
+                    <span class="top-actions">
+                        {cur.status === 'working' && (
+                            <button class="btn sm" onClick={() => act('interrupt', { session: cur.id })} title="Stop the current turn; the session stays">
+                                Interrupt
+                            </button>
                         )}
-                        {winding && <span class="chip st-stopping" title="It was asked to wind down and hand over; a message to it ends that">asked to hand over {ago(cur.relievedAt ?? 0, now.value)} ago</span>}
-                    </div>
-                )}
+                        <details class="menu">
+                            <summary class="btn sm ghost" aria-label="More actions">
+                                {Icon('menu', 16)}
+                            </summary>
+                            <div class="menu-list" role="menu">
+                                {live && (
+                                    <button role="menuitem" title="Ask it to wind down: commit, write notes, hand over to a fresh session" onClick={relieve}>
+                                        Relieve (it hands over)
+                                    </button>
+                                )}
+                                <button role="menuitem" onClick={handOver}>
+                                    {live ? 'Hand over now, from its transcript' : 'Continue in a new session'}
+                                </button>
+                                {live && (
+                                    <button role="menuitem" onClick={() => confirm(`Stop ${cur.id}?`) && act('stop', { session: cur.id })}>
+                                        Stop
+                                    </button>
+                                )}
+                                {live && (
+                                    <button role="menuitem" class="danger" onClick={() => confirm(`Kill ${cur.id} now?`) && act('kill', { session: cur.id })}>
+                                        Kill now, mid-step
+                                    </button>
+                                )}
+                                {!live && (
+                                    <button
+                                        role="menuitem"
+                                        class="danger"
+                                        onClick={() => confirm(`Remove ${cur.id}? Its transcript goes.`) && act('session-remove', { session: cur.id }).then(() => { backToSessions(); refresh(); })}
+                                    >
+                                        Remove
+                                    </button>
+                                )}
+                            </div>
+                        </details>
+                    </span>
+                </div>
+                <div class="top-facts dim sm">
+                    <span>{cur.runner}</span>
+                    <span>{cur.profile || 'default'}</span>
+                    <span>{sessionModel(cur)}</span>
+                    <span>{money(cur.cost)}</span>
+                    {(cur.context ?? 0) > 0 && <span>{tok(cur.context ?? 0)} context</span>}
+                    {cur.continues && (
+                        <a href={`#/sessions/${cur.continues}`} onClick={(e: Event) => { e.preventDefault(); go('sessions', cur.continues as string); }}>
+                            continues {cur.continues}
+                        </a>
+                    )}
+                </div>
+                <nav class="tabs" role="tablist" aria-label="Session">
+                    {TabBtn('chat', 'Chat')}
+                    {TabBtn('details', 'Details')}
+                    {workers.length > 0 && TabBtn('workers', `Workers ${running.length}${workers.length > running.length ? `/${workers.length}` : ''}`)}
+                    {handoffs.length > 0 && TabBtn('handoffs', `Handoffs ${handoffs.length}`)}
+                </nav>
             </div>
 
-            {workers.length > 0 && (
-                <div class="pane-strip sub-strip">
-                    <span class="subhead inline">Workers it started</span>
-                    {workers.filter((w) => !ended(w)).map((w) => WorkerRow(w))}
-                    {workers.filter((w) => !ended(w)).length === 0 && <span class="dim sm">none running</span>}
+            {tab === 'chat' && (
+                <div class="chat">
+                    {Transcript(cur)}
+                    {Composer(cur, live, winding)}
+                </div>
+            )}
+
+            {tab === 'details' && (
+                <div class="tab-body">
+                    <dl class="meta">
+                        {meta.map(([k, v]) => (
+                            <div key={k}>
+                                <dt>{k}</dt>
+                                <dd class="mono" title={v}>
+                                    {v}
+                                </dd>
+                            </div>
+                        ))}
+                    </dl>
+                    {ContextBar(cur)}
+                    {cur.exit && <div class="bad sm">{cur.exit}</div>}
+                    {SubagentStrip(cur)}
+                </div>
+            )}
+
+            {tab === 'workers' && (
+                <div class="tab-body workers">
+                    {running.map((w) => WorkerRow(w))}
+                    {running.length === 0 && <span class="dim sm">None running.</span>}
                     {workers.some((w) => ended(w)) && (
                         <details class="ended-workers">
                             <summary class="dim sm">
-                                {workers.filter((w) => ended(w)).length} ended ({summary(workers.filter((w) => ended(w)))}): Clear ended removes them
+                                {workers.length - running.length} ended ({summary(workers.filter((w) => ended(w)))}): Clear ended removes them
                             </summary>
                             {workers.filter((w) => ended(w)).map((w) => WorkerRow(w))}
                         </details>
@@ -670,108 +749,104 @@ function Detail(cur: Session, workers: Session[]) {
                 </div>
             )}
 
-            {SubagentStrip(cur)}
-
-            {handoffs.map((h) => (
-                <details key={h.id} class="pane-strip handoff">
-                    <summary>
-                        Handoff #{h.id} from {h.from}
-                        {h.auto ? ` (${h.auto})` : ''}: {h.tasks.length} task(s), {h.sessions.length} session(s)
-                    </summary>
-                    <pre class="body">{h.notes}</pre>
-                </details>
-            ))}
-
-            {Transcript(cur)}
-
-            <div class="pane-foot">
-                {talk.images.length > 0 && (
-                    <div class="pasted" aria-label="Images to send">
-                        {talk.images.map((im, i) => (
-                            <span key={i} class="thumb">
-                                <img src={im.preview} alt={`image ${i + 1}`} />
-                                <button type="button" class="thumb-x" title="Leave this image out" aria-label={`Remove image ${i + 1}`} onClick={() => dropImage(i)}>
-                                    {Icon('x', 12)}
-                                </button>
-                            </span>
-                        ))}
-                    </div>
-                )}
-                <form class="row-gap" onSubmit={sayToSession} onDragOver={(e: DragEvent) => e.preventDefault()} onDrop={onDrop}>
-                    <label class="grow">
-                        <span class="sr-only">Message to {cur.id}</span>
-                        <input
-                            class="full"
-                            placeholder={ended(cur) ? `Say something to resume ${cur.id} (paste images too)` : `Next message to ${cur.id}… (paste or drop images)`}
-                            model={() => talk.text}
-                            onPaste={onPaste}
-                        />
-                    </label>
-                    <button class="btn primary" type="submit" disabled={talk.busy}>
-                        {talk.busy ? 'Sending…' : 'Send'}
-                    </button>
-                </form>
-                {talk.error && (
-                    <div class="err send-err" role="alert">
-                        Not sent: {talk.error}. Your message is still in the box; Send tries again.
-                    </div>
-                )}
-                <div class="controls">
-                    <label class="ctl-model" title={live ? 'Its next request runs on this model; same conversation' : 'It resumes on this model'}>
-                        Model
-                        <select
-                            value={cur.model}
-                            onChange={(e: Event) => {
-                                const v = (e.target as HTMLSelectElement).value;
-                                if (v !== cur.model) act('session-model', { session: cur.id, model: v }).then(refresh);
-                            }}
-                        >
-                            {MODEL_CHOICES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-                            {cur.model && !MODEL_CHOICES.some(([v]) => v === cur.model) && <option value={cur.model}>{modelLabel(cur.model)}</option>}
-                        </select>
-                    </label>
-                    {live && (
-                        <div class="ctl-group" role="group" aria-label="This turn">
-                            <button class="btn" onClick={() => act('interrupt', { session: cur.id })} title="Stop the current turn; the session stays">
-                                Interrupt
-                            </button>
-                            <button class="btn" onClick={() => confirm(`Stop ${cur.id}?`) && act('stop', { session: cur.id })} title="End the session cleanly">
-                                Stop
-                            </button>
-                        </div>
-                    )}
-                    <div class="ctl-group" role="group" aria-label="Hand over">
-                        {live && (
-                            <button class="btn" title="Ask it to wind down: commit, write notes, hand over to a fresh session on another subscription" onClick={() => act('relieve', { session: cur.id })}>
-                                Relieve
-                            </button>
-                        )}
-                        <button
-                            class="btn"
-                            title={live ? 'Hand over for it now, from its transcript (it is at its limit or stuck)' : 'Start a fresh session that carries on its work, with notes from its transcript'}
-                            onClick={() => confirm(live ? `Hand ${cur.id} over now, from its transcript?` : `Continue ${cur.id}'s work in a new session?`) && act('relieve', { session: cur.id, force: true }).then(refresh)}
-                        >
-                            {live ? 'Hand over now' : 'Continue in a new session'}
-                        </button>
-                    </div>
-                    {!live && (
-                        <button
-                            class="btn danger push"
-                            title="Take this ended session off the hub (its handover notes stay)"
-                            onClick={() => confirm(`Remove ${cur.id}? Its transcript goes.`) && act('session-remove', { session: cur.id }).then(() => { backToSessions(); refresh(); })}
-                        >
-                            Remove
-                        </button>
-                    )}
-                    {live && (
-                        <button class="btn danger push" title="End it now, mid-step" onClick={() => confirm(`Kill ${cur.id} now?`) && act('kill', { session: cur.id })}>
-                            Kill session
-                        </button>
-                    )}
+            {tab === 'handoffs' && (
+                <div class="tab-body">
+                    {handoffs.map((h) => (
+                        <details key={h.id} class="handoff" open={handoffs.length === 1}>
+                            <summary>
+                                Handoff #{h.id} from {h.from}
+                                {h.auto ? ` (${h.auto})` : ''}: {h.tasks.length} task(s), {h.sessions.length} session(s)
+                            </summary>
+                            <pre class="body">{h.notes}</pre>
+                        </details>
+                    ))}
                 </div>
+            )}
+        </div>
+    );
+}
+
+// The message box, as in Claude's own chat: one rounded box under the conversation, Enter sends
+// (Shift+Enter: a new line), the model and what the session is doing below it. What it should
+// know first (ended, asked to hand over) sits just above it.
+function Composer(cur: Session, live: boolean, winding: boolean) {
+    const send = (e: Event) => sayToSession(e);
+    return (
+        <div class="composer-wrap">
+            {!live && (
+                <div class="notice">
+                    {cur.exit ? `${STATUS_TEXT[cur.status] ?? cur.status}: ${cur.exit}. ` : `${STATUS_TEXT[cur.status] ?? cur.status}. `}A message resumes it.
+                </div>
+            )}
+            {winding && (
+                <div class="notice warn">
+                    Asked to hand over {ago(cur.relievedAt ?? 0, now.value)} ago. A message from you ends that.
+                </div>
+            )}
+            {talk.images.length > 0 && (
+                <div class="pasted" aria-label="Images to send">
+                    {talk.images.map((im, i) => (
+                        <span key={i} class="thumb">
+                            <img src={im.preview} alt={`image ${i + 1}`} />
+                            <button type="button" class="thumb-x" title="Leave this image out" aria-label={`Remove image ${i + 1}`} onClick={() => dropImage(i)}>
+                                {Icon('x', 12)}
+                            </button>
+                        </span>
+                    ))}
+                </div>
+            )}
+            <form class="composer" onSubmit={send} onDragOver={(e: DragEvent) => e.preventDefault()} onDrop={onDrop}>
+                <label class="sr-only" for="say-box">
+                    Message to {cur.id}
+                </label>
+                <textarea
+                    id="say-box"
+                    rows={1}
+                    placeholder={live ? `Reply to ${cur.id}…` : `Say something to resume ${cur.id}…`}
+                    model={() => talk.text}
+                    onPaste={onPaste}
+                    onInput={(e: Event) => grow(e.target as HTMLTextAreaElement)}
+                    onKeyDown={(e: KeyboardEvent) => {
+                        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+                            e.preventDefault();
+                            send(e);
+                        }
+                    }}
+                />
+                <button class="send" type="submit" disabled={talk.busy || (!talk.text.trim() && talk.images.length === 0)} aria-label="Send" title="Send (Enter)">
+                    {Icon('arrow', 18)}
+                </button>
+            </form>
+            {talk.error && (
+                <div class="err send-err" role="alert">
+                    Not sent: {talk.error}. Your message is still in the box; Enter tries again.
+                </div>
+            )}
+            <div class="composer-foot dim sm">
+                <span>Enter sends · Shift+Enter new line · paste or drop images</span>
+                <label class="ctl-model" title={live ? 'Its next request runs on this model; same conversation' : 'It resumes on this model'}>
+                    <span class="sr-only">Model</span>
+                    <select
+                        value={cur.model}
+                        onChange={(e: Event) => {
+                            const v = (e.target as HTMLSelectElement).value;
+                            if (v !== cur.model) act('session-model', { session: cur.id, model: v }).then(refresh);
+                        }}
+                    >
+                        {MODEL_CHOICES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                        {cur.model && !MODEL_CHOICES.some(([v]) => v === cur.model) && <option value={cur.model}>{modelLabel(cur.model)}</option>}
+                    </select>
+                </label>
+                <span>{cur.mode}</span>
             </div>
         </div>
     );
+}
+
+// The box grows with what is typed, up to a third of the screen.
+function grow(el: HTMLTextAreaElement) {
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, Math.round(window.innerHeight / 3))}px`;
 }
 
 
