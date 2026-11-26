@@ -1,5 +1,14 @@
 // The hub's types (src/store.velt) and its one endpoint, POST /rpc.
 
+// The hub's history for Fleet > Stats (stats.velt): a sample every 5 minutes, totals per day.
+export type RunnerSample = { name: string; cpu: number; mem: number; sessions: number };
+export type StatSample = { at: number; working: number; idle: number; runners: RunnerSample[]; prsOpen?: number; prsDue?: number };
+export type DayStat = {
+    day: string; cost: number; started: number; turns: number; handoffs: number;
+    prOpened?: number; prMerged?: number; prClosed?: number; verdicts?: number; approves?: number; reviews?: number; mergedOpenMs?: number;
+};
+export type Stats = { now: number; samples: StatSample[]; days: DayStat[] };
+
 export type Agent = {
     name: string;
     host: string;

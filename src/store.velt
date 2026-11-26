@@ -281,6 +281,15 @@ export type UsagePolicy = {
   profiles?: string[];
 };
 
+// stats.velt: a machine in one sample (cpu and mem 0..1, -1 unknown).
+export type RunnerSample = { name: string; cpu: f64; mem: f64; sessions: i64 };
+export type StatSample = { at: i64; working: i64; idle: i64; runners: RunnerSample[]; prsOpen?: i64; prsDue?: i64 };
+// The PR counts come from the webhook (prs.velt); mergedOpenMs adds up how long the merged ones were open.
+export type DayStat = {
+  day: string; cost: f64; started: i64; turns: i64; handoffs: i64;
+  prOpened?: i64; prMerged?: i64; prClosed?: i64; verdicts?: i64; approves?: i64; reviews?: i64; mergedOpenMs?: i64;
+};
+
 export type State = {
   agents: Agent[];
   tasks: Task[];
@@ -304,6 +313,8 @@ export type State = {
   cloudStarts?: CloudStart[]; // cloud sessions crew asked a runner to start (newest last)
   nextCloud?: i64;
   keeperTries?: i64[]; // when the hub last brought the coordinator back (keeper.velt)
+  statSamples?: StatSample[]; // the fleet every 5 minutes, the last day (stats.velt)
+  statDays?: DayStat[]; // per day, the last 30 (stats.velt)
   usagePolicy?: UsagePolicy; // crew usage policy
   memories?: Memory[];
   questions?: Question[];

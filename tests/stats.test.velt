@@ -1,0 +1,53 @@
+import { emptyState, Store } from "../src/store";
+import { runnerJoin, spawnSession, report, runnerSeen } from "../src/fleet";
+import { sampleStats, statsOf, dayOf, SAMPLE_EVERY_MS } from "../src/stats";
+import { ledgerEvent } from "../src/prs";
+
+const DAY: i64 = 86400000;
+
+// Cost per day from the sessions' running totals (a resumed process starts from 0 again), the
+// sessions started and the turns; a sample every 5 minutes, kept for a day.
+export function test_days_and_samples() {
+  const st = new Store(emptyState());
+  const t0: i64 = 20 * DAY + 3600000;
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], t0);
+  st.runners[0].machine = { at: t0, cores: 10, load1: 12.0, cpu: 0.73, memTotal: 100, memAvail: 40, diskTotal: 1, diskAvail: 1, sessions: 1, sessionsRss: 0, room: 2, maxSessions: 0 };
+  const s = spawnSession(st, "lead", "mac", null, "", "x", "", "", "", t0);
+  report(st, "mac", s.id, [], "working", "c1", 1.5, "", "", t0);
+  report(st, "mac", s.id, [], "idle", "", 4.0, "", "", t0 + 1000);
+  // Resumed: its new process counts from 0.
+  report(st, "mac", s.id, [], "working", "", 0.5, "", "", t0 + 2000);
+  const d = statsOf(st, t0).days;
+  assertEq(`${d.length}:${d[0].day}:${d[0].started}:${d[0].turns}`, `1:${dayOf(t0)}:1:1`);
+  assert(Math.abs(d[0].cost - 4.5) < 0.0001);
+  assert(sampleStats(st, t0));
+  assert(!sampleStats(st, t0 + 1000));
+  runnerSeen(st, "mac", t0 + SAMPLE_EVERY_MS);
+  assert(sampleStats(st, t0 + SAMPLE_EVERY_MS));
+  const sm = statsOf(st, t0).samples;
+  assertEq(`${sm.length}:${sm[0].working}:${sm[0].runners[0].name}`, "2:1:mac");
+  assert(Math.abs(sm[0].runners[0].cpu - 0.73) < 0.0001 && Math.abs(sm[0].runners[0].mem - 0.6) < 0.0001);
+  // A day later the old samples are gone.
+  runnerSeen(st, "mac", t0 + 2 * DAY);
+  sampleStats(st, t0 + 2 * DAY);
+  assertEq(statsOf(st, t0).samples.length, 1);
+}
+
+// Pull requests per day from the webhook: opened, merged (and how long they were open), closed,
+// verdicts and reviews; open and due ones in every sample.
+export function test_pr_days() {
+  const st = new Store(emptyState());
+  const t0: i64 = 20 * DAY + 7200000;
+  const pr = (action: string, n: i64, extra: string = ""): string => `{"action":"${action}","pull_request":{"number":${n},"title":"t${n}","head":{"sha":"a"},"created_at":"${new Date((t0 - 3600000) as f64).toISOString()}"${extra}}}`;
+  ledgerEvent(st, "pull_request", pr("opened", 1), t0);
+  ledgerEvent(st, "pull_request", pr("opened", 2), t0);
+  ledgerEvent(st, "issue_comment", `{"action":"created","issue":{"number":1,"pull_request":{}},"comment":{"body":"ok\\nVerdict: APPROVE","user":{"login":"rev"},"created_at":"${new Date(t0 as f64).toISOString()}"}}`, t0);
+  ledgerEvent(st, "pull_request", pr("closed", 1, `,"merged":true`), t0 + 1800000);
+  ledgerEvent(st, "pull_request", pr("closed", 2), t0 + 1800000);
+  const d = statsOf(st, t0).days[0];
+  assertEq(`${d.prOpened ?? 0}:${d.prMerged ?? 0}:${d.prClosed ?? 0}:${d.verdicts ?? 0}:${d.approves ?? 0}`, "2:1:1:1:1");
+  assertEq(d.mergedOpenMs ?? 0, 5400000);
+  ledgerEvent(st, "pull_request", pr("opened", 3), t0);
+  sampleStats(st, t0 + 3600000);
+  assertEq(statsOf(st, t0).samples[0].prsOpen ?? -1, 1);
+}
