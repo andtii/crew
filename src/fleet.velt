@@ -181,7 +181,20 @@ export function runnerJoin(st: Store, name: string, host: string, os: string, ro
   }
   for (const i of restart) {
     const s = st.sessions[i].clone();
-    queue(st, s, "start", s.lines.length > 0 && s.lines[0].kind === "user" ? s.lines[0].text : "", s.claudeId);
+    // A first start gets its brief again. A resume (crew say on an ended session) gets what it was
+    // told last, and that its watch is gone: not the brief from the start of its conversation.
+    let text = s.lines.length > 0 && s.lines[0].kind === "user" ? s.lines[0].text : "";
+    if (s.claudeId !== "") {
+      text = "Carry on where you were.";
+      for (let j = s.lines.length - 1; j >= 0; j--) {
+        if (s.lines[j].kind === "user") {
+          text = s.lines[j].text;
+          break;
+        }
+      }
+      text = `${resumedNote("its runner restarted")}${text}`;
+    }
+    queue(st, s, "start", text, s.claudeId);
   }
   return r;
 }
@@ -604,6 +617,12 @@ function mayControl(st: Store, s: Session, who: string): void {
   }
 }
 
+// What a resumed session hears first: its process ended, and with it everything it ran in the
+// background. It would otherwise carry on as if its crew watch were still there (crew#48).
+export function resumedNote(why: string): string {
+  return `[crew] Your session ended${why !== "" ? ` (${why})` : ""} and crew resumed it: the background jobs and monitors you had, crew watch included, are gone. Start crew watch with the Monitor tool again, and anything else you still need.\n\n`;
+}
+
 // Says `text` to a session: the next turn, or a resumed session when it had ended.
 export function say(st: Store, who: string, id: string, text: string, now: i64, images: ImageIn[] = []): Session {
   const s = session(st, id);
@@ -619,9 +638,10 @@ export function say(st: Store, who: string, id: string, text: string, now: i64, 
     if (s.claudeId === "") {
       throw new CrewError(409, `${s.id} is ${s.status} and never started; spawn a new one`);
     }
+    const why = s.exit;
     s.status = "queued";
     s.exit = "";
-    queue(st, s, "start", text, s.claudeId, images);
+    queue(st, s, "start", `${resumedNote(why)}${text}`, s.claudeId, images);
   } else {
     queue(st, s, "say", text, "", images);
     // Working from now: a `crew log --follow` right after waits for this turn, not the last.

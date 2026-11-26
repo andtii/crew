@@ -23,7 +23,7 @@ import { ask, answer, getQuestion, decideDue, escalate } from "./questions";
 import { todosFor, todoDone, remind } from "./todos";
 import { tidy, tidiedText } from "./housekeeping";
 import { keepCoordinator } from "./keeper";
-import { hubInfo, queueRunnerUpdates, runnerUpdateReport, hubSelfOf, ownWeb, ownCommandFile, pickRelease, updateHub, rollbackHub, probation, releaseLoop, newestBackup, updateBusy, HubCtx } from "./hubupdate";
+import { hubInfo, queueRunnerUpdates, runnerUpdateReport, hubSelfOf, ownWeb, ownCommandFile, pickRelease, updateHub, rollbackHub, probation, releaseLoop, releaseRepoNow, distVersion, newestBackup, updateBusy, HubCtx } from "./hubupdate";
 
 export { say } from "./log";
 
@@ -602,8 +602,7 @@ export async function startHub(port: number, dataPath: string, token: string, gh
   const files: ServeOptions = { self: filesGiven.self, dist: filesGiven.dist, commandFile: ownCommandFile(filesGiven.self, filesGiven.commandFile) };
   // A trial run of a new build (hubupdate.velt's trialHub): only serve, touch nothing outside.
   const trial = setting("CREW_TRIAL") === "1";
-  const releaseRepo = setting("CREW_RELEASE_REPO") !== "" ? setting("CREW_RELEASE_REPO") : repo;
-  const ctx: HubCtx = { repo: releaseRepo, dataPath, port: port as i64, log: logPath, self: files.self, dist: files.dist };
+  const ctx: HubCtx = { dataPath, port: port as i64, log: logPath, self: files.self, dist: files.dist };
   const store = shared(new Mutex<Store>(initial));
   // Bodies up to 24 MB: a message with pasted images (each at most 5 MB as base64).
   const server = await serve({ port, host: "0.0.0.0", maxBodySize: 25165824 }, async (req: Request): Promise<Response> => {
@@ -687,6 +686,18 @@ export async function startHub(port: number, dataPath: string, token: string, gh
     } catch (e) {
       return new Response(JSON.stringify({ error: `bad request: ${e.message}` }), { status: 400 });
     }
+    if (r.op === "update-check") {
+      // ~/.crew/env and the release `crew dist pull` put in the dist folder, read again: both
+      // may have changed since the hub started (crew#48).
+      const from = releaseRepoNow();
+      const handsOut = distVersion(ctx.dist);
+      store.with((s) => {
+        s.s.releasesWanted = true;
+        s.hubSelf.dist = fresh(handsOut);
+        s.dirty = true;
+      });
+      return jsonResponse(JSON.stringify({ repo: from, dist: handsOut }), 200);
+    }
     if (r.op === "update-hub" || r.op === "update-rollback") {
       // Runs outside the lock (downloads, a trial hub) and ends with this hub exiting into the
       // new version; the answer says it started, the dashboard follows its phases.
@@ -715,8 +726,8 @@ export async function startHub(port: number, dataPath: string, token: string, gh
       if (r.op === "update-rollback") {
         spawn(rollbackHub(store.clone(), ctx, by));
       } else {
-        if (ctx.repo === "") {
-          return jsonResponse(`{"error":"no repository to update from: CREW_RELEASE_REPO=owner/name in ~/.crew/env on the hub, or crew hub --repo"}`, 409);
+        if (releaseRepoNow() === "") {
+          return jsonResponse(`{"error":"no repository to update from: CREW_RELEASE_REPO=owner/name (where crew's releases are) in ~/.crew/env on the hub"}`, 409);
         }
         store.with((s) => {
           s.s.update = { phase: "downloading", tag: start, text: `hub update to ${start}: starting`, at: nowMs(), by: fresh(by) };
@@ -833,7 +844,7 @@ export async function startHub(port: number, dataPath: string, token: string, gh
     spawn(runTunnel(tunnel.mode, server.port, tunnel.publicUrl, store.clone(), logPath));
   }
   spawn(answerDiscovery(server.port, logPath));
-  spawn(releaseLoop(store.clone(), ctx.repo, logPath));
+  spawn(releaseLoop(store.clone(), logPath));
   spawn(probation(store.clone(), ctx));
   return server;
 }

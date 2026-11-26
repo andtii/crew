@@ -121,6 +121,11 @@ function ensureHome(): string {
 
 let fileSettings: Record<string, string> | null = null;
 
+// ~/.crew/env read again on the next setting(): for a long-running hub after the file changed.
+export function rereadSettings(): void {
+  fileSettings = null;
+}
+
 export function setting(name: string): string {
   const v = process.env[name];
   if (v != null && v !== "") {

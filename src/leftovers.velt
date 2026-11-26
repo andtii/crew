@@ -1,0 +1,164 @@
+// Sessions a runner left running when it ended. A runner that is killed or replaced (an
+// install, a crash, Task Scheduler's Stop) doesn't take its sessions with it: on Windows nothing
+// ends a child when its parent dies, and elsewhere a killed runner can't end them either. The new
+// runner then resumes each of them, and two copies of every session run: both answer the same
+// messages, share a build directory, and the old one is out of crew's reach (crew#48).
+//
+// So the runner writes a file per session it starts (~/.crew/runner-sessions/<runner>/<id>.pid:
+// the pid and the crew name), removes it when the session ends, and a runner that starts ends
+// the sessions whose files are still there, process tree and all, before it joins the hub. The
+// hub then sees them gone and marks them lost; `crew say` resumes each one, once.
+
+import { exec } from "velt/process/child";
+import { platform } from "velt/os";
+import { existsSync, mkdirSync, readDirSync, readFileSync, removeSync, writeFileSync } from "velt/fs";
+import { delay } from "velt/time";
+import { home } from "./client";
+
+export type Leftover = { session: string; pid: i64; agent: string };
+
+function dirOf(runner: string): string {
+  return `${home()}/runner-sessions/${runner}`;
+}
+
+function fileOf(runner: string, session: string): string {
+  return `${dirOf(runner)}/${session}.pid`;
+}
+
+export function sessionFileText(pid: i64, agent: string): string {
+  return `${pid}\n${agent}\n`;
+}
+
+// The file's pid and crew name; pid -1 when it isn't one.
+export function parseSessionFile(session: string, text: string): Leftover {
+  const parts = text.split("\n").map((l) => l.trim());
+  const n = parseInt(parts[0] ?? "", 10);
+  return { session, pid: isNaN(n) || n <= 0 ? -1 : (n as i64), agent: parts.length > 1 ? parts[1] : "" };
+}
+
+export function remember(runner: string, session: string, pid: i64, agent: string): void {
+  try {
+    mkdirSync(dirOf(runner), { recursive: true });
+    writeFileSync(fileOf(runner, session), sessionFileText(pid, agent));
+  } catch (e) {
+    // no file: a restart can't end this one, as before
+  }
+}
+
+export function forget(runner: string, session: string): void {
+  try {
+    const f = fileOf(runner, session);
+    if (existsSync(f)) {
+      removeSync(f);
+    }
+  } catch (e) {
+    // gone already
+  }
+}
+
+// Whether a process's command line is the session the file names: a Claude Code crew started
+// (stream-json both ways, crew's intro with its name in the system prompt). A pid the system has
+// given to something else since is left alone.
+export function isSession(commandLine: string, agent: string): bool {
+  if (!commandLine.includes("--input-format") || !commandLine.includes("stream-json")) {
+    return false;
+  }
+  return agent === "" || commandLine.includes(`crew name is ${agent}`);
+}
+
+// `ps -A -o pid=,ppid=`: every process under `root`, deepest first, `root` last.
+export function descendants(ps: string, root: i64): i64[] {
+  const pids: i64[] = [];
+  const parents: i64[] = [];
+  for (const line of ps.split("\n")) {
+    const f = line.trim().split(/\s+/);
+    if (f.length >= 2) {
+      const p = parseInt(f[0], 10);
+      const pp = parseInt(f[1], 10);
+      if (!isNaN(p) && !isNaN(pp)) {
+        pids.push(p as i64);
+        parents.push(pp as i64);
+      }
+    }
+  }
+  const order: i64[] = [];
+  const todo: i64[] = [root];
+  while (todo.length > 0 && order.length < 10000) {
+    const p = todo.pop() ?? -1;
+    if (order.includes(p)) {
+      continue;
+    }
+    order.push(p);
+    for (let i = 0; i < pids.length; i++) {
+      if (parents[i] === p && pids[i] !== p) {
+        todo.push(pids[i]);
+      }
+    }
+  }
+  order.reverse();
+  return order;
+}
+
+async function commandLineOf(pid: i64): Promise<string> {
+  if (platform() === "win32") {
+    const q = `(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}").CommandLine`;
+    const r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", q]);
+    return r.ok ? r.stdout.trim() : "";
+  }
+  const r = await exec("ps", ["-ww", "-p", `${pid}`, "-o", "command="]);
+  return r.ok ? r.stdout.trim() : "";
+}
+
+async function endTree(pid: i64): Promise<void> {
+  if (platform() === "win32") {
+    // The session is alive, so /T still finds what it started (its shells, crew watch, builds).
+    await exec("taskkill", ["/T", "/F", "/PID", `${pid}`]);
+    return;
+  }
+  const ps = await exec("ps", ["-A", "-o", "pid=,ppid="]);
+  const tree = ps.ok ? descendants(ps.stdout, pid) : [pid];
+  for (const p of tree) {
+    await exec("kill", ["-TERM", `${p}`]);
+  }
+  await delay(3000);
+  for (const p of tree) {
+    await exec("kill", ["-KILL", `${p}`]);
+  }
+}
+
+// Ends what a runner of this name left running; returns the sessions it ended.
+export async function endLeftovers(runner: string, tell: (m: string) => void): Promise<string[]> {
+  const ended: string[] = [];
+  const dir = dirOf(runner);
+  if (!existsSync(dir)) {
+    return ended;
+  }
+  let names: string[] = [];
+  try {
+    names = readDirSync(dir);
+  } catch (e) {
+    return ended;
+  }
+  for (const name of names) {
+    if (!name.endsWith(".pid")) {
+      continue;
+    }
+    const session = name.slice(0, name.length - 4);
+    const f = `${dir}/${name}`;
+    try {
+      const l = parseSessionFile(session, readFileSync(f));
+      if (l.pid > 0) {
+        const cmd = await commandLineOf(l.pid);
+        if (cmd !== "" && isSession(cmd, l.agent)) {
+          await endTree(l.pid);
+          ended.push(session);
+          tell(`ended ${session} (${l.agent}, pid ${l.pid}): a runner before this one left it running`);
+        }
+      }
+    } catch (e) {
+      tell(`could not check ${session}, left from a runner before: ${e.message}`);
+    }
+    forget(runner, session);
+  }
+  return ended;
+}

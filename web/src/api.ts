@@ -117,6 +117,7 @@ export type HubInfo = {
     releases: ReleaseInfo[];
     releasesAt: number;
     releasesNote: string;
+    releasesRepo?: string;
 };
 
 export type UsageWindow = { window: string; utilization: number; resetsAt: number; status: string };

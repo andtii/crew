@@ -1217,7 +1217,15 @@ async function run(argv: string[]): Promise<void> {
         if (pulled !== "") {
           writeFileSync(`${dir}/VERSION`, pulled);
         }
-        console.log(`pulled the ${pulled !== "" ? pulled : "latest"} release of ${repo} into ${dir}${pulled !== "" ? " (runners can update to it: crew update runners, after the hub restarts)" : ""}`);
+        // The hub on this machine reads it (and ~/.crew/env) again now, without a restart.
+        let told = false;
+        try {
+          await call({ op: "update-check", as: "operator" });
+          told = true;
+        } catch (e) {
+          // no hub here, or not reachable: it reads them when it starts
+        }
+        console.log(`pulled the ${pulled !== "" ? pulled : "latest"} release of ${repo} into ${dir}${pulled !== "" ? (told ? " (runners can update to it: crew update runners)" : " (runners can update to it once the hub reads it: crew update check)") : ""}`);
       }
       for (const n of readDirSync(dir).sort()) {
         console.log(`${dir}/${n}  ${Math.round((statSync(`${dir}/${n}`).size as f64) / 104857.6) / 10.0} MB`);
@@ -1238,8 +1246,11 @@ async function run(argv: string[]): Promise<void> {
         return;
       }
       if (sub === "check") {
-        await call({ op: "update-check", as: me });
-        console.log("the hub reads the releases now: crew update in a few seconds shows them");
+        const c = JSON.parse<{ repo: string; dist: string }>(await call({ op: "update-check", as: me }));
+        console.log(c.repo !== ""
+          ? `the hub reads the releases of ${c.repo} now: crew update in a few seconds shows them`
+          : "the hub has no CREW_RELEASE_REPO (where crew's releases are): add CREW_RELEASE_REPO=owner/name to ~/.crew/env on the hub, then crew update check");
+        console.log(`it hands out: ${c.dist !== "" ? c.dist : "no release (crew dist pull on the hub)"}`);
         return;
       }
       if (sub === "hub") {
@@ -1269,6 +1280,7 @@ async function run(argv: string[]): Promise<void> {
         if (h.previous !== "") console.log(`  can go back to ${h.previous} (crew update rollback)`);
         if (h.update != null && h.update.phase !== "") console.log(`  ${h.update.phase}: ${h.update.text}`);
         console.log(`  hands out: ${h.dist !== "" ? h.dist : "no release (runners can't update yet)"}`);
+        if (h.releasesRepo !== "") console.log(`  releases from: ${h.releasesRepo}`);
         if (h.releasesNote !== "") console.log(`  releases: ${h.releasesNote}`);
         for (const rel of h.releases.slice(0, 5)) {
           console.log(`  release ${rel.tag}${rel.latest ? " (latest)" : ""}${rel.prerelease ? " (prerelease)" : ""}  ${rel.publishedAt.slice(0, 10)}`);

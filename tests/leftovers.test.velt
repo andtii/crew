@@ -1,0 +1,37 @@
+import { parseSessionFile, sessionFileText, isSession, descendants } from "../src/leftovers";
+
+export function test_session_file_round_trip() {
+  const l = parseSessionFile("s7", sessionFileText(4242, "andii-alien01-s7"));
+  assertEq(`${l.session}:${l.pid}:${l.agent}`, "s7:4242:andii-alien01-s7");
+  assertEq(parseSessionFile("s1", "").pid, -1);
+  assertEq(parseSessionFile("s1", "garbage\n").pid, -1);
+  assertEq(parseSessionFile("s1", "12").agent, "");
+}
+
+// Only the session the file names is ended: a pid the system gave to something else since is not.
+export function test_is_session() {
+  const cmd = `C:\\Users\\a\\.local\\bin\\claude.exe -p --input-format stream-json --output-format stream-json --verbose --permission-mode auto --append-system-prompt "[crew] crew started you on pc for op. Your crew name is pc-s7: every crew command ..." --resume abc`;
+  assert(isSession(cmd, "pc-s7"));
+  assert(isSession(cmd, ""));
+  assert(!isSession(cmd, "pc-s1"));
+  assert(!isSession("C:\\Windows\\System32\\svchost.exe -k netsvcs", "pc-s7"));
+  assert(!isSession("claude --resume abc", "pc-s7"));
+}
+
+// The whole tree under a session, deepest first and the session last; other processes untouched.
+export function test_descendants() {
+  const ps = `  1     0
+  100     1
+  200   100
+  201   100
+  300   200
+  400     1
+  500   400`;
+  const d = descendants(ps, 100);
+  assertEq(d.length, 4);
+  assertEq(d[d.length - 1], 100);
+  assert(d.indexOf(300) < d.indexOf(200));
+  assert(!d.includes(400));
+  assert(!d.includes(1));
+  assertEq(descendants("", 77).join(","), "77");
+}

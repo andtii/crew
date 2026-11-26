@@ -21,7 +21,7 @@ import { timeout } from "velt/task";
 import { randomBytes } from "velt/crypto";
 import { hexEncode } from "velt/encoding";
 import { Store, State, CrewError, UpdateInfo, UpdateRecord, ReleaseInfo, HubSelf, Runner } from "./store";
-import { home } from "./client";
+import { home, setting, rereadSettings } from "./client";
 import { say } from "./log";
 import { VERSION } from "./version";
 import {
@@ -136,13 +136,14 @@ export type HubInfo = {
   releases: ReleaseInfo[];
   releasesAt: i64;
   releasesNote: string;
+  releasesRepo: string;
 };
 
 export function hubInfo(st: Store): HubInfo {
   return {
     version: st.hubSelf.version, build: st.hubSelf.build, supervised: st.hubSelf.supervised, previous: st.hubSelf.previous,
     dist: st.hubSelf.dist, update: st.s.update ?? null, updates: st.s.updates ?? [], releases: st.s.releases ?? [],
-    releasesAt: st.s.releasesAt ?? 0, releasesNote: st.s.releasesNote ?? "",
+    releasesAt: st.s.releasesAt ?? 0, releasesNote: st.s.releasesNote ?? "", releasesRepo: st.s.releasesRepo ?? "",
   };
 }
 
@@ -202,7 +203,7 @@ export async function readReleases(repo: string): Promise<ReleaseInfo[]> {
 
 // ---- the update itself, outside the lock ----
 
-export type HubCtx = { repo: string; dataPath: string; port: i64; log: string; self: string; dist: string };
+export type HubCtx = { dataPath: string; port: i64; log: string; self: string; dist: string };
 
 function phase(store: shared<Mutex<Store>>, p: string, tag: string, text: string, by: string, ctx: HubCtx): void {
   say(ctx.log, `update: ${text}`);
@@ -327,7 +328,7 @@ export async function updateHub(store: shared<Mutex<Store>>, ctx: HubCtx, tag: s
       // none yet
     }
     mkdirSync(rel, { recursive: true });
-    const dl = await timeout(exec("gh", ["release", "download", tag, "--repo", ctx.repo, "--dir", rel, "--clobber"]), 900000);
+    const dl = await timeout(exec("gh", ["release", "download", tag, "--repo", releaseRepoNow(), "--dir", rel, "--clobber"]), 900000);
     if (!dl.ok) {
       throw new Error(`gh release download: ${dl.stderr.trim().split("\n")[0]}`);
     }
@@ -496,12 +497,30 @@ export async function probation(store: shared<Mutex<Store>>, ctx: HubCtx): Promi
   });
 }
 
+// Where crew's own releases are: CREW_RELEASE_REPO, read from ~/.crew/env each time (it may
+// have been added since the hub started). Never `crew hub --repo`: that is the project the crew
+// works on, whose releases are not crew builds (crew#48).
+export function releaseRepoNow(): string {
+  rereadSettings();
+  return setting("CREW_RELEASE_REPO");
+}
+
 // Every 6 hours, at start and when asked: the repository's releases.
-export async function releaseLoop(store: shared<Mutex<Store>>, repo: string, logPath: string): Promise<void> {
+export async function releaseLoop(store: shared<Mutex<Store>>, logPath: string): Promise<void> {
   await delay(10000);
   while (true) {
     const now = Date.now() as i64;
     const due: bool = store.with((s) => (s.s.releasesWanted ?? false) || now - (s.s.releasesAt ?? 0) >= 6 * 3600000);
+    const repo = due ? releaseRepoNow() : "";
+    if (due) {
+      store.with((s) => {
+        if ((s.s.releasesRepo ?? "") !== repo) {
+          // Another repository's list says nothing about this one.
+          s.s.releases = [];
+          s.s.releasesRepo = repo.split("").join("");
+        }
+      });
+    }
     if (due && repo !== "") {
       let note = "";
       let rels: ReleaseInfo[] = [];
@@ -523,7 +542,7 @@ export async function releaseLoop(store: shared<Mutex<Store>>, repo: string, log
     } else if (due) {
       store.with((s) => {
         s.s.releasesWanted = false;
-        s.s.releasesNote = "no repository: CREW_RELEASE_REPO=owner/name in ~/.crew/env, or crew hub --repo owner/name";
+        s.s.releasesNote = "no repository: CREW_RELEASE_REPO=owner/name (where crew's releases are) in ~/.crew/env on the hub, then crew update check";
         s.s.releasesAt = Date.now() as i64;
       });
     }
