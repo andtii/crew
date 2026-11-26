@@ -25,7 +25,9 @@ export function test_resumes_the_coordinator_after_a_restart() {
   assertEq(keepCoordinator(st, 10 * MIN), `resumed ${c.id}`);
   const cmd = takeCommands(st, "pc")[0];
   assertEq(`${cmd.kind}:${cmd.resume}`, "start:claude-1");
-  assertEq(cmd.text, RESUME_TEXT);
+  // Told first that its watch is gone with the process (crew#48 A9), then what to do.
+  assert(cmd.text.startsWith("[crew] Your session ended (the runner restarted)"));
+  assert(cmd.text.endsWith(RESUME_TEXT));
   assertEq(coordinatorOf(st)?.id ?? "", c.id);
   assertEq(keepCoordinator(st, 11 * MIN), "");
 }

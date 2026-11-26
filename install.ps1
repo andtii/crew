@@ -35,6 +35,34 @@ $ErrorActionPreference = "Stop"
 $repo = $PSScriptRoot
 $taskName = "crew-hub"
 
+# Registering the hub's and runner's scheduled tasks needs an elevated PowerShell. Find out now, not
+# after the build: run again elevated (a UAC prompt), or say how.
+if ($RunHub -or $RunRunner) {
+    $me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+    if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        $again = @("-NoExit", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
+        foreach ($p in $PSBoundParameters.GetEnumerator()) {
+            if ($p.Value -is [switch]) { if ($p.Value.IsPresent) { $again += "-$($p.Key)" } }
+            else { $again += "-$($p.Key)"; $again += "`"$($p.Value)`"" }
+        }
+        $shell = (Get-Process -Id $PID).Path
+        # A session under a service (session 0) has no desktop to show a UAC prompt on.
+        $canAsk = [Environment]::UserInteractive -and (Get-Process -Id $PID).SessionId -ne 0
+        if ($canAsk) {
+            Write-Host "-RunHub/-RunRunner register scheduled tasks, which needs an elevated PowerShell: asking Windows (UAC)..."
+            try {
+                Start-Process -FilePath $shell -ArgumentList $again -Verb RunAs -WorkingDirectory $repo | Out-Null
+                Write-Host "the install goes on in the elevated window (it stays open: read how it went there)"
+                exit 0
+            } catch {
+                throw "not elevated, and the UAC prompt was declined: run install.ps1 from a PowerShell opened with 'Run as administrator'"
+            }
+        }
+        throw ("-RunHub/-RunRunner need an elevated PowerShell, and this one can't show a UAC prompt (no desktop: a session started by a service?). " +
+            "On the machine's desktop, in a PowerShell opened with 'Run as administrator', run: & `"$PSCommandPath`" " + (($again | Select-Object -Skip 6) -join " "))
+    }
+}
+
 Write-Host "building crew (velt build --release)..."
 Push-Location $repo
 try { velt build --release; if ($LASTEXITCODE -ne 0) { throw "velt build failed" } } finally { Pop-Location }
@@ -78,7 +106,14 @@ $lines = @(if (Test-Path $envFile) { Get-Content $envFile })
 function Set-CrewSetting($name, $value) {
     $script:lines = @($script:lines | Where-Object { $_ -notmatch "^export $name=" }) + "export $name=$value"
 }
-Set-CrewSetting "CREW_TAGS" $Tags
+# Tags given, or none set yet: running it again to update keeps the machine's tags.
+if ($PSBoundParameters.ContainsKey("Tags") -or -not ($lines | Where-Object { $_ -match "^export CREW_TAGS=" })) { Set-CrewSetting "CREW_TAGS" $Tags }
+# Where crew's own releases are: this checkout's GitHub origin (as install.sh does). Not -Repo,
+# the project the crew works on, whose releases are not crew builds.
+$origin = ""
+try { $origin = (git -C $repo remote get-url origin 2>$null) } catch { }
+$origin = "$origin" -replace '^(https://github\.com/|git@github\.com:)', '' -replace '\.git$', ''
+if ($origin -match '^[^/\s]+/[^/\s]+$') { Set-CrewSetting "CREW_RELEASE_REPO" $origin }
 if ($Hub -ne "") { Set-CrewSetting "CREW_HUB" $Hub }
 if ($Token -ne "") { Set-CrewSetting "CREW_TOKEN" $Token }
 if ($Roots -ne "") { Set-CrewSetting "CREW_RUNNER_ROOTS" $Roots }

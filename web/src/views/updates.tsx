@@ -96,7 +96,7 @@ export function Updates() {
 
             <div>
                 <div class="dim xs" style="margin-bottom:4px">
-                    Releases{h.releasesAt ? ` · read ${ago(h.releasesAt, now.value)} ago` : ''}
+                    Releases{h.releasesRepo ? ` of ${h.releasesRepo}` : ''}{h.releasesAt ? ` · read ${ago(h.releasesAt, now.value)} ago` : ''}
                     {h.releasesNote ? ` · ${h.releasesNote}` : ''}
                 </div>
                 {h.releases.length === 0 ? (

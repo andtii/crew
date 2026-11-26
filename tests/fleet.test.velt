@@ -114,6 +114,29 @@ export function test_runner_restart_loses_sessions_and_say_resumes() {
   const c = takeCommands(st, "mac");
   assertEq(c[0].kind, "start");
   assertEq(c[0].resume, "cid-1");
+  // It hears that its background jobs and monitors went with the process (crew#48 A9).
+  assert(c[0].text.startsWith("[crew] Your session ended (the runner restarted) and crew resumed it"));
+  assert(c[0].text.includes("crew watch included, are gone"));
+  assert(c[0].text.endsWith("carry on"));
+}
+
+// A resume handed out just before the hub went down is started again with what it was told last
+// and the note, not with the brief its conversation began with.
+export function test_lost_resume_is_repaired_with_the_last_message() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0);
+  spawnSession(st, "lead", "mac", null, "", "the old brief", "", "", "", 0);
+  takeCommands(st, "mac");
+  report(st, "mac", "s1", [], "working", "cid-1", -1.0, "", "", 1);
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 2);
+  say(st, "lead", "s1", "go on with #12", 3);
+  takeCommands(st, "mac");
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 4);
+  const c = takeCommands(st, "mac");
+  assertEq(`${c.length}:${c[0].kind}:${c[0].resume}`, "1:start:cid-1");
+  assert(c[0].text.startsWith("[crew] Your session ended (its runner restarted)"));
+  assert(c[0].text.endsWith("go on with #12"));
+  assert(!c[0].text.includes("the old brief"));
 }
 
 // A state written before profiles existed still loads.

@@ -21,7 +21,7 @@ import { timeout } from "velt/task";
 import { randomBytes } from "velt/crypto";
 import { hexEncode } from "velt/encoding";
 import { Store, State, CrewError, UpdateInfo, UpdateRecord, ReleaseInfo, HubSelf, Runner } from "./store";
-import { home } from "./client";
+import { home, setting, rereadSettings } from "./client";
 import { say } from "./log";
 import { VERSION } from "./version";
 import {
@@ -120,7 +120,7 @@ export function runnerUpdateReport(st: Store, name: string, text: string, now: i
   if (r == null) return;
   r.update = text;
   r.updateAt = now;
-  if (text.startsWith("updated") || text.startsWith("failed") || text.startsWith("rolled back") || text.startsWith("can't")) {
+  if (text.startsWith("updated") || text.startsWith("restart") || text.startsWith("failed") || text.startsWith("rolled back") || text.startsWith("can't")) {
     st.emit(now, "update", name, MAINTAINERS, 0, `runner ${name}: ${text}`);
   }
 }
@@ -136,13 +136,14 @@ export type HubInfo = {
   releases: ReleaseInfo[];
   releasesAt: i64;
   releasesNote: string;
+  releasesRepo: string;
 };
 
 export function hubInfo(st: Store): HubInfo {
   return {
     version: st.hubSelf.version, build: st.hubSelf.build, supervised: st.hubSelf.supervised, previous: st.hubSelf.previous,
     dist: st.hubSelf.dist, update: st.s.update ?? null, updates: st.s.updates ?? [], releases: st.s.releases ?? [],
-    releasesAt: st.s.releasesAt ?? 0, releasesNote: st.s.releasesNote ?? "",
+    releasesAt: st.s.releasesAt ?? 0, releasesNote: st.s.releasesNote ?? "", releasesRepo: st.s.releasesRepo ?? "",
   };
 }
 
@@ -202,7 +203,7 @@ export async function readReleases(repo: string): Promise<ReleaseInfo[]> {
 
 // ---- the update itself, outside the lock ----
 
-export type HubCtx = { repo: string; dataPath: string; port: i64; log: string; self: string; dist: string };
+export type HubCtx = { dataPath: string; port: i64; log: string; self: string; dist: string };
 
 function phase(store: shared<Mutex<Store>>, p: string, tag: string, text: string, by: string, ctx: HubCtx): void {
   say(ctx.log, `update: ${text}`);
@@ -327,7 +328,7 @@ export async function updateHub(store: shared<Mutex<Store>>, ctx: HubCtx, tag: s
       // none yet
     }
     mkdirSync(rel, { recursive: true });
-    const dl = await timeout(exec("gh", ["release", "download", tag, "--repo", ctx.repo, "--dir", rel, "--clobber"]), 900000);
+    const dl = await timeout(exec("gh", ["release", "download", tag, "--repo", releaseRepoNow(), "--dir", rel, "--clobber"]), 900000);
     if (!dl.ok) {
       throw new Error(`gh release download: ${dl.stderr.trim().split("\n")[0]}`);
     }
@@ -403,6 +404,51 @@ export async function updateHub(store: shared<Mutex<Store>>, ctx: HubCtx, tag: s
       recordUpdate(s, { at: now, from, to: tag, outcome: "failed", text: e.message, by });
     });
   }
+}
+
+// `crew restart hub`: the supervisor starts the same version again (after ~/.crew/env changed,
+// say). Not through Task Scheduler: stopping the task ends the supervisor and leaves the hub
+// (crew#48).
+export async function restartHub(store: shared<Mutex<Store>>, ctx: HubCtx, by: string): Promise<void> {
+  say(ctx.log, `restart asked by ${by}`);
+  store.with((s) => {
+    s.emit(Date.now() as i64, "update", by, MAINTAINERS, 0, `hub restarting (asked by ${by}): back in a few seconds`);
+    s.dirty = true;
+  });
+  for (let i = 0; i < 20; i++) {
+    await delay(250);
+    const dirty: bool = store.with((s) => s.dirty);
+    if (!dirty) break;
+  }
+  await delay(1000);
+  exit(RESTART_CODE as i32);
+}
+
+// `crew restart runner <name|all> [--force]`: each runner starts again under its supervisor, once
+// it runs no sessions (--force: now, its sessions stopped; crew say resumes each).
+export function queueRunnerRestarts(st: Store, on: string, force: bool, by: string, now: i64): string[] {
+  const out: string[] = [];
+  for (const r of st.runners) {
+    const named = on !== "all" && r.name === on;
+    if (!named && on !== "all") continue;
+    if (on === "all" && (now - r.lastSeen >= RUNNER_LIVE_MS || !(r.supervised ?? false))) continue;
+    if (named && !(r.supervised ?? false)) {
+      throw new CrewError(409, `${r.name} doesn't run under crew supervise, so nothing would start it again: install crew there again once (install.ps1 -RunRunner / install.sh --run-runner)`);
+    }
+    const c = st.s.nextCommand ?? 1;
+    st.s.nextCommand = c + 1;
+    st.commands.push({ n: c, runner: r.name, session: "", kind: "restart", text: "", dir: "", mode: force ? "force" : "", model: "", resume: "", profile: "", agent: "", by });
+    r.update = `asked to restart${force ? " (now)" : " (once it runs no sessions)"}`;
+    r.updateAt = now;
+    out.push(r.name);
+  }
+  if (on !== "all" && out.length === 0) {
+    throw new CrewError(404, `no runner ${on}`);
+  }
+  if (out.length > 0) {
+    st.emit(now, "update", by, MAINTAINERS, 0, `restart asked for ${out.join(", ")}${force ? " (now, stopping their sessions)" : " (each once it runs no sessions)"}`);
+  }
+  return out;
 }
 
 // Back to the version before (what the last update replaced): staged like an update, and on trial
@@ -496,12 +542,30 @@ export async function probation(store: shared<Mutex<Store>>, ctx: HubCtx): Promi
   });
 }
 
+// Where crew's own releases are: CREW_RELEASE_REPO, read from ~/.crew/env each time (it may
+// have been added since the hub started). Never `crew hub --repo`: that is the project the crew
+// works on, whose releases are not crew builds (crew#48).
+export function releaseRepoNow(): string {
+  rereadSettings();
+  return setting("CREW_RELEASE_REPO");
+}
+
 // Every 6 hours, at start and when asked: the repository's releases.
-export async function releaseLoop(store: shared<Mutex<Store>>, repo: string, logPath: string): Promise<void> {
+export async function releaseLoop(store: shared<Mutex<Store>>, logPath: string): Promise<void> {
   await delay(10000);
   while (true) {
     const now = Date.now() as i64;
     const due: bool = store.with((s) => (s.s.releasesWanted ?? false) || now - (s.s.releasesAt ?? 0) >= 6 * 3600000);
+    const repo = due ? releaseRepoNow() : "";
+    if (due) {
+      store.with((s) => {
+        if ((s.s.releasesRepo ?? "") !== repo) {
+          // Another repository's list says nothing about this one.
+          s.s.releases = [];
+          s.s.releasesRepo = repo.split("").join("");
+        }
+      });
+    }
     if (due && repo !== "") {
       let note = "";
       let rels: ReleaseInfo[] = [];
@@ -523,7 +587,7 @@ export async function releaseLoop(store: shared<Mutex<Store>>, repo: string, log
     } else if (due) {
       store.with((s) => {
         s.s.releasesWanted = false;
-        s.s.releasesNote = "no repository: CREW_RELEASE_REPO=owner/name in ~/.crew/env, or crew hub --repo owner/name";
+        s.s.releasesNote = "no repository: CREW_RELEASE_REPO=owner/name (where crew's releases are) in ~/.crew/env on the hub, then crew update check";
         s.s.releasesAt = Date.now() as i64;
       });
     }

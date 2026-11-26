@@ -16,6 +16,7 @@ import { say } from "./log";
 import { LineIn } from "./fleet";
 import { claudeArgs, userFrame, interruptFrame, modelFrame, parseFrame, splitLines, resolveClaude, usageArgs, usageRequestFrame, parseUsageAnswer, UsageAnswer } from "./claude";
 import { VERSION } from "./version";
+import { remember, forget, endLeftovers } from "./leftovers";
 import { exit } from "velt/process";
 import { RESTART_CODE, HEALTHY_AFTER_MS, versionDirOf, supervised, onTrial, markGood, readRole, writeRole, fetchFromHub, stage, exeIn, versionOf, validName } from "./update";
 
@@ -70,6 +71,31 @@ async function updateRunner(o: RunnerOptions, c: Command, hub: string, procs: Pr
   } catch (e) {
     await runnerSays(o, `failed to update to ${to}, nothing changed: ${e.message}`);
   }
+}
+
+// `crew restart runner`: the supervisor starts this runner again, same version. Its sessions
+// end first (with --force; else there are none): crew say resumes each.
+async function restartRunner(o: RunnerOptions, procs: Procs): Promise<void> {
+  if (!supervised("runner")) {
+    await runnerSays(o, "can't restart: this runner doesn't run under crew supervise; install crew here again once (install.ps1 -RunRunner / install.sh --run-runner)");
+    return;
+  }
+  const kids: ChildProcess[] = procs.with((m) => {
+    const out: ChildProcess[] = [];
+    for (const ch of m.values()) {
+      out.push(ch);
+    }
+    return out;
+  });
+  for (const ch of kids) {
+    try {
+      await killTree(ch, "SIGTERM");
+    } catch (e) {
+      // gone already
+    }
+  }
+  await runnerSays(o, `restarting${kids.length > 0 ? `; ${kids.length} session(s) stopped (crew say resumes them)` : ""}`);
+  exit(RESTART_CODE as i32);
 }
 
 // The machine's profiles are read again on every poll, so `crew profile add` on this machine, or a
@@ -280,6 +306,7 @@ async function pump(me: string, log: string, id: string, child: ChildProcess, pr
   procs.with((m) => {
     m.delete(id);
   });
+  forget(me, id);
   try {
     child.close();
   } catch (e) {
@@ -336,6 +363,10 @@ async function reaper(child: ChildProcess): Promise<void> {
   }
 }
 
+// Sessions on Windows run with MSYS path conversion off (see start): Git Bash passes "/c/..." to
+// native programs as typed, and they can't use it (crew#48).
+export const MSYS_NOTE = "Your shell is Git Bash with MSYS_NO_PATHCONV=1 and MSYS2_ARG_CONV_EXCL=*: it does not turn /c/... paths into C:/... for native programs (git -C /c/x fails with \"cannot change to\"). Give native programs Windows paths (C:/Dev/x), or run `cygpath -w <path>` first.\n\n";
+
 function intro(c: Command, runnerName: string): string {
   return `[crew] crew started you on ${runnerName} for ${c.by}. Your crew name is ${c.agent}: every crew command in your shell acts as you. ${c.by} reads your replies, so end each turn with a short report of what you did and found (with PR and issue numbers). \`crew help\` lists how to delegate to and message other sessions.\n\nWhen you need a person to decide something, don't ask in your reply and stop: run \`crew ask "<question>" "<option>: <why>" "<option>: <why>" ... --recommend <n>\` (add \`--decide-after 8h\` when your recommendation may be taken if nobody answers). It goes first to the session that started you, which answers or passes it to a person on the dashboard, maybe hours later; carry on with work that doesn't depend on it, and the answer arrives on your watch as ANSWER q<n>. REMIND lines on your watch list your loose ends (crew todo shows them; crew todo done <key> "<why>" for one you handled otherwise); check crew todo after a long task. On GitHub, end every comment and review you post with <!-- crew --> on its own line: that is how crew tells your replies from people's. A QUESTION on your watch from a session you started is yours to decide first: answer what you can (\`crew answer <id> <n|text>\`), and pass on what needs the person, with what you know (\`crew escalate <id> "<note>"\`).\n\n`;
 }
@@ -372,7 +403,7 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, no
   }
   // crew's intro and the memories go into the system prompt (every start, also a resume: the
   // memories may have changed); the first message is exactly what was asked.
-  const system = `${intro(c, o.name)}${c.system ?? ""}`.trim();
+  const system = `${intro(c, o.name)}${platform() === "win32" ? MSYS_NOTE : ""}${c.system ?? ""}`.trim();
   for (const a of claudeArgs(c.mode, c.model, c.resume, system)) {
     args.push(a);
   }
@@ -422,6 +453,7 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, no
   procs.with((m) => {
     m.set(c.session, ch);
   });
+  remember(o.name, c.session, ch.pid as i64, c.agent);
   tell(o.log, `crew runner ${o.name}: ${c.session} started ${c.resume !== "" ? `(resuming ${c.resume}) ` : ""}in ${dir} as ${c.agent}, mode ${c.mode}, profile ${profile.name}`);
   const tail = shared(new Mutex<string[]>([]));
   spawn(pumpErr(ch, tail.clone()));
@@ -652,7 +684,15 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
   const startedAt = Date.now() as i64;
   let trialDone = !onTrial("runner", o.self);
   let rollbackTold = false;
+  // Before joining: the hub sees the sessions a runner before this one left running as gone, and
+  // a resume then starts the only copy.
+  const leftovers = await endLeftovers(o.name, (m: string): void => {
+    tell(o.log, `crew runner ${o.name}: ${m}`);
+  });
   spawn(machineLoop(o, procs.clone()));
+  if (leftovers.length > 0) {
+    spawn(runnerSays(o, `ended ${leftovers.length} session(s) the runner before this one left running (${leftovers.join(", ")}): crew say resumes each, once`));
+  }
   tell(o.log, `crew runner ${o.name}: sessions may start in ${o.roots.join(", ")}${o.bypass ? " (bypassPermissions allowed)" : ""}`);
   while (true) {
     try {
@@ -693,7 +733,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
       failures = 0;
       for (const c of cmds) {
         tell(o.log, `crew runner ${o.name}: ${c.session} ${c.kind}`);
-        if (c.kind === "update") {
+        if (c.kind === "update" || c.kind === "restart") {
           pending = c;
           waitingSaid = "";
           continue;
@@ -721,9 +761,13 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
         const busy: i64 = procs.with((m) => m.size as i64);
         if (busy === 0 || p.mode === "force") {
           pending = null;
-          await updateRunner(o, p, hub, procs.clone());
+          if (p.kind === "restart") {
+            await restartRunner(o, procs.clone());
+          } else {
+            await updateRunner(o, p, hub, procs.clone());
+          }
         } else {
-          const said = `waiting for ${busy} session(s) to end before updating to ${p.text}`;
+          const said = `waiting for ${busy} session(s) to end before ${p.kind === "restart" ? "restarting" : `updating to ${p.text}`}`;
           if (said !== waitingSaid) {
             waitingSaid = said;
             await runnerSays(o, said);

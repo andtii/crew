@@ -317,6 +317,7 @@ export type State = {
   releases?: ReleaseInfo[]; // the repository's releases, newest first
   releasesAt?: i64; // when they were last read
   releasesNote?: string; // why the last read failed ("" = fine)
+  releasesRepo?: string; // the repository they were read from (CREW_RELEASE_REPO)
   releasesWanted?: bool; // crew update check / the dashboard asked for a read now
 };
 

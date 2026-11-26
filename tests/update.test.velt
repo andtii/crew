@@ -1,7 +1,7 @@
 import { writeFileSync, mkdirSync } from "velt/fs";
 import { tmpdir } from "velt/os";
-import { parseSums, checkSum, sha256File, versionDirOf, validName, startTrial, afterTrialExit, versionOf, RoleState } from "../src/update";
-import { pickRelease, queueRunnerUpdates, runnerUpdateReport, parseReleases, setUpdate, updateBusy } from "../src/hubupdate";
+import { parseSums, checkSum, sha256File, versionDirOf, validName, startTrial, afterTrialExit, versionOf, RoleState, otherAlive, ALIVE_FOR_MS } from "../src/update";
+import { pickRelease, queueRunnerUpdates, runnerUpdateReport, parseReleases, setUpdate, updateBusy, queueRunnerRestarts } from "../src/hubupdate";
 import { emptyState, Store, OPERATOR } from "../src/store";
 import { runnerJoin, takeCommands } from "../src/fleet";
 import { conditions } from "../src/alerts";
@@ -117,4 +117,30 @@ export function test_rollback_alert() {
   assertEq(conditions(st, 25 * 60 * MIN).filter((c) => c.key.startsWith("update:")).length, 0);
   setUpdate(st, "done", "v0.3.2", "kept", OPERATOR, 2 * MIN);
   assertEq(conditions(st, 3 * MIN).filter((c) => c.key.startsWith("update:")).length, 0);
+}
+
+// A second supervisor of a role leaves while the first one's mark is fresh (crew#48 A4); its own
+// mark, an old one, or a broken file don't stop it.
+export function test_other_supervisor_alive() {
+  assertEq(otherAlive("abc 1000", "def", 6000), 5000);
+  assertEq(otherAlive("abc 1000", "abc", 6000), -1);
+  assertEq(otherAlive("abc 1000", "def", 1000 + ALIVE_FOR_MS), -1);
+  assertEq(otherAlive("", "def", 6000), -1);
+  assertEq(otherAlive("abc soon", "def", 6000), -1);
+}
+
+// crew restart runner: supervised live runners only; one named that isn't says why (crew#48 A4).
+export function test_runner_restarts() {
+  const st = hub(true);
+  runnerJoin(st, "pc", "h", "win32", [], true, [], 0);
+  runnerJoin(st, "old", "o", "linux", [], true, [], 0);
+  st.runners[0].version = "0.3.3";
+  st.runners[0].supervised = true;
+  assertEq(queueRunnerRestarts(st, "all", false, OPERATOR, MIN).join(","), "pc");
+  const c = takeCommands(st, "pc")[0];
+  assertEq(`${c.kind}|${c.mode}`, "restart|");
+  assertThrows(() => queueRunnerRestarts(st, "old", false, OPERATOR, MIN));
+  assertThrows(() => queueRunnerRestarts(st, "nobody", false, OPERATOR, MIN));
+  assertEq(queueRunnerRestarts(st, "pc", true, OPERATOR, MIN).join(","), "pc");
+  assertEq(takeCommands(st, "pc")[0].mode, "force");
 }
