@@ -290,22 +290,34 @@ export function writeSeq(name: string, seq: i64): void {
 // `crew watch` writes the time to watch-<name> before every long poll, and "ended <time>" when it
 // stops by itself, so the Stop hook can tell a running watch from one that has stopped.
 
-export type WatchBeat = { running: bool; at: i64 };
+// A running watch also writes its own token ("<time> <token>"): a watch that finds another one's
+// token there knows a newer watch of the same session has started, and gives way to it (crew#48).
+export type WatchBeat = { running: bool; at: i64; token?: string };
+
+export function parseWatch(t: string): WatchBeat | null {
+  const ended = t.startsWith("ended ");
+  const parts = (ended ? t.slice(6) : t).trim().split(" ");
+  const at = (parseInt(parts[0], 10) || 0) as i64;
+  // Empty or garbled (caught mid-write): no answer, rather than "stopped long ago".
+  return at > 0 ? { running: !ended, at, token: parts.length > 1 ? parts[1] : "" } : null;
+}
+
+// The time of a watch line, in UTC: a coordinator has no other cheap clock, and after a context
+// compaction it guesses (crew#48).
+export function clock(ms: i64): string {
+  return `${new Date(ms as f64).toISOString().slice(0, 16).replace("T", " ")}Z`;
+}
 
 export function readWatch(name: string): WatchBeat | null {
   const p = `${home()}/watch-${name}`;
   if (!existsSync(p)) {
     return null;
   }
-  const t = readFileSync(p).trim();
-  const ended = t.startsWith("ended ");
-  const at = (parseInt(ended ? t.slice(6) : t, 10) || 0) as i64;
-  // Empty or garbled (caught mid-write): no answer, rather than "stopped long ago".
-  return at > 0 ? { running: !ended, at } : null;
+  return parseWatch(readFileSync(p).trim());
 }
 
-export function writeWatch(name: string, running: bool, at: i64): void {
-  writeFileSync(`${ensureHome()}/watch-${name}`, running ? `${at}` : `ended ${at}`);
+export function writeWatch(name: string, running: bool, at: i64, token: string = ""): void {
+  writeFileSync(`${ensureHome()}/watch-${name}`, running ? `${at}${token !== "" ? ` ${token}` : ""}` : `ended ${at}`);
 }
 
 export function forgetWatch(name: string): void {

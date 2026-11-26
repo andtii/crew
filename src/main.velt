@@ -22,7 +22,7 @@ import { HttpServer } from "http-server";
 import { sessionStart, sessionEnd, sessionStop } from "./session";
 import { Agent, Task, Event, seen } from "./store";
 import {
-  UsageError, call, hubUrl, profileName, whoAmI, tagsSetting, derivedName, defaultName, rememberName, forgetName, readSeq, writeSeq, home, writeWatch, forgetWatch,
+  UsageError, call, hubUrl, profileName, whoAmI, tagsSetting, derivedName, defaultName, rememberName, forgetName, readSeq, writeSeq, home, writeWatch, readWatch, forgetWatch, clock,
 } from "./client";
 import { cwd } from "velt/process";
 import { setting } from "./client";
@@ -1551,9 +1551,18 @@ async function run(argv: string[]): Promise<void> {
       let since = readSeq(me);
       let failures = 0;
       const held: string[] = [];
+      // One watch per session: a newer one (started after a hub restart, or twice by mistake)
+      // replaces this one, so no event arrives twice (crew#48).
+      const token = `${Date.now() as i64}-${Math.floor(Math.random() * 1000000.0)}`;
       while ((Date.now() as i64) < until) {
+        const other = readWatch(me);
+        const theirs = other != null && other.running ? other.token ?? "" : "";
+        if (theirs !== "" && theirs !== token && theirs > token) {
+          console.log(`WATCH REPLACED at ${clock(Date.now() as i64)}: a newer crew watch of ${me} runs now and carries the events; this one stops. Don't start another for it.`);
+          return;
+        }
         // The Stop hook reads this to tell a running watch from one that has stopped.
-        writeWatch(me, true, Date.now() as i64);
+        writeWatch(me, true, Date.now() as i64, token);
         try {
           const p = await poll(me, since, 25);
           failures = 0;
@@ -1563,13 +1572,13 @@ async function run(argv: string[]): Promise<void> {
           const loud = s.events.filter((e) => !(e.quiet ?? false));
           for (const e of s.events) {
             if (e.quiet ?? false) {
-              held.push(eventLine(e));
+              held.push(`${eventLine(e)}  [${clock(e.at)}]`);
             }
           }
           if (loud.length > 0) {
             for (const l of held) console.log(l);
             held.length = 0;
-            for (const e of loud) console.log(eventLine(e));
+            for (const e of loud) console.log(`${eventLine(e)}  [${clock(e.at)}]`);
           }
           if (s.since !== since) {
             since = s.since;
@@ -1577,7 +1586,7 @@ async function run(argv: string[]): Promise<void> {
           }
         } catch (e) {
           failures++;
-          if (failures === 1) console.log(`HUB DOWN: ${e.message} (retrying)`);
+          if (failures === 1) console.log(`HUB DOWN at ${clock(Date.now() as i64)}: ${e.message} (retrying)`);
           await delay(5000);
         }
       }
@@ -1585,7 +1594,7 @@ async function run(argv: string[]): Promise<void> {
       // line reaches Claude as an event, which is what gets the watch started again.
       writeWatch(me, false, Date.now() as i64);
       for (const l of held) console.log(l);
-      console.log(`WATCH ENDED after ${minutes} minute${minutes === 1 ? "" : "s"}: start \`crew watch\` again with the Monitor tool (timeout_ms 1800000) to keep hearing the crew.`);
+      console.log(`WATCH ENDED at ${clock(Date.now() as i64)} after ${minutes} minute${minutes === 1 ? "" : "s"}: start \`crew watch\` again with the Monitor tool (timeout_ms 1800000) to keep hearing the crew.`);
       return;
     }
     default:

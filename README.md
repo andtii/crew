@@ -79,7 +79,12 @@ pwsh -File install.ps1 -Tags windows,maintainer,github [-Hub <hub-host>:4747] [-
   command for 30 minutes at most, so `crew watch` ends after 29 with a `WATCH ENDED` line and has
   to be started again. If this session's watch has stopped (it ended, or was killed), the hook
   sends Claude back once to start it again. A session that never ran a watch isn't asked to, and
-  the dashboard shows a stopped watch as "watch stopped" rather than gone.
+  the dashboard shows a stopped watch as "watch stopped" rather than gone. One watch runs per
+  session: a newer one (say after a hub restart the old one survived) makes the old one stop with
+  `WATCH REPLACED`, so no event arrives twice. Watch lines end with their time in UTC.
+- A session crew started that sits idle doesn't read its watch until it gets a turn: an answer to
+  its question (`crew answer`, or decided when nobody answered) or a message sent to it by name
+  gives it one, as `crew say` does. Broadcasts don't.
 
 Sessions started before the install need nothing either: every `crew` command finds its session
 from `CLAUDE_CODE_SESSION_ID`, which Claude Code sets in its shells, and registers it on first use.

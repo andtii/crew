@@ -287,10 +287,15 @@ export function ledgerEvent(st: Store, event: string, body: string, now: i64, se
 // ---- marks ----
 
 export function markPr(st: Store, who: string, n: i64, text: string, now: i64): PrState {
-  const e = find(st, n);
-  if (e == null) {
-    throw new Error(`#${n} is not an open PR the hub knows (crew prs lists them; crew prs --sync reads them from GitHub)`);
+  if (n <= 0) {
+    throw new Error("which PR? crew pr mark <number> <text>");
   }
+  // A PR newer than the last sync: marked anyway, and the hub reads the PRs from GitHub now (a
+  // sync drops it again if it isn't open) (crew#48).
+  if (find(st, n) == null) {
+    st.s.prsSyncWanted = true;
+  }
+  const e = entry(st, n, now);
   e.mark = text.trim();
   e.markBy = e.mark !== "" ? who : "";
   e.markAt = now;
