@@ -117,3 +117,16 @@ export function test_a_message_ends_winding_down() {
   sayTo(st, "lead", a.id, "carry on with #12, don't hand over", 4000);
   assertEq(st.sessions[0].relievedAt ?? 0, 0);
 }
+
+// The two titles from the live hub (s27, s42), with their predecessor gone and the brief's first
+// line trimmed out of the transcript.
+export function test_live_header_titles() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 0);
+  const a = spawnSession(st, "lead", "pc", null, "", "x", "", "", "#8 28s ago: andii-alien01-s4 (s4) -> mac-s26 (s26 on mac/claude2) tasks #258...", 0);
+  a.lines = [];
+  spawnSession(st, "lead", "pc", null, "", "y", "", "", "continues s41: #19 7s ago: mac-s39 (s39) -> andii-alien01-s40 (s40 on andii-alien01/claude3)...", 0);
+  assertEq(fixTitles(st), 2);
+  assertEq(st.sessions[0].title, "continues s4");
+  assertEq(st.sessions[1].title, "continues s41");
+}
