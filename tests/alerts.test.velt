@@ -1,7 +1,7 @@
 import { emptyState, Store, ProfileInfo, MachineStats } from "../src/store";
 import { runnerJoin, spawnSession, report, takeCommands, stop } from "../src/fleet";
 import { evaluate, worthPushing, ack, render } from "../src/alerts";
-import { meminfo, cpuTicks, dfBytes, treeRss, roomFor } from "../src/machine";
+import { meminfo, cpuTicks, dfBytes, treeRss, roomFor, topBusy } from "../src/machine";
 
 const GB: i64 = 1073741824;
 
@@ -33,6 +33,18 @@ export function test_room() {
   assertEq(roomFor(m, 2, 3), 1);
   assertEq(roomFor(machine(0, 32 * GB, 2 * GB, 1.0, 2), 2, 0), 0);
   assertEq(roomFor(machine(0, 32 * GB, 30 * GB, 7.8, 0), 0, 0), 0);
+  // Measured CPU wins over the load average: load 14 on 8 cores is not "full" when the CPU is
+  // 50% busy (4 cores free: room for 8).
+  const busy = machine(0, 32 * GB, 30 * GB, 14.0, 0);
+  busy.cpu = 0.5;
+  assertEq(roomFor(busy, 0, 0), 8);
+}
+
+// macOS: how busy the CPU is, from top's second sample.
+export function test_top_busy() {
+  const out = "Processes: 712 total\nCPU usage: 3.1% user, 5.2% sys, 91.70% idle \nProcesses: 712 total\nCPU usage: 62.42% user, 15.80% sys, 21.77% idle \n";
+  assert(Math.abs(topBusy(out) - 0.7823) < 0.0001);
+  assertEq(topBusy("nothing here"), -1.0);
 }
 
 export function test_alerts_dedupe_sustain_worse_resolve() {

@@ -162,7 +162,9 @@ function RunnerBox(r: Runner) {
     const up = now.value - r.lastSeen < 90000;
     const m = r.machine;
     const stale = m ? now.value - m.at > 120000 : false;
-    const cpu = m ? (m.load1 >= 0 ? m.load1 / Math.max(1, m.cores) : m.cpu) : -1;
+    // Measured CPU (top, /proc/stat, Windows' own), not the load average, which also counts what
+    // waits for a core and so reads 100% whenever more runs than there are cores.
+    const cpu = m ? (m.cpu >= 0 ? m.cpu : m.load1 >= 0 ? m.load1 / Math.max(1, m.cores) : -1) : -1;
     return (
         <div key={r.name} class="box">
             <div class="row-gap wrap">
