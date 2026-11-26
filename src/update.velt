@@ -20,7 +20,7 @@ import { exit } from "velt/process";
 import { platform, arch } from "velt/os";
 import { delay } from "velt/time";
 import { timeout } from "velt/task";
-import { sha256 } from "velt/crypto";
+import { sha256, randomBytes } from "velt/crypto";
 import { hexEncode } from "velt/encoding";
 import { home, hubUrl } from "./client";
 import { say } from "./log";
@@ -335,32 +335,81 @@ export function startTrial(rs: RoleState, now: i64): RoleState {
 
 // A child left from a supervisor that was killed (Task Scheduler's Stop ends the supervisor, not
 // what it started): a second hub could not listen, a second runner would run sessions twice.
-async function killStale(role: string, tell: (m: string) => void): Promise<void> {
+// The hub or runner the last supervisor started, still running: its pid, else -1.
+async function runningChild(role: string): Promise<i64> {
   const f = pidFile(role);
   if (!existsSync(f)) {
-    return;
+    return -1;
   }
   const pid = parseInt(readFileSync(f).trim(), 10);
   if (isNaN(pid) || pid <= 0) {
-    return;
+    return -1;
   }
   try {
     if (platform() === "win32") {
       const r = await exec("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"]);
-      if (r.ok && r.stdout.toLowerCase().includes("\"crew.exe\"")) {
-        await exec("taskkill", ["/PID", `${pid}`, "/T", "/F"]);
-        tell(`ended pid ${pid}, a ${role} left from before`);
-      }
-    } else {
-      const r = await exec("ps", ["-p", `${pid}`, "-o", "command="]);
-      if (r.ok && r.stdout.includes("crew") && r.stdout.includes(` ${role}`)) {
-        await exec("kill", [`${pid}`]);
-        tell(`ended pid ${pid}, a ${role} left from before`);
-        await delay(2000);
-      }
+      return r.ok && r.stdout.toLowerCase().includes("\"crew.exe\"") ? (pid as i64) : -1;
     }
+    const r = await exec("ps", ["-p", `${pid}`, "-o", "command="]);
+    return r.ok && r.stdout.includes("crew") && r.stdout.includes(` ${role}`) ? (pid as i64) : -1;
   } catch (e) {
-    // can't look: carry on
+    return -1; // can't look
+  }
+}
+
+async function killStale(role: string, tell: (m: string) => void): Promise<void> {
+  const pid = await runningChild(role);
+  if (pid < 0) {
+    return;
+  }
+  try {
+    if (platform() === "win32") {
+      await exec("taskkill", ["/PID", `${pid}`, "/T", "/F"]);
+    } else {
+      await exec("kill", [`${pid}`]);
+      await delay(2000);
+    }
+    tell(`ended pid ${pid}, a ${role} left from before`);
+  } catch (e) {
+    // can't: carry on
+  }
+}
+
+// One supervisor per role: two would each start a hub (one can't listen) or a runner (every
+// session twice). A supervisor writes ~/.crew/supervise-<role>.alive (its token and the time)
+// every few seconds; one that starts while another's is fresh and that one's hub or runner still
+// runs leaves at once (crew#48). The service starts it again (every minute on Windows), so it
+// takes over soon after the other ends. A service manager that stops the old one ends its child
+// too (launchd, systemd), and the installers end both: the new one then starts at once.
+export const ALIVE_EVERY_MS: i64 = 5000;
+export const ALIVE_FOR_MS: i64 = 20000;
+
+function aliveFile(role: string): string {
+  return `${home()}/supervise-${role}.alive`;
+}
+
+// Another supervisor's mark, still fresh: its age in ms, else -1.
+export function otherAlive(text: string, token: string, now: i64): i64 {
+  const parts = text.trim().split(" ");
+  if (parts.length < 2 || parts[0] === token) {
+    return -1;
+  }
+  const at = parseInt(parts[1], 10);
+  if (isNaN(at)) {
+    return -1;
+  }
+  const age = now - (at as i64);
+  return age >= 0 && age < ALIVE_FOR_MS ? age : -1;
+}
+
+async function stayAlive(role: string, token: string): Promise<void> {
+  while (true) {
+    try {
+      writeFileSync(aliveFile(role), `${token} ${Date.now() as i64}`);
+    } catch (e) {
+      // the next one
+    }
+    await delay(ALIVE_EVERY_MS);
   }
 }
 
@@ -381,6 +430,20 @@ export async function supervise(argv: string[]): Promise<void> {
     }
   };
   mkdirSync(home(), { recursive: true });
+  const token = hexEncode(randomBytes(8));
+  try {
+    if (existsSync(aliveFile(role))) {
+      const age = otherAlive(readFileSync(aliveFile(role)), token, Date.now() as i64);
+      if (age >= 0 && (await runningChild(role)) >= 0) {
+        tell(`another supervisor of the ${role} is running (alive ${age / 1000} s ago): leaving it to that one`);
+        exit(0);
+        return;
+      }
+    }
+  } catch (e) {
+    // can't tell: go on
+  }
+  spawn(stayAlive(role, token));
   await killStale(role, tell);
   let fastFails: i64 = 0;
   while (true) {

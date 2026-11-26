@@ -73,6 +73,31 @@ async function updateRunner(o: RunnerOptions, c: Command, hub: string, procs: Pr
   }
 }
 
+// `crew restart runner`: the supervisor starts this runner again, same version. Its sessions
+// end first (with --force; else there are none): crew say resumes each.
+async function restartRunner(o: RunnerOptions, procs: Procs): Promise<void> {
+  if (!supervised("runner")) {
+    await runnerSays(o, "can't restart: this runner doesn't run under crew supervise; install crew here again once (install.ps1 -RunRunner / install.sh --run-runner)");
+    return;
+  }
+  const kids: ChildProcess[] = procs.with((m) => {
+    const out: ChildProcess[] = [];
+    for (const ch of m.values()) {
+      out.push(ch);
+    }
+    return out;
+  });
+  for (const ch of kids) {
+    try {
+      await killTree(ch, "SIGTERM");
+    } catch (e) {
+      // gone already
+    }
+  }
+  await runnerSays(o, `restarting${kids.length > 0 ? `; ${kids.length} session(s) stopped (crew say resumes them)` : ""}`);
+  exit(RESTART_CODE as i32);
+}
+
 // The machine's profiles are read again on every poll, so `crew profile add` on this machine, or a
 // /login, reaches the crew without restarting the runner.
 export type RunnerOptions = {
@@ -708,7 +733,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
       failures = 0;
       for (const c of cmds) {
         tell(o.log, `crew runner ${o.name}: ${c.session} ${c.kind}`);
-        if (c.kind === "update") {
+        if (c.kind === "update" || c.kind === "restart") {
           pending = c;
           waitingSaid = "";
           continue;
@@ -736,9 +761,13 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
         const busy: i64 = procs.with((m) => m.size as i64);
         if (busy === 0 || p.mode === "force") {
           pending = null;
-          await updateRunner(o, p, hub, procs.clone());
+          if (p.kind === "restart") {
+            await restartRunner(o, procs.clone());
+          } else {
+            await updateRunner(o, p, hub, procs.clone());
+          }
         } else {
-          const said = `waiting for ${busy} session(s) to end before updating to ${p.text}`;
+          const said = `waiting for ${busy} session(s) to end before ${p.kind === "restart" ? "restarting" : `updating to ${p.text}`}`;
           if (said !== waitingSaid) {
             waitingSaid = said;
             await runnerSays(o, said);

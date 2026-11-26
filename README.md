@@ -416,8 +416,10 @@ bad build:
    match the version, builds every platform and publishes the binaries, the dashboard and
    `SHA256SUMS`.
 2. **The hub.** *Check for releases* (the hub also looks every 6 hours through `gh`, which works
-   for private repositories; the repository is `CREW_RELEASE_REPO`, else `--repo`), then *Install
-   on the hub*. The hub:
+   for private repositories; the repository is `CREW_RELEASE_REPO` in the hub's `~/.crew/env`,
+   which both install scripts set to the checkout's GitHub origin, never `--repo`, the project the
+   crew works on; `crew update check` reads `~/.crew/env` and `~/.crew/dist` again and says which
+   repository it reads), then *Install on the hub*. The hub:
    - downloads the release into `~/.crew/releases/<tag>` and checks every file against `SHA256SUMS`;
    - runs the new build (`crew version`), then runs it as a hub on a spare port (port + 100), cut off
      from everything (its own home, no tunnel, alerts, discovery or GitHub), over a copy of the
@@ -445,7 +447,16 @@ so a bad release can't break the part that undoes it. **Once per machine**, befo
 this, run the install script again (`install.ps1 -RunHub`/`-RunRunner` with your usual options,
 or `install.sh --run-hub`/`--run-runner`) so the hub and runners run under it. Until then they
 show as *not supervised* and the dashboard won't update them. Running the install script again
-later always goes back to the build from your checkout.
+later always goes back to the build from your checkout. On Windows that install needs an elevated
+PowerShell (it registers scheduled tasks): run without one, it asks Windows for it (UAC) before
+building; a session with no desktop (under a service) gets the command to run on the desktop
+instead. Updates after that need neither elevation nor the password.
+
+One supervisor runs per role: a second one (a task started twice) leaves while the first one's
+hub or runner runs. A runner that starts ends the sessions the runner before it left running (a
+killed runner can't end them, and on Windows nothing does), so a resume never runs a session
+twice; each session it ended is *lost* and `crew say` resumes it, once, told that its monitors are
+gone. A hub that starts ends the `cloudflared` the hub before it left.
 
 ```
 crew update                       what runs where, the releases, how the last update went
@@ -453,6 +464,9 @@ crew update hub [tag]             the same as Install on the hub (latest by defa
 crew update rollback              back to the version before
 crew update runners [name|all] [--force]
 crew update self                  this machine's CLI from the hub
+crew restart hub                  the hub starts again under its supervisor, same version
+crew restart runner [name|all] [--force]
+                                  the same for runners, once they run no sessions (--force: now)
 ```
 
 ## Housekeeping

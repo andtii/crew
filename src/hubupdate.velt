@@ -120,7 +120,7 @@ export function runnerUpdateReport(st: Store, name: string, text: string, now: i
   if (r == null) return;
   r.update = text;
   r.updateAt = now;
-  if (text.startsWith("updated") || text.startsWith("failed") || text.startsWith("rolled back") || text.startsWith("can't")) {
+  if (text.startsWith("updated") || text.startsWith("restart") || text.startsWith("failed") || text.startsWith("rolled back") || text.startsWith("can't")) {
     st.emit(now, "update", name, MAINTAINERS, 0, `runner ${name}: ${text}`);
   }
 }
@@ -404,6 +404,51 @@ export async function updateHub(store: shared<Mutex<Store>>, ctx: HubCtx, tag: s
       recordUpdate(s, { at: now, from, to: tag, outcome: "failed", text: e.message, by });
     });
   }
+}
+
+// `crew restart hub`: the supervisor starts the same version again (after ~/.crew/env changed,
+// say). Not through Task Scheduler: stopping the task ends the supervisor and leaves the hub
+// (crew#48).
+export async function restartHub(store: shared<Mutex<Store>>, ctx: HubCtx, by: string): Promise<void> {
+  say(ctx.log, `restart asked by ${by}`);
+  store.with((s) => {
+    s.emit(Date.now() as i64, "update", by, MAINTAINERS, 0, `hub restarting (asked by ${by}): back in a few seconds`);
+    s.dirty = true;
+  });
+  for (let i = 0; i < 20; i++) {
+    await delay(250);
+    const dirty: bool = store.with((s) => s.dirty);
+    if (!dirty) break;
+  }
+  await delay(1000);
+  exit(RESTART_CODE as i32);
+}
+
+// `crew restart runner <name|all> [--force]`: each runner starts again under its supervisor, once
+// it runs no sessions (--force: now, its sessions stopped; crew say resumes each).
+export function queueRunnerRestarts(st: Store, on: string, force: bool, by: string, now: i64): string[] {
+  const out: string[] = [];
+  for (const r of st.runners) {
+    const named = on !== "all" && r.name === on;
+    if (!named && on !== "all") continue;
+    if (on === "all" && (now - r.lastSeen >= RUNNER_LIVE_MS || !(r.supervised ?? false))) continue;
+    if (named && !(r.supervised ?? false)) {
+      throw new CrewError(409, `${r.name} doesn't run under crew supervise, so nothing would start it again: install crew there again once (install.ps1 -RunRunner / install.sh --run-runner)`);
+    }
+    const c = st.s.nextCommand ?? 1;
+    st.s.nextCommand = c + 1;
+    st.commands.push({ n: c, runner: r.name, session: "", kind: "restart", text: "", dir: "", mode: force ? "force" : "", model: "", resume: "", profile: "", agent: "", by });
+    r.update = `asked to restart${force ? " (now)" : " (once it runs no sessions)"}`;
+    r.updateAt = now;
+    out.push(r.name);
+  }
+  if (on !== "all" && out.length === 0) {
+    throw new CrewError(404, `no runner ${on}`);
+  }
+  if (out.length > 0) {
+    st.emit(now, "update", by, MAINTAINERS, 0, `restart asked for ${out.join(", ")}${force ? " (now, stopping their sessions)" : " (each once it runs no sessions)"}`);
+  }
+  return out;
 }
 
 // Back to the version before (what the last update replaced): staged like an update, and on trial

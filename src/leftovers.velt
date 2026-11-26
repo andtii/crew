@@ -99,7 +99,7 @@ export function descendants(ps: string, root: i64): i64[] {
   return order;
 }
 
-async function commandLineOf(pid: i64): Promise<string> {
+export async function commandLineOf(pid: i64): Promise<string> {
   if (platform() === "win32") {
     const q = `(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}").CommandLine`;
     const r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", q]);
@@ -109,7 +109,7 @@ async function commandLineOf(pid: i64): Promise<string> {
   return r.ok ? r.stdout.trim() : "";
 }
 
-async function endTree(pid: i64): Promise<void> {
+export async function endTree(pid: i64): Promise<void> {
   if (platform() === "win32") {
     // The session is alive, so /T still finds what it started (its shells, crew watch, builds).
     await exec("taskkill", ["/T", "/F", "/PID", `${pid}`]);

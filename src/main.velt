@@ -90,6 +90,10 @@ must run under crew supervise, which install.ps1 / install.sh set up):
                                   runners update to what the hub hands out (once they run no sessions;
                                   --force: now, stopping them), on trial the same way
   crew update self                this machine's crew on PATH from the hub (machines with no runner)
+  crew restart hub                the supervisor starts the hub again, same version (~/.crew/env read anew)
+  crew restart runner [name|all] [--force]
+                                  the same for runners, once they run no sessions (--force: now,
+                                  stopping them; crew say resumes each)
   crew supervise hub|runner <its options>   what the service runs: starts, restarts and rolls back
   crew session-start              SessionStart: join as <host>-<dir>-<id>, set CREW_AS, print the guide
   crew session-end                SessionEnd: leave
@@ -268,6 +272,16 @@ function parser(): ArgParser {
     .flag("fresh", {})
     .flag("due", {})
     .flag("sync", {});
+}
+
+// The install that puts a runner under crew supervise, with the folders it serves (the rest:
+// profiles, max sessions, tags, stay in that machine's ~/.crew/env).
+export function installAgain(os: string, roots: string[]): string {
+  const r = roots.join(",");
+  if (os === "win32") {
+    return `pwsh -File install.ps1 -RunRunner${r !== "" ? ` -Roots "${r}"` : ""}  (in an elevated PowerShell)`;
+  }
+  return `./install.sh --run-runner${r !== "" ? ` --roots "${r}"` : ""}`;
 }
 
 function ago(ms: i64): string {
@@ -1232,6 +1246,28 @@ async function run(argv: string[]): Promise<void> {
       }
       return;
     }
+    case "restart": {
+      // crew restart hub | runner [name|all] [--force]: through the supervisor, same version.
+      const what = a.positionals.length > 1 ? a.positionals[1] : "";
+      let me = "operator";
+      try {
+        me = whoAmI(asFlag);
+      } catch (e) {
+        // not a crew session: as the operator
+      }
+      if (what === "hub") {
+        await call({ op: "restart-hub", as: me });
+        console.log("the hub restarts: back in a few seconds (crew watch reconnects by itself)");
+        return;
+      }
+      if (what === "runner" || what === "runners") {
+        const on = a.positionals.length > 2 ? a.positionals[2] : "all";
+        const r = JSON.parse<{ runners: string[]; version: string }>(await call({ op: "restart-runner", as: me, on, force: a.flag("force") }));
+        console.log(r.runners.length === 0 ? "no live runner under crew supervise to restart" : `asked ${r.runners.join(", ")} to restart${a.flag("force") ? " now (their sessions stop; crew say resumes each)" : " once each runs no sessions (--force: now)"}`);
+        return;
+      }
+      throw new UsageError("crew restart hub | runner [name|all] [--force]");
+    }
     case "update": {
       // crew update [check | hub [tag] | rollback | runners [name|all] [--force] | self]
       const sub = a.positionals.length > 1 ? a.positionals[1] : "";
@@ -1288,6 +1324,9 @@ async function run(argv: string[]): Promise<void> {
         const runners = JSON.parse<Runner[]>(await call({ op: "runners", as: me }));
         for (const rn of runners) {
           console.log(`runner ${rn.name}: ${rn.version != null ? `crew ${rn.version} (${(rn.build ?? "") !== "" ? rn.build : "installed"})${(rn.supervised ?? false) ? "" : " [not supervised]"}` : "older than updates"}${(rn.update ?? "") !== "" ? `  ${rn.update}` : ""}`);
+          if (rn.version == null || !(rn.supervised ?? false)) {
+            console.log(`  once, on ${rn.host}, in its crew checkout (ends its sessions; crew say resumes each): ${installAgain(rn.os, rn.roots)}`);
+          }
         }
       } catch (e) {
         console.log(`hub: ${e.message}`);

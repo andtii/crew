@@ -12,7 +12,35 @@ import { spawn as spawnChild, ChildProcess } from "velt/process/child";
 import { delay } from "velt/time";
 import { say } from "./log";
 import { Store } from "./store";
-import { setting } from "./client";
+import { setting, home } from "./client";
+import { commandLineOf, endTree } from "./leftovers";
+import { existsSync, readFileSync, writeFileSync } from "velt/fs";
+
+// The cloudflared this hub runs. A hub that is killed or restarted leaves its cloudflared
+// running (nothing ends a child with its parent on Windows), still connected beside the next
+// one's: the next hub ends it first (crew#48).
+function tunnelPidFile(): string {
+  return `${home()}/tunnel.pid`;
+}
+
+async function endStaleTunnel(logPath: string): Promise<void> {
+  try {
+    if (!existsSync(tunnelPidFile())) {
+      return;
+    }
+    const pid = parseInt(readFileSync(tunnelPidFile()).trim(), 10);
+    if (isNaN(pid) || pid <= 0) {
+      return;
+    }
+    const cmd = await commandLineOf(pid as i64);
+    if (cmd.includes("cloudflared") && cmd.includes("tunnel")) {
+      await endTree(pid as i64);
+      say(logPath, `tunnel: ended cloudflared (pid ${pid}), left from the hub before`);
+    }
+  } catch (e) {
+    // can't look: carry on
+  }
+}
 
 export function tunnelArgs(mode: string, port: number): string[] {
   const url = `http://127.0.0.1:${port}`;
@@ -94,11 +122,17 @@ export async function runTunnel(mode: string, port: number, publicUrl: string, s
   if (mode === "token") {
     env.set("TUNNEL_TOKEN", setting("CREW_TUNNEL_TOKEN"));
   }
+  await endStaleTunnel(logPath);
   let backoff: i64 = 2000;
   while (true) {
     const started = Date.now() as i64;
     try {
       const child = spawnChild(program, tunnelArgs(mode, port), { env, stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+      try {
+        writeFileSync(tunnelPidFile(), `${child.pid}`);
+      } catch (e) {
+        // no file: the next hub can't end this one
+      }
       say(logPath, `tunnel (${mode}): cloudflared started`);
       await readLog(child, store.clone(), logPath, mode === "quick");
       const code = await child.wait();
