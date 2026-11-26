@@ -17,7 +17,8 @@ session from `CLAUDE_CODE_SESSION_ID` (`<host>-<first 4 of the id>`) and registe
    5-minute default cuts the watch short). It prints one line per event and ends after 29 minutes
    with `WATCH ENDED`: start it again then, every time. Nothing is lost while it is down (it picks
    up where it stopped), but you hear nothing either, and the dashboard shows "watch stopped".
-   Don't poll `crew inbox` in a loop.
+   Don't poll `crew inbox` in a loop. One watch per session: starting a new one makes the old one
+   stop with `WATCH REPLACED` (don't restart it). Each line ends with its time in UTC.
 3. `crew who` and `crew tasks` to see where things stand.
 
 Keep `crew status "<what you're doing, with #PR / #issue numbers>"` current: the operator's

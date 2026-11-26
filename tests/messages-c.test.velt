@@ -1,0 +1,83 @@
+import { emptyState, Store, OPERATOR, COORDINATOR } from "../src/store";
+import { runnerJoin, spawnSession, report, takeCommands, wakeIdle, setMemory, say } from "../src/fleet";
+import { ask, answer } from "../src/questions";
+import { markPr, prRows } from "../src/prs";
+import { cloudBrief } from "../src/cloudstart";
+import { parseWatch, clock } from "../src/client";
+
+const MIN: i64 = 60000;
+
+function setUp(): Store {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const c = spawnSession(st, OPERATOR, "mac", null, "", "/maintain", "", "", "coordinator", 0, "", true, "coordinator", [], "", true);
+  report(st, "mac", c.id, [], "working", "c1", -1.0, "", "", 1 * MIN);
+  const w = spawnSession(st, c.agent, "mac", null, "", "work", "", "", "", 1 * MIN);
+  report(st, "mac", w.id, [], "idle", "cw", -1.0, "", "", 2 * MIN);
+  // Its own SessionStart hook joins it.
+  st.join(w.agent, "h", "darwin", ["mac"], "/x", 2 * MIN);
+  takeCommands(st, "mac");
+  return st;
+}
+
+// An idle crew-started session gets a turn for an answer to its question and for a message to it,
+// not for a broadcast; a working one waits for its watch (crew#48 C1).
+export function test_answers_and_messages_wake_an_idle_session() {
+  const st = setUp();
+  const w = st.sessions[1];
+  const lead = st.sessions[0].agent;
+  let since = st.s.nextSeq - 1;
+  const q = ask(st, w.agent, "rebase or merge?", [{ label: "rebase", description: "" }, { label: "merge", description: "" }], 1, 0, 3 * MIN);
+  answer(st, lead, q.id, 1, "", 4 * MIN);
+  assertEq(wakeIdle(st, since, 4 * MIN), 1);
+  const c = takeCommands(st, "mac");
+  assertEq(`${c.length}:${c[0].kind}:${c[0].session}`, `1:say:${w.id}`);
+  assert(c[0].text.startsWith(`[crew] ANSWER from ${lead}: q${q.id}`));
+  // Now working: a message waits for its watch.
+  since = st.s.nextSeq - 1;
+  st.send(lead, w.agent, "also run the lint", 5 * MIN);
+  assertEq(wakeIdle(st, since, 5 * MIN), 0);
+  report(st, "mac", w.id, [], "idle", "", -1.0, "", "", 6 * MIN);
+  since = st.s.nextSeq - 1;
+  st.send(lead, "all", "heavy start", 7 * MIN, true);
+  assertEq(wakeIdle(st, since, 7 * MIN), 0);
+  st.send(lead, w.agent, "and push", 7 * MIN);
+  assertEq(wakeIdle(st, since, 7 * MIN), 1);
+  assert(takeCommands(st, "mac")[0].text.includes("MSG from"));
+}
+
+// A watch's marker carries its token; an old marker without one still reads (crew#48 C2).
+export function test_watch_marker() {
+  const w = parseWatch("1764150000000 1764150000000-42");
+  assertEq(`${w?.running ?? false}:${w?.at ?? 0}:${w?.token ?? ""}`, "true:1764150000000:1764150000000-42");
+  assertEq(parseWatch("1764150000000")?.token ?? "x", "");
+  assertEq(parseWatch("ended 1764150000000")?.running ?? true, false);
+  assert(parseWatch("") == null);
+  assertEq(clock(1764150000000), "2025-11-26 09:40Z");
+}
+
+// crew pr mark on a PR the ledger hasn't seen yet: marked, and a sync asked for (crew#48 C3).
+export function test_mark_a_new_pr() {
+  const st = new Store(emptyState());
+  markPr(st, "lead", 3860, "train-1126", 5 * MIN);
+  assert(st.s.prsSyncWanted ?? false);
+  assertEq(prRows(st, false).find((r) => r.number === 3860)?.mark ?? "", "train-1126");
+}
+
+// The owner says, from the dashboard, what the coordinator may answer for him; a session can't
+// set that itself (crew#48 C4).
+export function test_delegate_reaches_cloud_sessions() {
+  const st = setUp();
+  let refused = false;
+  try {
+    setMemory(st, st.sessions[0].agent, "delegate", "force-pushing your own PR branch", false, 1 * MIN);
+  } catch (e) {
+    refused = e.status === 403;
+  }
+  assert(refused);
+  setMemory(st, OPERATOR, "delegate", "pushing a second branch; force-pushing your own PR branch", false, 1 * MIN);
+  const b = cloudBrief("c1", "op", 0, "the work", "", "pushing a second branch; force-pushing your own PR branch");
+  assert(b.includes("## From me, the owner"));
+  assert(b.includes("The coordinator's answer counts as mine for these, under my standing rules: pushing a second branch"));
+  assert(!cloudBrief("c1", "op", 0, "the work").includes("From me"));
+}

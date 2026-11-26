@@ -733,6 +733,35 @@ function mayControl(st: Store, s: Session, who: string): void {
   }
 }
 
+// A crew-started session that is idle doesn't see its watch until something gives it a turn: an
+// answer to its question or a message to it (not a broadcast) after event `since` gives it one,
+// as crew say does (crew#48). Returns how many were woken.
+export function wakeIdle(st: Store, since: i64, now: i64): i64 {
+  const lead = coordinatorOf(st);
+  const due: string[] = [];
+  const texts: string[] = [];
+  for (const e of st.s.events) {
+    if (e.seq <= since || (e.kind !== "answer" && e.kind !== "msg") || e.to == null || (e.quiet ?? false)) {
+      continue;
+    }
+    const to = e.to === COORDINATOR ? (lead != null ? lead.agent : "") : (e.to ?? "");
+    const s = st.sessions.find((x) => x.agent === to && x.status === "idle") ?? null;
+    if (s == null || e.from === to) {
+      continue;
+    }
+    due.push(s.id.clone());
+    texts.push(`[crew] ${e.kind === "answer" ? "ANSWER" : "MSG"} from ${e.from}: ${e.text}\n(This woke you: it is on your watch too.)`);
+  }
+  for (let i = 0; i < due.length; i++) {
+    try {
+      say(st, OPERATOR, due[i], texts[i], now);
+    } catch (e) {
+      // ended meanwhile: its watch has it
+    }
+  }
+  return due.length as i64;
+}
+
 // What a resumed session hears first: its process ended, and with it everything it ran in the
 // background. It would otherwise carry on as if its crew watch were still there (crew#48).
 export function resumedNote(why: string): string {
@@ -1290,6 +1319,11 @@ function memoryName(name: string): string {
 // Replaces (or, with `append`, adds a line to) a memory; "" text with replace removes it.
 export function setMemory(st: Store, who: string, name: string, text: string, append: bool, now: i64): Memory | null {
   const n = memoryName(name);
+  // What the coordinator may decide for the owner is the owner's to say, from the dashboard: a
+  // session must not widen its own authority (crew#48).
+  if (n === "delegate" && who !== OPERATOR) {
+    throw new CrewError(403, "only the operator (the dashboard) sets the delegate memory: what the coordinator may answer for the owner");
+  }
   const all = st.s.memories ?? [];
   let m = all.find((x) => x.name === n) ?? null;
   const next = append && m != null ? `${m.text.trimEnd()}\n${text.trim()}` : text.trim();
@@ -1548,7 +1582,7 @@ export function spawnCloud(st: Store, by: string, text: string, task: i64, model
   st.s.cloudStarts = list.length > 100 ? list.slice(list.length - 100) : list;
   const c = st.s.nextCommand ?? 1;
   st.s.nextCommand = c + 1;
-  st.commands.push({ n: c, runner: runnerName, session: id, kind: "cloud", text: cloudBrief(id, by, task, body, getMemory(st, "owner")?.text ?? ""), dir: ownCopy(repo), mode: "", model: ownCopy(m), resume: "", profile: prof, agent: "", by });
+  st.commands.push({ n: c, runner: runnerName, session: id, kind: "cloud", text: cloudBrief(id, by, task, body, getMemory(st, "owner")?.text ?? "", getMemory(st, "delegate")?.text ?? ""), dir: ownCopy(repo), mode: "", model: ownCopy(m), resume: "", profile: prof, agent: "", by });
   st.emit(now, "cloud", by, null, task, `${id} queued: a cloud session on ${runnerName}/${prof}${m !== "" ? ` (${modelLabel(m)})` : ""}: ${title}`);
   return cs;
 }
