@@ -249,6 +249,7 @@ function parser(): ArgParser {
     .option("public-url", {})
     .option("profile", {})
     .option("profiles", {})
+    .option("owner", {})
     .option("default-profile", {})
     .option("note", {})
     .flag("default", {})
