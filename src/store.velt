@@ -272,6 +272,15 @@ export type PrState = {
   crewAt?: i64;
 };
 
+// How the crew spends its subscriptions (crew usage policy).
+export type UsagePolicy = {
+  // The owner watches usage and resets counters himself: USAGE LOW goes to the coordinator only,
+  // and nobody is asked to wind down and hand over because a profile fills up.
+  owner?: bool;
+  // The only profiles crew picks (--profile any, handovers) and starts sessions on; [] = all.
+  profiles?: string[];
+};
+
 export type State = {
   agents: Agent[];
   tasks: Task[];
@@ -295,6 +304,7 @@ export type State = {
   cloudStarts?: CloudStart[]; // cloud sessions crew asked a runner to start (newest last)
   nextCloud?: i64;
   keeperTries?: i64[]; // when the hub last brought the coordinator back (keeper.velt)
+  usagePolicy?: UsagePolicy; // crew usage policy
   memories?: Memory[];
   questions?: Question[];
   nextQuestion?: i64;
@@ -511,6 +521,34 @@ export class Store {
     return out;
   }
 
+  // Crew names of coordinator sessions that no longer run (handed over, restarted, stopped), not
+  // the one coordinating now: what is addressed to them reaches the coordinator.
+  pastCoordinators(): string[] {
+    const lead = this.lead();
+    const out: string[] = [];
+    for (const x of this.sessions) {
+      if ((x.role ?? "") !== "coordinator" || x.agent === lead || out.includes(x.agent)) {
+        continue;
+      }
+      const name = x.agent;
+      if (!this.sessions.some((y) => y.agent === name && y.status !== "exited" && y.status !== "failed" && y.status !== "lost" && y.status !== "stopping")) {
+        out.push(name);
+      }
+    }
+    return out;
+  }
+
+  // The operator, or whoever coordinates now: the role, not a name, may claim, close, cancel and
+  // reassign any task. Tasks posted by or for an earlier coordinator's name (one that handed
+  // over or was restarted) would otherwise stay open for good (crew#48).
+  overTasks(name: string): bool {
+    if (name === OPERATOR) {
+      return true;
+    }
+    const lead = this.lead();
+    return lead !== "" && name === lead;
+  }
+
   // Whether `name` is still around: joined, or a session crew runs.
   present(name: string): bool {
     if (this.agent(name) != null) {
@@ -603,7 +641,7 @@ export class Store {
         const who = t.claimedBy ?? "nobody";
         throw new CrewError(409, `task #${id} is ${t.status} (by ${who})`);
       }
-      if (!this.matches(t, a)) {
+      if (!this.matches(t, a) && !this.overTasks(name)) {
         throw new CrewError(403, `task #${id} is for ${this.audience(t)}; you are ${a.os} [${a.tags.join(",")}]`);
       }
     }
@@ -631,11 +669,15 @@ export class Store {
       throw new CrewError(409, `task #${id} is already ${t.status}`);
     }
     if (status === "cancelled") {
-      if (name !== t.from && name !== OPERATOR) {
-        throw new CrewError(403, `only ${t.from} can cancel #${id}`);
+      if (name !== t.from && !this.overTasks(name)) {
+        throw new CrewError(403, `only ${t.from}, the coordinator or the operator can cancel #${id}`);
       }
     } else if (t.claimedBy !== name) {
-      throw new CrewError(403, `task #${id} is not claimed by ${name}`);
+      if (!this.overTasks(name)) {
+        throw new CrewError(403, `task #${id} is not claimed by ${name}`);
+      }
+      // The coordinator closes it for whoever held it (or nobody did).
+      t.notes.push({ at: now, by: name, text: `${status} by ${name}${t.claimedBy != null ? ` for ${t.claimedBy}` : ""}` });
     }
     const worker = t.claimedBy;
     t.status = status;
@@ -670,7 +712,7 @@ export class Store {
     if (t.status !== "claimed") {
       throw new CrewError(409, `task #${id} is ${t.status}`);
     }
-    if (t.claimedBy !== name && t.from !== name && name !== OPERATOR) {
+    if (t.claimedBy !== name && t.from !== name && !this.overTasks(name)) {
       throw new CrewError(403, `task #${id} is claimed by ${t.claimedBy ?? "nobody"}`);
     }
     this.release(id, name, now, why);
@@ -683,9 +725,7 @@ export class Store {
     if (t.status !== "open" && t.status !== "claimed") {
       throw new CrewError(409, `task #${id} is ${t.status}`);
     }
-    const lead = this.lead();
-    const leads = lead !== "" && name === lead && (t.to == null || t.to === COORDINATOR || t.to === lead);
-    if (name !== t.from && name !== OPERATOR && !leads) {
+    if (name !== t.from && !this.overTasks(name)) {
       throw new CrewError(403, `only ${t.from}, the coordinator or the operator can reassign #${id}`);
     }
     if (to !== "" && to !== COORDINATOR && !this.present(to)) {
@@ -715,8 +755,9 @@ export class Store {
       if (this.s.agents.filter((a) => a.name !== from && inGroup(a, to)).length === 0) {
         throw new CrewError(404, `nobody in ${to} (crew who lists names, tags and machines)`);
       }
-    } else if (to !== "all" && to !== COORDINATOR && this.agent(to) == null) {
-      // A coordinator that has handed over or restarted: the message goes to whoever coordinates now.
+    } else if (to !== "all" && to !== COORDINATOR && (this.agent(to) == null || this.pastCoordinators().includes(to))) {
+      // A coordinator that has handed over or restarted: the message goes to whoever coordinates
+      // now, also while the old one's name is still joined (crew#48).
       if (this.sessions.some((x) => x.agent === to && (x.role ?? "") === "coordinator")) {
         this.emit(now, "msg", from, COORDINATOR, 0, `(to ${to}, now the coordinator's) ${text}`);
         return;
@@ -736,12 +777,15 @@ export class Store {
   // when they match it), never its own.
   eventsFor(name: string, since: i64): Event[] {
     const a = this.agent(name);
+    const leads = name === this.lead();
+    // Results and notes for a coordinator that has gone reach the one coordinating now (crew#48).
+    const past = leads ? this.pastCoordinators() : [];
     return this.s.events.filter((e) => {
       if (e.seq <= since || e.from === name) {
         return false;
       }
       if (e.to != null) {
-        return e.to === name || (e.to === COORDINATOR && name === this.lead()) || (a != null && isGroup(e.to ?? "") && inGroup(a, e.to ?? ""));
+        return e.to === name || (leads && (e.to === COORDINATOR || past.includes(e.to ?? ""))) || (a != null && isGroup(e.to ?? "") && inGroup(a, e.to ?? ""));
       }
       if (e.kind.startsWith("session.")) {
         return false;

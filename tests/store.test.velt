@@ -77,7 +77,7 @@ export function test_only_the_poster_or_operator_cancels() {
   } catch (e) {
     msg = e.message;
   }
-  assertEq(msg, "only mac can cancel #1");
+  assertEq(msg, "only mac, the coordinator or the operator can cancel #1");
   assertEq(s.finish(OPERATOR, 1, "cancelled", "", 3).status, "cancelled");
 }
 

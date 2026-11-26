@@ -124,6 +124,9 @@ Profiles on this machine (one per Claude subscription; the runner here offers th
   crew profile add <existing dir> one you already use (named after it: ~/.claude-x is x)
   crew profile add --all          every ~/.claude* directory not on the list yet
   crew profile note <name> <text> | rm <name> | default <name>
+  crew profile clear <name> [--on <runner>]
+                                  take a profile's usage-limit mark off (its counters were reset); a
+                                  usage reading below the limit does it by itself
   crew profile login <runner>/<profile>   sign a profile on any runner in again, from anywhere: prints a
                                   link to open on any device; then crew profile code <id> <code>
 
@@ -152,6 +155,10 @@ CREW_ALERT_MIN=info|warning|critical):
 Handing over (any session: winds down, writes notes, a fresh one continues):
   crew usage                      the profile you run on and its usage (USAGE LOW lines arrive on your
                                   watch at 80, 90 and 95% of a window)
+  crew usage policy [--owner on|off] [--profiles a,b|all]
+                                  --owner on: the owner manages usage (USAGE LOW to the coordinator
+                                  only, nobody winds down for it); --profiles: the only profiles
+                                  crew picks and starts sessions on
   crew handoff --brief-file <notes> [--profile any|<name>] [--on <runner>] [--os ...] [--dir <d>] [--keep]
                                   start a successor on another profile (any: the most left, never
                                   yours) in your directory with your notes; the tasks you hold and
@@ -526,6 +533,22 @@ async function profileCommand(a: ParsedArgs): Promise<void> {
   const sub = a.positionals.length > 1 ? a.positionals[1] : "list";
   if (sub === "login" || sub === "code") {
     await profileLogin(a, sub);
+    return;
+  }
+  if (sub === "clear") {
+    // The usage-limit mark off a profile, on every runner that has it (or --on one).
+    let who = "operator";
+    try {
+      who = whoAmI(a.get("as"));
+    } catch (e) {
+      // not a crew session: as the operator
+    }
+    const pn = a.positionals.length > 2 ? a.positionals[2] : "";
+    if (pn === "") {
+      throw new UsageError("crew profile clear <name> [--on <runner>]");
+    }
+    const r = JSON.parse<{ runners: string[] }>(await call({ op: "profile-clear", as: who, profile: pn, on: a.get("on") ?? "" }));
+    console.log(`${pn} takes sessions again on ${r.runners.join(", ")} (the next usage reading marks it again if it is at its limit)`);
     return;
   }
   const name = a.positionals.length > 2 ? a.positionals[2] : "";
@@ -1163,6 +1186,18 @@ async function run(argv: string[]): Promise<void> {
       return;
     }
     case "usage": {
+      if (a.positionals.length > 1 && a.positionals[1] === "policy") {
+        // crew usage policy [--owner on|off] [--profiles a,b|all]
+        let who = "operator";
+        try {
+          who = whoAmI(asFlag);
+        } catch (e) {
+          // not a crew session: as the operator
+        }
+        const r = JSON.parse<{ text: string }>(await call({ op: "usage-policy", as: who, text: a.get("owner") ?? "", profile: a.get("profiles") ?? "" }));
+        console.log(`usage policy: ${r.text}`);
+        return;
+      }
       const p = JSON.parse<ProfileRow>(await call({ op: "usage", as: whoAmI(asFlag) }));
       const now = Date.now() as i64;
       console.log(`you run on ${p.runner}/${p.name}${p.plan !== "" ? ` [${p.plan}]` : ""}: ${p.state}  ${usageText(p, now)}`);

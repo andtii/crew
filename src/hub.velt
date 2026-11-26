@@ -8,7 +8,7 @@ import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe } from "./github";
 import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow, MachineStats, Session } from "./store";
-import { LineIn, runner, profileRows, applyUsage, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, getMemory, setMemory, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask, spawnCloud, cloudReport, cloudStarted } from "./fleet";
+import { LineIn, runner, profileRows, applyUsage, clearLimit, setUsagePolicy, policyText, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, getMemory, setMemory, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask, spawnCloud, cloudReport, cloudStarted } from "./fleet";
 import { say } from "./log";
 import { runTunnel } from "./tunnel";
 import { cloudScript, extraCa } from "./cloud";
@@ -303,8 +303,14 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       return ok({ ok: true, repo });
     case "probe-usage":
       return ok({ asked: probeUsage(st, orNull(r.on), now) });
+    case "usage-policy": {
+      const p = setUsagePolicy(st, need(r.as, "name"), fresh(r.text ?? ""), fresh(r.profile ?? ""), now);
+      return ok({ text: policyText(p) });
+    }
+    case "profile-clear":
+      return ok({ runners: clearLimit(st, need(r.as, "name"), need(r.profile, "profile"), orNull(r.on), now) });
     case "profile-usage": {
-      applyUsage(st, need(r.as, "runner name"), need(r.profile, "profile"), r.usage ?? [], now, r.plan ?? "", r.text ?? "");
+      applyUsage(st, need(r.as, "runner name"), need(r.profile, "profile"), r.usage ?? [], now, r.plan ?? "", r.text ?? "", true);
       return ok({ ok: true });
     }
     case "runner-join": {

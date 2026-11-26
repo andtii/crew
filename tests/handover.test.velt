@@ -1,0 +1,166 @@
+import { emptyState, Store, OPERATOR, COORDINATOR, ProfileInfo } from "../src/store";
+import { runnerJoin, runnerSeen, spawnSession, report, takeCommands, handoff, relieve, applyUsage, clearLimit, profileRows, titleFrom, setUsagePolicy, pickAny } from "../src/fleet";
+
+const MIN: i64 = 60000;
+const DAY: i64 = 86400000;
+
+function info(name: string): ProfileInfo {
+  return { name, note: "", account: "", loggedIn: true, limitedUntil: 0, limit: "" };
+}
+
+// The rows with the runner just seen (it counts as down after 90 s without a poll).
+function rows(st: Store, now: i64) {
+  runnerSeen(st, "pc", now);
+  return profileRows(st, now);
+}
+
+function setUp(): Store {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 0, [], [info("claude2")]);
+  const c = spawnSession(st, OPERATOR, "pc", null, "", "/maintain", "", "", "coordinator", 0, "claude2", true, "coordinator", [], "", true);
+  report(st, "pc", c.id, [], "working", "c1", -1.0, "", "", 1 * MIN);
+  st.join("mac-1", "Mac.lan", "darwin", ["mac"], "/x", 1 * MIN);
+  return st;
+}
+
+function limitOn(st: Store, until: i64): void {
+  const s = spawnSession(st, "lead", "pc", null, "", "w", "", "", "", 2 * MIN, "claude2", true);
+  report(st, "pc", s.id, [{ kind: "limit", text: "usage limit reached (seven_day_overage_included)" }], "", "", -1.0, "", "", 3 * MIN, "", until);
+}
+
+// A profile marked limited takes sessions again once a whole usage reading is below the limit; a
+// reading at the limit, or one window from a session's stream, doesn't clear it (crew#48 B3).
+export function test_limit_mark_clears_on_a_reading_below_it() {
+  const st = setUp();
+  limitOn(st, 5 * DAY);
+  assertEq(rows(st, 4 * MIN)[0].state, "limited");
+  applyUsage(st, "pc", "claude2", [{ window: "seven_day", utilization: 1.0, resetsAt: 5 * DAY, status: "rejected" }], 5 * MIN, "max", "", true);
+  assertEq(rows(st, 5 * MIN)[0].state, "limited");
+  applyUsage(st, "pc", "claude2", [{ window: "seven_day", utilization: 0.71, resetsAt: 5 * DAY, status: "allowed" }], 6 * MIN);
+  assertEq(rows(st, 6 * MIN)[0].state, "limited");
+  applyUsage(st, "pc", "claude2", [
+    { window: "seven_day", utilization: 0.71, resetsAt: 5 * DAY, status: "allowed" },
+    { window: "seven_day_overage_included", utilization: 0.61, resetsAt: 5 * DAY, status: "allowed" },
+  ], 7 * MIN, "max", "", true);
+  assertEq(rows(st, 7 * MIN)[0].state, "ready");
+  assert(st.eventsFor(st.lead(), 0).some((e) => e.kind === "profile" && e.text.includes("takes sessions again")));
+}
+
+// --force starts on a limited profile anyway; crew profile clear takes the mark off.
+export function test_force_and_clear() {
+  const st = setUp();
+  limitOn(st, 5 * DAY);
+  let refused = false;
+  try {
+    spawnSession(st, "lead", "pc", null, "", "x", "", "", "", 4 * MIN, "claude2");
+  } catch (e) {
+    refused = e.status === 409 && e.message.includes("--force");
+  }
+  assert(refused);
+  runnerSeen(st, "pc", 4 * MIN);
+  assertEq(spawnSession(st, "lead", "pc", null, "", "x", "", "", "", 4 * MIN, "claude2", true).profile ?? "", "claude2");
+  assertEq(clearLimit(st, OPERATOR, "claude2", null, 5 * MIN).join(","), "pc");
+  assertEq(rows(st, 5 * MIN)[0].state, "ready");
+  assertThrows(() => clearLimit(st, OPERATOR, "nope", null, 5 * MIN));
+}
+
+// Tasks posted by or for an earlier coordinator's name: the coordinator now (the role) claims,
+// closes, cancels and reassigns them; anyone else still can't (crew#48 B5).
+export function test_the_coordinator_role_handles_old_tasks() {
+  const st = setUp();
+  st.join("win-coordinator", "h", "win32", ["maintainer"], "C:/Dev", 1 * MIN);
+  const a = st.post("win-coordinator", "old job", "", "win-coordinator", null, [], 2 * MIN);
+  const b = st.post("win-coordinator", "other job", "", null, null, [], 2 * MIN);
+  st.claim("mac-1", b.id, 3 * MIN);
+  const lead = st.lead();
+  assertThrows(() => st.finish("mac-1", a.id, "cancelled", "", 4 * MIN));
+  assertEq(st.claim(lead, a.id, 4 * MIN).claimedBy ?? "", lead);
+  assertEq(st.finish(lead, a.id, "done", "merged", 5 * MIN).status, "done");
+  assertEq(st.finish(lead, b.id, "done", "landed in #12", 6 * MIN).status, "done");
+  assert(st.task(b.id).notes.some((n) => n.text === `done by ${lead} for mac-1`));
+  const c = st.post("win-coordinator", "third", "", "mac-1", null, [], 7 * MIN);
+  assertEq(st.assign(lead, c.id, "", 8 * MIN).to ?? "", "");
+  assertEq(st.finish(lead, c.id, "cancelled", "", 9 * MIN).status, "cancelled");
+}
+
+// What is addressed to a coordinator that handed over reaches the next one, also while the old
+// name is still joined (crew#48 B6).
+export function test_past_coordinator_names_reach_the_current_one() {
+  const st = setUp();
+  const old = st.lead();
+  st.join(old, "h", "win32", ["maintainer"], "C:/Dev", 1 * MIN);
+  const t = st.post(old, "job", "", "mac-1", null, [], 2 * MIN);
+  st.claim("mac-1", t.id, 2 * MIN);
+  runnerSeen(st, "pc", 3 * MIN);
+  const h = handoff(st, old, "notes", null, null, "", "", "", "", false, 3 * MIN, "context");
+  report(st, "pc", "s1", [], "exited", "", -1.0, "", "", 4 * MIN);
+  report(st, "pc", h.successor.id, [], "working", "c2", -1.0, "", "", 4 * MIN);
+  const next = st.lead();
+  assertEq(next, h.successor.agent);
+  // Still joined under its old name (its hook didn't leave): the message goes on anyway.
+  st.send("mac-1", old, "result: #12 green", 5 * MIN);
+  assert(st.eventsFor(next, 0).some((e) => e.kind === "msg" && e.text.includes("result: #12 green")));
+  // An event for the old name from before the handover moved its task (a stale `from`) too.
+  st.emit(6 * MIN, "task.done", "mac-1", old, 0, "late result");
+  assert(st.eventsFor(next, 0).some((e) => e.text === "late result"));
+  assert(!st.eventsFor("mac-1", 0).some((e) => e.text === "late result"));
+}
+
+// A successor that fails to start gives its inherited tasks back to the coordinator (B4); a
+// session that handed over already isn't handed over again by relieve (B7).
+export function test_failed_successor_and_second_relieve() {
+  const st = setUp();
+  const w = spawnSession(st, "lead", "pc", null, "C:/Dev/x", "work", "", "", "", 2 * MIN, "claude2", true);
+  report(st, "pc", w.id, [], "working", "cw", -1.0, "", "", 2 * MIN);
+  const t = st.post("lead", "job", "", w.agent, null, [], 2 * MIN);
+  st.claim(w.agent, t.id, 2 * MIN);
+  const h = handoff(st, w.agent, "notes", null, null, "", "", "", "", false, 3 * MIN, "context");
+  assertEq(st.task(t.id).claimedBy ?? "", h.successor.agent);
+  report(st, "pc", h.successor.id, [{ kind: "error", text: "no such folder" }], "failed", "", -1.0, "no such folder", "", 4 * MIN);
+  assertEq(`${st.task(t.id).status}:${st.task(t.id).to ?? ""}`, `open:${COORDINATOR}`);
+  report(st, "pc", w.id, [], "exited", "", -1.0, "", "", 4 * MIN);
+  let msg = "";
+  try {
+    relieve(st, OPERATOR, w.id, "", false, "", 5 * MIN);
+  } catch (e) {
+    msg = e.message;
+  }
+  assert(msg.includes(`handed over already, to ${h.successor.agent}`));
+}
+
+// A brief pasted from crew handoffs show: the title says what it continues (crew#48 B8).
+export function test_title_from_a_pasted_handoff() {
+  assertEq(titleFrom("#8 28s ago: andii-alien01-s4 (s4) -> mac-s26 (s26 on mac/claude2)  tasks #258  sessions -\n\nTokio track A: rebase #3798 onto main", 80), "continues s4: Tokio track A: rebase #3798 onto main");
+  assertEq(titleFrom("#3 2h ago: win-coordinator -> pc-s9 (s9 on pc/default)  tasks -", 80), "continues win-coordinator");
+  assertEq(titleFrom("fix #12: the flaky test", 80), "fix #12: the flaky test");
+  assertEq(titleFrom("#12 is broken: look", 80), "#12 is broken: look");
+}
+
+// The owner manages usage: a profile filling up tells the coordinator only, and nobody is asked
+// to wind down; only the allowed profiles are picked or started (crew#48 B1, B9).
+export function test_usage_policy() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 0, [], [info("claude2"), info("other")]);
+  const c = spawnSession(st, OPERATOR, "pc", null, "", "/maintain", "", "", "coordinator", 0, "claude2", true, "coordinator", [], "", true);
+  report(st, "pc", c.id, [], "working", "c1", -1.0, "", "", 1 * MIN);
+  const w = spawnSession(st, c.agent, "pc", null, "", "work", "", "", "", 1 * MIN, "claude2", true);
+  report(st, "pc", w.id, [], "working", "cw", -1.0, "", "", 1 * MIN);
+  st.join("mac-1", "Mac.lan", "darwin", ["mac"], "/x", 1 * MIN);
+  assertThrows(() => setUsagePolicy(st, "mac-1", "on", "", 2 * MIN));
+  setUsagePolicy(st, OPERATOR, "on", "claude2", 2 * MIN);
+  takeCommands(st, "pc");
+  applyUsage(st, "pc", "claude2", [{ window: "seven_day", utilization: 0.97, resetsAt: 5 * DAY, status: "allowed" }], 3 * MIN, "max", "", true);
+  const low = st.s.events.filter((e) => e.kind === "usage.low");
+  assertEq(`${low.length}:${low[0].to ?? ""}`, `1:${COORDINATOR}`);
+  assertEq(takeCommands(st, "pc").length, 0);
+  // Only claude2 is picked, though it is nearly full and "other" is empty.
+  runnerSeen(st, "pc", 4 * MIN);
+  assertEq(pickAny(st, null, null, 4 * MIN, "", true).name, "claude2");
+  assertThrows(() => spawnSession(st, c.agent, "pc", null, "", "x", "", "", "", 4 * MIN, "other"));
+  // A handover keeps its own profile although it is above 80%.
+  const h = handoff(st, w.agent, "notes", null, null, "", "", "", "", false, 4 * MIN, "context");
+  assertEq(h.successor.profile ?? "", "claude2");
+  setUsagePolicy(st, OPERATOR, "off", "all", 5 * MIN);
+  runnerSeen(st, "pc", 5 * MIN);
+  assertEq(pickAny(st, null, null, 5 * MIN, "", true).name, "other");
+}

@@ -264,6 +264,13 @@ crew spawn "..." --os linux --profile any      # ... among the Linux machines
   rate-limit report, else for an hour), `logged out`, or `runner down`. Spawning on one that isn't
   ready is refused with the reason; `any` skips them, and among the rest takes the one with the
   most usage left and the fewest sessions running (a full machine only with `--force`).
+  A whole usage reading below the limit (the runner checks every 10 minutes) takes the `limited`
+  mark off by itself, say after the counters were reset; `crew profile clear <name>` does it at
+  once, and `--force` starts a session on a limited profile anyway.
+- `crew usage policy --profiles claude2` limits crew to those profiles (`any`, handovers, spawns;
+  `--force` overrides for one spawn); `--profiles all` lifts it. `crew usage policy --owner on`
+  says the owner manages usage: `USAGE LOW` goes to the coordinator only, as information, no
+  session is asked to wind down for usage, and a handover keeps its own profile however full.
 - Signed in or not is what `claude auth status` says, asked with every usage check: the account
   Claude Code keeps in `.claude.json` stays after a login lapses. `crew profiles` shows when a
   login runs out within a week.
@@ -348,6 +355,11 @@ hands it on to a running session (`crew assign`) or a new one (`crew spawn --tas
 **Model**). *Anyone matching* lets the first matching session claim it; an agent's name assigns it
 directly; **Start a session for it** on an open task does it yourself. A task addressed to someone who
 has left goes to the coordinator.
+
+The coordinator is a role, not a name: whoever coordinates now may claim, close, cancel and
+reassign any task, also those posted by or for an earlier coordinator's name, and what is
+addressed to an earlier coordinator (messages, task results) reaches it. A successor that fails
+to start gives the tasks it inherited back to the coordinator.
 
 ### Messages to a group
 
