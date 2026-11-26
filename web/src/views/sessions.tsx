@@ -2,7 +2,7 @@
 
 import { signal } from 'sigx';
 import { MODES, MODEL_CHOICES, ended, modelLabel, sessionModel, cloudUrl, type Session, type Line, type HandoffRecord } from '../api';
-import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage, type SessTab } from '../store';
+import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage, toBottom, type SessTab } from '../store';
 import { ago, osLabel, money } from '../util';
 import { Icon, Header } from '../ui';
 import { Markdown } from '../markdown';
@@ -629,7 +629,7 @@ function Detail(cur: Session, workers: Session[]) {
     // A tab this session doesn't have (it started no workers, took over from nobody): its chat.
     const tab: SessTab = (ui.sessTab === 'workers' && workers.length === 0) || (ui.sessTab === 'handoffs' && handoffs.length === 0) ? 'chat' : ui.sessTab;
     const TabBtn = (id: SessTab, label: string) => (
-        <button key={id} role="tab" aria-selected={tab === id ? 'true' : 'false'} class={tab === id ? 'on' : ''} onClick={() => (ui.sessTab = id)}>
+        <button key={id} role="tab" aria-selected={tab === id ? 'true' : 'false'} class={tab === id ? 'on' : ''} onClick={() => { ui.sessTab = id; if (id === 'chat') toBottom(); }}>
             {label}
         </button>
     );

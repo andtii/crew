@@ -354,13 +354,14 @@ function atBottom(): { box: boolean; page: boolean } {
 }
 
 export function toBottom(was: { box: boolean; page: boolean } = { box: true, page: true }) {
-    requestAnimationFrame(() => {
+    // Two frames: the first lets a tab that just opened render its transcript.
+    requestAnimationFrame(() => requestAnimationFrame(() => {
         const el = document.querySelector('.transcript') as HTMLElement | null;
         if (el == null) return;
         const ownScroll = el.scrollHeight > el.clientHeight + 1;
         if (ownScroll && was.box) el.scrollTop = el.scrollHeight;
         if (!ownScroll && was.page) window.scrollTo(0, document.documentElement.scrollHeight);
-    });
+    }));
 }
 
 // The selected session's transcript: new lines every 1.5 s while it runs. One request at a time:
