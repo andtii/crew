@@ -51,12 +51,16 @@ export const st = signal({
 });
 
 // What the operator is looking at.
+// The session page's tabs (Chat is where it opens).
+export type SessTab = 'chat' | 'details' | 'workers' | 'handoffs';
+
 export const ui = signal({
     view: 'overview' as View,
     task: 0, // task id in the Tasks side panel (0: the new-task form)
     filter: '', // agent name the task board is narrowed to
     session: '', // session id in the Sessions detail pane
     sessFilter: 'active' as 'all' | 'active' | 'ended',
+    sessTab: 'chat' as SessTab, // the session page's tab: the chat first
     spawning: false, // the Sessions pane shows the start form
     prAll: false, // PRs: every open one, not only what is due
     prClosed: [] as string[], // PR groups folded away
