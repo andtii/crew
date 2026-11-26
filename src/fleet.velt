@@ -118,6 +118,59 @@ export function titleFrom(prompt: string, max: i64): string {
   return firstLine(`continues ${from}${notes !== "" ? `: ${notes}` : ""}`, max);
 }
 
+// Titles made before titleFrom (or copied from them by a handover): "#8 28s ago: a (s4) -> b ..."
+// or "continues s41: #19 7s ago: ...". A pasted brief's title comes from the brief again (its
+// notes); a successor's from its predecessor's, fixed first. Returns how many it changed.
+export function fixTitles(st: Store): i64 {
+  let n: i64 = 0;
+  for (let i = 0; i < st.sessions.length; i++) {
+    const t = st.sessions[i].title;
+    const at = headerAt(t);
+    if (at < 0) {
+      continue;
+    }
+    const s = st.sessions[i];
+    let fixed = "";
+    if (at === 0) {
+      const first = s.lines.length > 0 && s.lines[0].kind === "user" ? s.lines[0].text : "";
+      fixed = handoffFrom(first.trim().split("\n")[0]) !== "" ? titleFrom(first, 80) : `continues ${handoffFrom(t)}`;
+    } else {
+      // "continues s41: <header>": what s41 is about, now that its own title is readable.
+      const head = t.slice(0, at - 2);
+      const prevId = head.startsWith("continues ") ? head.slice(10) : "";
+      const prev = st.sessions.find((x) => x.id === prevId) ?? null;
+      const about = prev != null ? aboutOf(prev.title) : "";
+      fixed = about !== "" ? firstLine(`${head}: ${about}`, 80) : head;
+    }
+    if (fixed !== "" && fixed !== t) {
+      st.sessions[i].title = fixed;
+      n++;
+    }
+  }
+  return n;
+}
+
+// Where a handover header starts in a title: 0, after "continues sN: ", or -1.
+function headerAt(t: string): i64 {
+  if (handoffFrom(t) !== "") {
+    return 0;
+  }
+  const i = t.indexOf(": #");
+  return i > 0 && handoffFrom(t.slice(i + 2)) !== "" ? (i + 2) as i64 : -1;
+}
+
+// "continues s39: tokio track A" -> "tokio track A"; "continues s39" -> ""; "x" -> "x".
+function aboutOf(title: string): string {
+  if (headerAt(title) >= 0) {
+    return "";
+  }
+  if (!title.startsWith("continues ")) {
+    return title;
+  }
+  const i = title.indexOf(": ");
+  return i > 0 ? title.slice(i + 2) : "";
+}
+
 // "#8 28s ago: a (s4) -> b ..." -> "s4" (or "a" with no session); "" for any other line.
 function handoffFrom(line: string): string {
   const colon = line.indexOf(": ");
@@ -784,11 +837,17 @@ export function say(st: Store, who: string, id: string, text: string, now: i64, 
       throw new CrewError(409, `${s.id} is ${s.status} and never started; spawn a new one`);
     }
     const why = s.exit;
+    s.relievedAt = 0;
     s.status = "queued";
     s.exit = "";
     queue(st, s, "start", `${resumedNote(why)}${text}`, s.claudeId, images);
   } else {
     queue(st, s, "say", text, "", images);
+    // Told something new by a person or its coordinator: whatever wind-down it was asked for is
+    // over (it carries on); crew's own notices ([crew] ...) leave it.
+    if (!text.startsWith("[crew]")) {
+      s.relievedAt = 0;
+    }
     // Working from now: a `crew log --follow` right after waits for this turn, not the last.
     if (s.status === "idle") {
       s.status = "working";

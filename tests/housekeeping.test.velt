@@ -1,5 +1,5 @@
 import { emptyState, Store, OPERATOR } from "../src/store";
-import { runnerJoin, spawnSession, report, LineIn } from "../src/fleet";
+import { runnerJoin, spawnSession, report, LineIn, say as sayTo, relieve, fixTitles } from "../src/fleet";
 import { tidy } from "../src/housekeeping";
 import { say } from "../src/log";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "velt/fs";
@@ -64,10 +64,56 @@ export function test_ended_sessions_go_after_three_days() {
   runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 0);
   const old = spawnSession(st, "lead", "pc", null, "", "a", "", "", "", 0, "", true);
   const live = spawnSession(st, "lead", "pc", null, "", "b", "", "", "", 0, "", true);
+  report(st, "pc", old.id, [], "working", "co", -1.0, "", "", 1 * DAY);
   report(st, "pc", old.id, [], "failed", "", -1.0, "x", "", 1 * DAY);
   report(st, "pc", live.id, [], "working", "c", -1.0, "", "", 1 * DAY);
   tidy(st, 3 * DAY, 14, 3);
   assertEq(st.sessions.length, 2);
   tidy(st, 5 * DAY, 14, 3);
   assertEq(st.sessions.map((s) => s.id).join(","), live.id);
+}
+
+// A session that failed without ever running goes after an hour; one that ran stays its days.
+export function test_never_ran_goes_after_an_hour() {
+  const H: i64 = 3600000;
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const a = spawnSession(st, "lead", "mac", null, "", "a", "", "", "", 0);
+  const b = spawnSession(st, "lead", "mac", null, "", "b", "", "", "", 0);
+  report(st, "mac", a.id, [{ kind: "error", text: "no directory" }], "failed", "", -1.0, "no directory", "", 1000);
+  report(st, "mac", b.id, [], "working", "cb", -1.0, "", "", 1000);
+  report(st, "mac", b.id, [], "failed", "", -1.0, "exit code 1", "", 2000);
+  tidy(st, 2 * H, 14, 1);
+  assertEq(st.sessions.map((s) => s.id).join(","), b.id);
+}
+
+// Titles that are a pasted handover header become readable, a successor's after its
+// predecessor's (crew#48 B8, for sessions from before the fix).
+export function test_old_header_titles_are_fixed() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const a = spawnSession(st, "lead", "mac", null, "", "x", "", "", "", 0);
+  a.title = "#8 28s ago: andii-alien01-s4 (s4) -> mac-s26 (s26 on mac/claude2)  tasks #258...";
+  a.lines[0].text = "#8 28s ago: andii-alien01-s4 (s4) -> mac-s26 (s26 on mac/claude2)  tasks #258  sessions -\n\nTokio track C: rebase #3798";
+  const b = spawnSession(st, "lead", "mac", null, "", "y", "", "", `continues ${a.id}: #8 28s ago: andii-alien01-s4 (s4) -> mac-s26 (s26 on mac/claude2)...`, 0);
+  const c = spawnSession(st, "lead", "mac", null, "", "z", "", "", "fix #12: the flaky test", 0);
+  assertEq(fixTitles(st), 2);
+  assertEq(st.sessions[0].title, "continues s4: Tokio track C: rebase #3798");
+  assertEq(st.sessions[1].title, `continues ${a.id}: Tokio track C: rebase #3798`);
+  assertEq(st.sessions[2].title, "fix #12: the flaky test");
+  assertEq(fixTitles(st), 0);
+}
+
+// "Winding down" ends when a person or its coordinator tells it something; crew's notices don't.
+export function test_a_message_ends_winding_down() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const a = spawnSession(st, "lead", "mac", null, "", "x", "", "", "", 0);
+  report(st, "mac", a.id, [], "idle", "ca", -1.0, "", "", 1000);
+  relieve(st, "lead", a.id, "the week is nearly out", false, "", 2000);
+  assert((st.sessions[0].relievedAt ?? 0) > 0);
+  sayTo(st, OPERATOR, a.id, "[crew] MSG from x: hi", 3000);
+  assert((st.sessions[0].relievedAt ?? 0) > 0);
+  sayTo(st, "lead", a.id, "carry on with #12, don't hand over", 4000);
+  assertEq(st.sessions[0].relievedAt ?? 0, 0);
 }

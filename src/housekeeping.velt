@@ -1,21 +1,25 @@
 // Housekeeping: what the hub keeps grows with every session, task and agent, and the whole state
 // is written on every change. At start and every hour it drops what nobody needs any more:
 //   - an ended session's transcript after a day (its last 100 lines stay), the session after
-//     CREW_SESSION_KEEP_DAYS (3; its handover notes stay with the handovers);
+//     CREW_SESSION_KEEP_DAYS (1; its handover notes stay with the handovers);
+//   - a session that failed without ever running (a successor whose folder wasn't there) after
+//     an hour: it has nothing to read, and a coordinator's worker list filled up with them;
+//   - titles that are a pasted handover header ("#8 28s ago: a (s4) -> b ...") get a readable one;
 //   - finished tasks (done, failed, cancelled) after CREW_KEEP_DAYS, and beyond the newest 500;
 //   - agents not seen for 3 days that no live session or open task refers to, with their
 //     reminder and loose-end records.
 
 import { Store } from "./store";
-import { ended } from "./fleet";
+import { ended, fixTitles } from "./fleet";
 
 const DAY: i64 = 86400000;
+const NEVER_RAN: i64 = 3600000;
 const TRIM_AFTER: i64 = DAY;
 const TRIM_TO: i64 = 100;
 const AGENT_GONE: i64 = 3 * DAY;
 const MAX_FINISHED: i64 = 500;
 
-export type Tidied = { sessions: i64; trimmed: i64; tasks: i64; agents: i64 };
+export type Tidied = { sessions: i64; trimmed: i64; tasks: i64; agents: i64; titles?: i64 };
 
 function finished(status: string): bool {
   return status === "done" || status === "failed" || status === "cancelled";
@@ -25,6 +29,7 @@ export function tidy(st: Store, now: i64, keepDays: i64, sessionDays: i64 = 0): 
   const keep = (keepDays > 0 ? keepDays : 14) * DAY;
   const keepSessions = sessionDays > 0 ? sessionDays * DAY : keep;
   const out: Tidied = { sessions: 0, trimmed: 0, tasks: 0, agents: 0 };
+  out.titles = fixTitles(st);
 
   // Sessions: transcripts of ended ones cut after a day, the sessions dropped after `keep`.
   for (const s of st.sessions) {
@@ -34,7 +39,7 @@ export function tidy(st: Store, now: i64, keepDays: i64, sessionDays: i64 = 0): 
     }
   }
   const before = st.sessions.length;
-  const kept = st.sessions.filter((s) => !(ended(s) && now - s.updated > keepSessions));
+  const kept = st.sessions.filter((s) => !(ended(s) && (now - s.updated > keepSessions || (s.status === "failed" && s.claudeId === "" && now - s.updated > NEVER_RAN))));
   if (kept.length < before) {
     const ids = kept.map((s) => s.id);
     st.setSessions(kept);
@@ -84,6 +89,7 @@ export function tidy(st: Store, now: i64, keepDays: i64, sessionDays: i64 = 0): 
 export function tidiedText(t: Tidied): string {
   const parts: string[] = [];
   if (t.sessions > 0) parts.push(`${t.sessions} ended session(s)`);
+  if ((t.titles ?? 0) > 0) parts.push(`${t.titles} handover header title(s) made readable`);
   if (t.trimmed > 0) parts.push(`${t.trimmed} transcript(s) cut to their last ${TRIM_TO} lines`);
   if (t.tasks > 0) parts.push(`${t.tasks} finished task(s)`);
   if (t.agents > 0) parts.push(`${t.agents} agent(s) gone for days`);

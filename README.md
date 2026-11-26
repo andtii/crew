@@ -492,7 +492,10 @@ The hub keeps its state in one file and writes it on every change, so it drops w
 at start and every hour:
 
 - an ended session's transcript after a day (its last 100 lines stay), the session itself after
-  `CREW_KEEP_DAYS` (default 14);
+  `CREW_SESSION_KEEP_DAYS` (default 1; its handover notes stay with the handovers), and one that
+  failed without ever running (a successor whose folder wasn't there) after an hour. *Clear
+  ended* on the Sessions page removes every ended one at once;
+- titles that are a pasted handover header ("#8 28s ago: a (s4) -> b ...") get a readable one;
 - finished tasks (done, failed, cancelled) after `CREW_KEEP_DAYS`, and beyond the newest 500;
 - agents not seen for 3 days that no live session or open task refers to.
 
