@@ -316,6 +316,7 @@ export type State = {
   statSamples?: StatSample[]; // the fleet every 5 minutes, the last day (stats.velt)
   statDays?: DayStat[]; // per day, the last 30 (stats.velt)
   usagePolicy?: UsagePolicy; // crew usage policy
+  defaultModel?: string; // crew model default: what a spawn, handover, cloud start or resume runs without a model of its own ("" = the subscription's)
   memories?: Memory[];
   questions?: Question[];
   nextQuestion?: i64;

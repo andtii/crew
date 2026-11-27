@@ -139,6 +139,9 @@ Profiles on this machine (one per Claude subscription; the runner here offers th
   crew sessions [--all]           running sessions (--all: ended ones too)
   crew remove <session> ...       ended sessions off the hub (their handover notes stay)
   crew model <session> <model>    switch its model (fable, opus, sonnet, haiku, default); same conversation
+  crew model default [<model>|none]
+                                  the crew's default model: every spawn, handover, cloud start and resume
+                                  without a model of its own runs on it (CREW_DEFAULT_MODEL seeds it)
   crew log <session> [--since n] [--follow]   its transcript (--follow: until it waits for input or ends)
   crew say <session> <text>       its next turn (resumes a session that ended)
   crew interrupt <session>        stop its current turn
@@ -930,8 +933,25 @@ async function run(argv: string[]): Promise<void> {
       // crew model <session> <model>: fable, opus, sonnet, haiku, a full id, or default.
       const id = a.positionals[1] ?? "";
       const model = a.positionals[2] ?? "";
+      if (id === "default") {
+        // crew model default [<model>|none]: the crew's default model (crew#48 B10).
+        let who = "operator";
+        try {
+          who = whoAmI(asFlag);
+        } catch (e) {
+          // not a crew session: as the operator
+        }
+        if (model === "") {
+          const snap = JSON.parse<{ defaultModel?: string }>(await call({ op: "snapshot", as: asFlag ?? "" }));
+          console.log((snap.defaultModel ?? "") !== "" ? `the crew's default model: ${snap.defaultModel}` : "no crew default model: sessions run on their subscription's default (crew model default <model> sets one)");
+          return;
+        }
+        const r = JSON.parse<{ model: string }>(await call({ op: "default-model", as: who, model }));
+        console.log(r.model !== "" ? `the crew's default model is ${r.model}: spawns, handovers, cloud starts and resumes without a model of their own run on it` : "no crew default model: sessions run on their subscription's default");
+        return;
+      }
       if (id === "" || model === "") {
-        throw new UsageError("crew model <session> <fable|opus|sonnet|haiku|default|full id>");
+        throw new UsageError("crew model <session> <fable|opus|sonnet|haiku|default|full id>  |  crew model default [<model>|none]");
       }
       const r = JSON.parse<Session>(await call({ op: "session-model", as: whoAmI(asFlag), session: id, model: model === "default" ? "" : model }));
       console.log(sessionLine(r));

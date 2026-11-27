@@ -1,0 +1,54 @@
+import { emptyState, Store, OPERATOR, ProfileInfo } from "../src/store";
+import { runnerJoin, runnerSeen, spawnSession, report, takeCommands, say, handoff, setSessionModel, setDefaultModel, spawnCloud } from "../src/fleet";
+
+const MIN: i64 = 60000;
+
+function setUp(): Store {
+  const st = new Store(emptyState());
+  const info: ProfileInfo[] = [{ name: "claude2", note: "", account: "", loggedIn: true, limitedUntil: 0, limit: "" }];
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 0, ["claude2"], info);
+  st.join("mac-1", "Mac.lan", "darwin", ["mac"], "/x", 0);
+  return st;
+}
+
+// The crew's default model: spawns, handovers, cloud starts and resumes without a model of their
+// own run on it; an asked model still wins; only the operator, coordinator or a maintainer sets it
+// (crew#48 B10).
+export function test_crew_default_model() {
+  const st = setUp();
+  assertThrows(() => setDefaultModel(st, "mac-1", "opus", 0));
+  assertThrows(() => setDefaultModel(st, OPERATOR, "op us; rm", 0));
+  setDefaultModel(st, OPERATOR, "opus", 0);
+  const a = spawnSession(st, "lead", "pc", null, "", "x", "", "", "", 1 * MIN, "claude2", true);
+  const b = spawnSession(st, "lead", "pc", null, "", "y", "", "sonnet", "", 1 * MIN, "claude2", true);
+  assertEq(`${a.model} ${b.model}`, "opus sonnet");
+  const cmds = takeCommands(st, "pc");
+  assertEq(cmds.map((c) => c.model).join(","), "opus,sonnet");
+  report(st, "pc", a.id, [], "working", "ca", -1.0, "", "", 2 * MIN);
+  runnerSeen(st, "pc", 3 * MIN);
+  const h = handoff(st, a.agent, "notes", null, null, "", "", "", "", false, 3 * MIN, "context");
+  assertEq(h.successor.model, "opus");
+  assertEq(spawnCloud(st, OPERATOR, "z", 0, "", "claude2", "https://github.com/x/y", 4 * MIN).model, "opus");
+  setDefaultModel(st, OPERATOR, "none", 5 * MIN);
+  assertEq(spawnSession(st, "lead", "pc", null, "", "w", "", "", "", 5 * MIN, "claude2", true).model, "");
+}
+
+// A session switched with crew model keeps that model when it is resumed after a runner restart;
+// one with no model of its own resumes on the crew default (crew#48 A10).
+export function test_resume_keeps_the_switched_model() {
+  const st = setUp();
+  const s = spawnSession(st, "lead", "pc", null, "", "x", "", "fable", "", 0, "claude2", true);
+  const t = spawnSession(st, "lead", "pc", null, "", "y", "", "", "", 0, "claude2", true);
+  takeCommands(st, "pc");
+  report(st, "pc", s.id, [], "working", "cs", -1.0, "", "", 1 * MIN);
+  report(st, "pc", t.id, [], "working", "ct", -1.0, "", "", 1 * MIN);
+  setSessionModel(st, OPERATOR, s.id, "opus", 2 * MIN);
+  takeCommands(st, "pc");
+  // The runner restarts holding nothing: both are lost; say resumes them.
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 3 * MIN);
+  setDefaultModel(st, OPERATOR, "sonnet", 3 * MIN);
+  say(st, "lead", s.id, "carry on", 4 * MIN);
+  say(st, "lead", t.id, "carry on", 4 * MIN);
+  const c = takeCommands(st, "pc");
+  assertEq(c.map((x) => `${x.session}:${x.kind}:${x.model}`).join(","), `${s.id}:start:opus,${t.id}:start:sonnet`);
+}
