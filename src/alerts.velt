@@ -81,6 +81,21 @@ export function conditions(st: Store, now: i64): Cond[] {
       text: u.text,
     });
   }
+  // Runners that were live just before the hub's last update and haven't reached it since: on
+  // Windows a firewall rule for the old crew.exe path doesn't cover the new one, so the LAN is
+  // cut off while the tunnel still works (crew#48 A11). Not a rollback: a runner may simply be down.
+  const ups = (st.s.updates ?? []).filter((x) => x.outcome === "installed");
+  if (ups.length > 0) {
+    const at = ups[ups.length - 1].at;
+    const lost = st.runners.filter((r) => r.lastSeen < at && at - r.lastSeen < 10 * MIN);
+    if (lost.length > 0 && now - at >= 3 * MIN && now - at < 6 * 60 * MIN) {
+      out.push({
+        key: `update-lost:${at}`, severity: "warning", sustain: false,
+        title: `${lost.map((r) => r.name).join(", ")} lost since the hub update to ${ups[ups.length - 1].to}`,
+        text: `They were live just before it and haven't reached the hub for ${Math.round(((now - at) as f64) / 60000.0)} min. A hub on Windows: its firewall may block the updated crew.exe on the local network (the tunnel still works); install.ps1 -RunHub adds a port rule (TCP 4747, UDP 47470, local subnet) that survives updates. Else check the runners.`,
+      });
+    }
+  }
   // A decision waiting for a person: the alert (and its push) is how they hear about it away.
   for (const q of st.s.questions ?? []) {
     if (q.status === "open" && (q.to ?? "") === "") {
