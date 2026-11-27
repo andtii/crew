@@ -2,7 +2,7 @@
 // changed, plus what the operator is looking at and typing. Every view reads from here.
 
 import { signal, computed } from 'sigx';
-import { MODEL_CHOICES, modelLabel,
+import { MODEL_CHOICES, EFFORT_CHOICES, modelLabel,
     rpc,
     OPERATOR,
     ended,
@@ -47,6 +47,7 @@ export const st = signal({
     notify: false, // browser notifications for new alerts
     publicUrl: '',
     defaultModel: '', // the crew's default model ('' = each subscription's)
+    defaultEffort: '', // the crew's default reasoning effort ('' = Claude Code's)
     hub: null as HubInfo | null,
     pageBuild: null as string | null, // the hub build this page was loaded from (a new one: reload for its dashboard)
 });
@@ -54,6 +55,12 @@ export const st = signal({
 // What the operator is looking at.
 // The session page's tabs (Chat is where it opens).
 export type SessTab = 'chat' | 'details' | 'workers' | 'handoffs';
+
+// The effort menus: "default" first, the crew's when one is set, else Claude Code's own.
+export function effortChoices(): [string, string][] {
+    const d = st.defaultEffort;
+    return [['', d ? `Crew default (${EFFORT_CHOICES.find(([v]) => v === d)?.[1] ?? d})` : 'Default effort'], ...EFFORT_CHOICES];
+}
 
 // The model menus: "default" says what it means here, the crew's default model when one is set.
 export function modelChoices(): [string, string][] {
@@ -93,7 +100,7 @@ export const ui = signal({
 });
 
 export const tr = signal({ id: '', lines: [] as Line[], last: 0 });
-export const sp = signal({ on: '', dir: '', mode: '', model: '', profile: '', prompt: '', repo: '' });
+export const sp = signal({ on: '', dir: '', mode: '', model: '', effort: '', profile: '', prompt: '', repo: '' });
 // The message box: its text, and images pasted or dropped into it (sent with the next message).
 export type Pasted = { mediaType: string; data: string; preview: string };
 export const talk = signal({ text: '', images: [] as Pasted[], busy: false, error: '' });
@@ -253,6 +260,7 @@ export async function refresh() {
     st.coordinatorTodos = s.coordinatorTodos ?? [];
     st.publicUrl = s.publicUrl ?? '';
     st.defaultModel = s.defaultModel ?? '';
+    st.defaultEffort = s.defaultEffort ?? '';
     st.hub = s.hub ?? null;
     if (st.pageBuild === null && s.hub) st.pageBuild = s.hub.build;
     return s.last;
@@ -554,7 +562,7 @@ export async function spawnSession(ev: Event) {
         return;
     }
     try {
-        const s = await rpc<Session>('spawn', { on: sp.on, dir: sp.dir, mode: sp.mode, model: sp.model, profile: sp.profile, text: sp.prompt });
+        const s = await rpc<Session>('spawn', { on: sp.on, dir: sp.dir, mode: sp.mode, model: sp.model, effort: sp.effort, profile: sp.profile, text: sp.prompt });
         sp.prompt = '';
         st.error = '';
         await refresh();

@@ -2,8 +2,8 @@
 // the subscriptions (profiles), the hub's graphs, and updates; one tab at a time.
 
 import type { Runner, ProfileRow, UsageWindow, Agent, Session, StatSample, DayStat } from '../api';
-import { ended } from '../api';
-import { st, ui, msg, lg, now, agents, agentTasks, liveRunners, checking, send, signIn, sendCode, expiresSoon, checkUsage, go, stats, loadStats, type FleetTab } from '../store';
+import { ended, MODEL_CHOICES, EFFORT_CHOICES } from '../api';
+import { st, ui, msg, lg, now, agents, agentTasks, liveRunners, checking, send, signIn, sendCode, expiresSoon, checkUsage, go, stats, loadStats, act, refresh, type FleetTab } from '../store';
 import { ago, liveness, LIVENESS_TEXT, refsIn, osLabel, gb, windowLabel, usagePct, money } from '../util';
 import { Icon, Ref, Meter, Card, Header } from '../ui';
 import { Updates, RunnerUpdate } from './updates';
@@ -246,11 +246,44 @@ function AgentRow(a: Agent) {
 
 // ---------- subscriptions: by runner ----------
 
+// What sessions run on when they don't say: the crew's default model and reasoning effort.
+function SessionDefaults() {
+    return Card(
+        { title: 'Session defaults', count: 'for every spawn, handover and resume that doesn\'t name its own', id: 'fl-defaults' },
+        <div class="box">
+            <div class="row-gap wrap">
+                <label class="field inline-field">
+                    Model
+                    <select
+                        value={st.defaultModel}
+                        onChange={(e: Event) => act('default-model', { model: (e.target as HTMLSelectElement).value || 'none' }).then(refresh)}
+                    >
+                        <option value="">Each subscription's default</option>
+                        {MODEL_CHOICES.filter(([v]) => v !== '').map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                    </select>
+                </label>
+                <label class="field inline-field">
+                    Effort
+                    <select
+                        value={st.defaultEffort}
+                        onChange={(e: Event) => act('default-effort', { effort: (e.target as HTMLSelectElement).value || 'none' }).then(refresh)}
+                    >
+                        <option value="">Claude Code's default</option>
+                        {EFFORT_CHOICES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                    </select>
+                </label>
+            </div>
+            <div class="dim sm">A session started with its own model or effort keeps it. Effort applies when a session starts or resumes; cloud sessions take their routine's.</div>
+        </div>,
+    );
+}
+
 function Subscriptions() {
-    if (st.profiles.length === 0) return <div class="card empty-row">No profiles reported yet.</div>;
+    if (st.profiles.length === 0) return <>{SessionDefaults()}<div class="card empty-row">No profiles reported yet.</div></>;
     const runners = [...new Set(st.profiles.map((p) => p.runner))].sort();
     return (
         <>
+            {SessionDefaults()}
             <div class="row-gap wrap">
                 <span class="dim sm">Usage as each runner last read it; the runners check every 10 minutes.</span>
                 <button class="btn sm push" onClick={checkUsage} disabled={checking.on} title="Asks each profile whether it is signed in and how much usage is left (free, no model call)">

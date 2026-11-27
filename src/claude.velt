@@ -9,7 +9,17 @@ import { existsSync } from "velt/fs";
 import { UsageWindow } from "./store";
 
 // The arguments that start (or resume) a session.
-export function claudeArgs(mode: string, model: string, resume: string, system: string = ""): string[] {
+// Claude Code's reasoning effort levels (--effort). Functions, not a module-level list: the hub
+// checks them under its store lock, where module state can't be used.
+export function validEffort(e: string): bool {
+  return e === "low" || e === "medium" || e === "high" || e === "xhigh" || e === "max";
+}
+
+export function effortsText(): string {
+  return "low, medium, high, xhigh, max";
+}
+
+export function claudeArgs(mode: string, model: string, resume: string, system: string = "", effort: string = ""): string[] {
   const a = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--permission-mode", mode];
   // crew's intro and the session's memories: in the system prompt, so the first message stays
   // what was asked (a slash command such as /maintain still runs).
@@ -21,6 +31,9 @@ export function claudeArgs(mode: string, model: string, resume: string, system: 
   a.push("--disallowedTools", "AskUserQuestion");
   if (model !== "") {
     a.push("--model", model);
+  }
+  if (effort !== "") {
+    a.push("--effort", effort);
   }
   if (resume !== "") {
     a.push("--resume", resume);

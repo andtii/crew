@@ -9,7 +9,7 @@ import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe } from "./github";
 import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow, MachineStats, Session } from "./store";
-import { LineIn, runner, profileRows, applyUsage, stallCheck, setDefaultModel, cloudOf, cloudAsSession, cloudBrief2, cloudSay, cloudStop, cloudLines, cloudNote, removeClouds, wakeIdle, clearLimit, setUsagePolicy, policyText, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, getMemory, setMemory, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask, spawnCloud, cloudReport, cloudStarted } from "./fleet";
+import { LineIn, runner, profileRows, applyUsage, setSessionEffort, setDefaultEffort, stallCheck, setDefaultModel, cloudOf, cloudAsSession, cloudBrief2, cloudSay, cloudStop, cloudLines, cloudNote, removeClouds, wakeIdle, clearLimit, setUsagePolicy, policyText, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, getMemory, setMemory, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask, spawnCloud, cloudReport, cloudStarted } from "./fleet";
 import { say } from "./log";
 import { runTunnel } from "./tunnel";
 import { cloudScript, extraCa } from "./cloud";
@@ -56,6 +56,7 @@ export type Rpc = {
   on?: string;
   mode?: string;
   model?: string;
+  effort?: string;
   roots?: string[];
   bypass?: bool;
   ids?: string[];
@@ -211,6 +212,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
         handoffs: (st.s.handoffs ?? []).slice((st.s.handoffs ?? []).length > 20 ? (st.s.handoffs ?? []).length - 20 : 0),
         coordinatorSetup: st.s.coordinator ?? null,
         defaultModel: st.s.defaultModel ?? "",
+        defaultEffort: st.s.defaultEffort ?? "",
         cloudStarts: (st.s.cloudStarts ?? []).map((x) => cloudBrief2(x)),
         coordinatorTodos: coordinatorOf(st) != null ? todosFor(st, (coordinatorOf(st) as Session).agent, now) : [],
         memories: st.s.memories ?? [],
@@ -310,6 +312,10 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       return ok({ ok: true, repo });
     case "probe-usage":
       return ok({ asked: probeUsage(st, orNull(r.on), now) });
+    case "session-effort":
+      return ok(summary(setSessionEffort(st, need(r.as, "name"), need(r.session, "session"), fresh(r.effort ?? ""), now)));
+    case "default-effort":
+      return ok({ effort: setDefaultEffort(st, need(r.as, "name"), fresh(r.effort ?? ""), now) });
     case "default-model":
       return ok({ model: setDefaultModel(st, need(r.as, "name"), fresh(r.model ?? ""), now) });
     case "usage-policy": {
@@ -355,7 +361,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       if ((r.task ?? 0) > 0) {
         return ok(summary(spawnForTask(st, need(r.as, "name"), r.task ?? 0, orNull(r.on), orNull(r.os), r.dir ?? "", r.mode ?? "", r.model ?? "", r.profile ?? "", r.force ?? false, now)));
       }
-      return ok(summary(spawnSession(st, need(r.as, "name"), orNull(r.on), orNull(r.os), r.dir ?? "", r.text ?? "", r.mode ?? "", r.model ?? "", r.title ?? "", now, r.profile ?? "", r.force ?? false, r.role ?? "", r.tags ?? [], "", r.keep ?? false)));
+      return ok(summary(spawnSession(st, need(r.as, "name"), orNull(r.on), orNull(r.os), r.dir ?? "", r.text ?? "", r.mode ?? "", r.model ?? "", r.title ?? "", now, r.profile ?? "", r.force ?? false, r.role ?? "", r.tags ?? [], "", r.keep ?? false, fresh(r.effort ?? ""))));
     case "coordinator-keep": {
       const c = st.s.coordinator;
       if (c == null) {
@@ -636,6 +642,9 @@ export async function startHub(port: number, dataPath: string, token: string, gh
   const initial = new Store(load(dataPath, logPath));
   initial.noAutoHandoff = setting("CREW_AUTO_HANDOFF") === "0";
   // The crew's default model, from ~/.crew/env until someone sets one (crew model default).
+  if (initial.s.defaultEffort == null && setting("CREW_DEFAULT_EFFORT") !== "") {
+    initial.s.defaultEffort = setting("CREW_DEFAULT_EFFORT");
+  }
   if (initial.s.defaultModel == null && setting("CREW_DEFAULT_MODEL") !== "") {
     initial.s.defaultModel = setting("CREW_DEFAULT_MODEL");
   }

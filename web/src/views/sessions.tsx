@@ -2,7 +2,7 @@
 
 import { signal } from 'sigx';
 import { MODES, MODEL_CHOICES, ended, modelLabel, sessionModel, cloudUrl, cloudAsSession, type Session, type Line, type HandoffRecord } from '../api';
-import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage, toBottom, type SessTab, modelChoices } from '../store';
+import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage, toBottom, type SessTab, modelChoices, effortChoices } from '../store';
 import { ago, osLabel, money } from '../util';
 import { Icon, Header } from '../ui';
 import { Markdown } from '../markdown';
@@ -267,6 +267,14 @@ function SpawnOrEmpty(empty: boolean) {
                         {modelChoices().map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                     </select>
                 </label>
+                {sp.on !== CLOUD && (
+                    <label class="field">
+                        Effort
+                        <select model={() => sp.effort}>
+                            {effortChoices().map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                        </select>
+                    </label>
+                )}
             </div>
             {sp.on === CLOUD ? (
                 <label class="field">
@@ -634,6 +642,7 @@ function Detail(cur: Session, workers: Session[]) {
         ['Profile', cur.profile || 'default'],
         ['Mode', cur.mode],
         ['Model', `${sessionModel(cur)}${cur.wantModel ? ` (asked ${modelLabel(cur.wantModel)}: its week is used up, back when it resets)` : ''}`],
+        ['Effort', cur.effort || (st.defaultEffort ? `crew default (${st.defaultEffort})` : 'Claude Code default')],
         ['Folder', cur.dir],
         ['Cost', money(cur.cost)],
         ['Work', `${cur.turns} turns · ${cur.steps ?? 0} steps`],
@@ -931,7 +940,18 @@ function Composer(cur: Session, live: boolean, winding: boolean) {
                         {cur.model && !MODEL_CHOICES.some(([v]) => v === cur.model) && <option value={cur.model}>{modelLabel(cur.model)}</option>}
                     </select>
                 </label>
-                <span>{cur.mode}</span>
+                <label class="ctl-model" title={live ? 'Reasoning effort: Claude Code takes it when a session starts, so it applies from its next start (a resume)' : 'It resumes on this effort'}>
+                    <span class="sr-only">Effort</span>
+                    <select
+                        value={cur.effort ?? ''}
+                        onChange={(e: Event) => {
+                            const v = (e.target as HTMLSelectElement).value;
+                            if (v !== (cur.effort ?? '')) act('session-effort', { session: cur.id, effort: v || 'default' }).then(refresh);
+                        }}
+                    >
+                        {effortChoices().map(([v, l]) => <option key={v} value={v}>{l === 'Default effort' ? 'Default effort' : l.startsWith('Crew default') ? l : `${l} effort`}</option>)}
+                    </select>
+                </label>
             </div>
         </div>
     );
