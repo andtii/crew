@@ -404,7 +404,7 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, no
   // crew's intro and the memories go into the system prompt (every start, also a resume: the
   // memories may have changed); the first message is exactly what was asked.
   const system = `${intro(c, o.name)}${platform() === "win32" ? MSYS_NOTE : ""}${c.system ?? ""}`.trim();
-  for (const a of claudeArgs(c.mode, c.model, c.resume, system)) {
+  for (const a of claudeArgs(c.mode, c.model, c.resume, system, c.effort ?? "")) {
     args.push(a);
   }
   const env = new Map<string, string>();

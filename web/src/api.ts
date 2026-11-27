@@ -182,7 +182,8 @@ export type Session = {
     wantModel?: string;
     profile?: string;
     agent: string;
-    status: 'queued' | 'starting' | 'working' | 'idle' | 'stopping' | 'exited' | 'failed' | 'lost' | 'cloud'; // cloud: a cloud session crew started, on the crew
+    status: 'queued' | 'starting' | 'working' | 'idle' | 'stopping' | 'exited' | 'failed' | 'lost' | 'cloud';
+    effort?: string; // its reasoning effort ('' = the default) // cloud: a cloud session crew started, on the crew
     claudeId: string;
     cost: number;
     turns: number;
@@ -235,6 +236,7 @@ export function ended(s: Session): boolean {
 }
 
 export type Snapshot = {
+    defaultEffort?: string; // the crew's default reasoning effort (crew effort default)
     defaultModel?: string; // the crew's default model (crew model default)
     agents: Agent[];
     tasks: Task[];
@@ -340,6 +342,15 @@ export const MODEL_CHOICES: [string, string][] = [
     ['opus', 'Opus'],
     ['sonnet', 'Sonnet'],
     ['haiku', 'Haiku'],
+];
+
+// Claude Code's reasoning effort levels (--effort).
+export const EFFORT_CHOICES: [string, string][] = [
+    ['low', 'Low'],
+    ['medium', 'Medium'],
+    ['high', 'High'],
+    ['xhigh', 'Extra high'],
+    ['max', 'Max'],
 ];
 
 const FAMILIES = ['fable', 'opus', 'sonnet', 'haiku'];

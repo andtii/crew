@@ -5,7 +5,7 @@
 import { countCost, countTurn, countStarted, countHandoff } from "./stats";
 import { modelFor, modelOutUntil, familyOf, scopedFamily, modelLabel, plainModel, windowName } from "./models";
 import { cloudBrief, sessionUrl } from "./cloudstart";
-import { ImageIn, checkImages } from "./claude";
+import { ImageIn, checkImages, validEffort, effortsText } from "./claude";
 import { CloudStart, Store, Runner, Session, Command, Line, CrewError, OPERATOR, COORDINATOR, UsagePolicy, ProfileInfo, UsageWindow, Task, Agent, LoginRecord, Memory } from "./store";
 
 // Claude Code's permission modes a session can run in. bypassPermissions (the default) only on
@@ -74,6 +74,7 @@ function queue(st: Store, s: Session, kind: string, text: string, resume: string
   st.s.nextCommand = n + 1;
   st.commands.push({
     n, runner: s.runner, session: s.id, kind, text, dir: ownCopy(folderFor(s.dir, s.os)), mode: s.mode, model: s.model,
+    effort: kind === "start" ? crewEffort(st, s.effort ?? "") : "",
     resume, profile: s.profile ?? "", agent: s.agent, by: s.by, images, tags,
     system: kind === "start" ? systemFor(st, s.role ?? "") : "",
   });
@@ -431,6 +432,43 @@ export function clearLimit(st: Store, who: string, name: string, on: string | nu
   return out;
 }
 
+// The reasoning effort to start with when none was asked for: the crew's default.
+export function crewEffort(st: Store, asked: string): string {
+  return asked !== "" ? ownCopy(asked) : ownCopy(st.s.defaultEffort ?? "");
+}
+
+// `crew effort <session> <level|default>`: Claude Code takes the effort when it starts, so a live
+// session runs on it from its next start (a resume); an ended one resumes on it.
+export function setSessionEffort(st: Store, who: string, id: string, effort: string, now: i64): Session {
+  const s = session(st, id);
+  if (!mayControlSession(st, s, who)) {
+    throw new CrewError(403, `only ${s.by} (who started it), the coordinator, a trusted member or the operator changes ${s.id}'s effort`);
+  }
+  const e = effort === "default" ? "" : effort.trim();
+  if (e !== "" && !validEffort(e)) {
+    throw new CrewError(400, `unknown effort ${e} (${effortsText()}, or default)`);
+  }
+  s.effort = ownCopy(e);
+  addLine(s, now, "system", `effort: ${e !== "" ? e : "the default"} (by ${who}${ended(s) ? "; it resumes on it" : "; from its next start: Claude Code takes it when a session starts"})`);
+  s.updated = now;
+  return s;
+}
+
+// `crew effort default <level|none>`: the operator, the coordinator or a maintainer.
+export function setDefaultEffort(st: Store, who: string, effort: string, now: i64): string {
+  const a = st.agent(who);
+  if (who !== OPERATOR && who !== st.lead() && !(a != null && a.tags.includes("maintainer"))) {
+    throw new CrewError(403, "only the operator, the coordinator or a maintainer sets the crew's default effort");
+  }
+  const e = effort === "none" || effort === "default" ? "" : effort.trim();
+  if (e !== "" && !validEffort(e)) {
+    throw new CrewError(400, `unknown effort ${e} (${effortsText()}, or none)`);
+  }
+  st.s.defaultEffort = ownCopy(e);
+  st.emit(now, "session.model", who, COORDINATOR, 0, e !== "" ? `the crew's default effort is ${e} (set by ${who}): sessions without one of their own start on it` : `no crew default effort any more (set by ${who})`);
+  return e;
+}
+
 // The model to run when none was asked for: the crew's default (crew#48 B10).
 export function crewModel(st: Store, asked: string): string {
   return asked !== "" ? asked : ownCopy(st.s.defaultModel ?? "");
@@ -705,7 +743,10 @@ export function coordinatorOf(st: Store): Session | null {
   return out;
 }
 
-export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64, asked: string = "", force: bool = false, role: string = "", tags: string[] = [], replacing: string = "", keep: bool = false): Session {
+export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64, asked: string = "", force: bool = false, role: string = "", tags: string[] = [], replacing: string = "", keep: bool = false, effort: string = ""): Session {
+  if (effort !== "" && !validEffort(effort)) {
+    throw new CrewError(400, `unknown effort ${effort} (${effortsText()})`);
+  }
   if (role !== "" && role !== "coordinator") {
     throw new CrewError(400, `unknown role ${role} (coordinator)`);
   }
@@ -763,6 +804,9 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
     mode: m, model: ownCopy(runs), profile, agent: `${r.name}-${id}`, status: "queued", claudeId: "", cost: 0.0, turns: 0,
     exit: "", created: now, updated: now, lines: [], nextLine: 1,
   };
+  if (effort !== "" || (st.s.defaultEffort ?? "") !== "") {
+    s.effort = crewEffort(st, effort);
+  }
   if (runs !== model) {
     s.wantModel = ownCopy(model);
     addLine(s, now, "system", `runs on ${modelLabel(runs)}: the ${modelLabel(model)} week on ${profile} is used up (back to ${modelLabel(model)} when it resets)`);
@@ -1081,7 +1125,7 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
   const inherited = dir !== "" ? dir : (me != null && !moved ? plausibleDir(me.dir) : "");
   const next = spawnSession(st, by, target, os, inherited, `${header}${brief}`,
     mode !== "" ? mode : (me != null ? me.mode : ""), model !== "" ? model : (me != null ? me.model : ""), role, now, profile,
-    !keep, me != null ? (me.role ?? "") : "", me != null ? (me.tags ?? []) : [], me != null ? me.id : "");
+    !keep, me != null ? (me.role ?? "") : "", me != null ? (me.tags ?? []) : [], me != null ? me.id : "", false, me != null ? (me.effort ?? "") : "");
   next.continues = me != null ? me.id : who;
   for (const x of mine) {
     x.by = next.agent;
@@ -1273,7 +1317,7 @@ export function summary(s: Session): Session {
     id: s.id, runner: s.runner, os: s.os, dir: s.dir, by: s.by, title: s.title, mode: s.mode,
     model: s.model, profile: s.profile, agent: s.agent, status: s.status, claudeId: s.claudeId, cost: s.cost,
     turns: s.turns, steps: s.steps ?? 0, context: s.context ?? 0, tokensOut: s.tokensOut ?? 0, tokensSpent: s.tokensSpent ?? 0, runModel: s.runModel ?? "", wantModel: s.wantModel ?? "", exit: s.exit, created: s.created, updated: s.updated, lines: [], nextLine: s.nextLine,
-    continues: s.continues ?? "", relievedAt: s.relievedAt ?? 0, role: s.role ?? "", tags: s.tags ?? [],
+    continues: s.continues ?? "", relievedAt: s.relievedAt ?? 0, role: s.role ?? "", tags: s.tags ?? [], effort: s.effort ?? "",
   };
 }
 

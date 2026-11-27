@@ -1,5 +1,6 @@
 import { emptyState, Store, OPERATOR, ProfileInfo } from "../src/store";
-import { runnerJoin, runnerSeen, spawnSession, report, takeCommands, say, handoff, setSessionModel, setDefaultModel, spawnCloud } from "../src/fleet";
+import { runnerJoin, runnerSeen, spawnSession, report, takeCommands, say, handoff, setSessionModel, setDefaultModel, spawnCloud, setSessionEffort, setDefaultEffort } from "../src/fleet";
+import { claudeArgs } from "../src/claude";
 
 const MIN: i64 = 60000;
 
@@ -51,4 +52,29 @@ export function test_resume_keeps_the_switched_model() {
   say(st, "lead", t.id, "carry on", 4 * MIN);
   const c = takeCommands(st, "pc");
   assertEq(c.map((x) => `${x.session}:${x.kind}:${x.model}`).join(","), `${s.id}:start:opus,${t.id}:start:sonnet`);
+}
+
+// Reasoning effort: --effort on the start; a session's own wins over the crew's default; a handover
+// keeps it; a change applies at the next start (a resume); bad levels are refused.
+export function test_effort() {
+  const st = setUp();
+  assertEq(claudeArgs("auto", "opus", "", "", "high").join(" ").includes("--effort high"), true);
+  assertEq(claudeArgs("auto", "opus", "", "").join(" ").includes("--effort"), false);
+  assertThrows(() => spawnSession(st, "lead", "pc", null, "", "x", "", "", "", 0, "claude2", true, "", [], "", false, "huge"));
+  assertThrows(() => setDefaultEffort(st, "mac-1", "high", 0));
+  setDefaultEffort(st, OPERATOR, "medium", 0);
+  const a = spawnSession(st, "lead", "pc", null, "", "x", "", "", "", 0, "claude2", true);
+  const b = spawnSession(st, "lead", "pc", null, "", "y", "", "", "", 0, "claude2", true, "", [], "", false, "max");
+  assertEq(takeCommands(st, "pc").map((c) => c.effort ?? "").join(","), "medium,max");
+  report(st, "pc", b.id, [], "working", "cb", -1.0, "", "", 1 * MIN);
+  runnerSeen(st, "pc", 2 * MIN);
+  assertEq(handoff(st, b.agent, "notes", null, null, "", "", "", "", false, 2 * MIN, "context").successor.effort ?? "", "max");
+  takeCommands(st, "pc");
+  report(st, "pc", a.id, [], "working", "ca", -1.0, "", "", 3 * MIN);
+  assertEq(setSessionEffort(st, OPERATOR, a.id, "xhigh", 3 * MIN).effort ?? "", "xhigh");
+  assertEq(takeCommands(st, "pc").length, 0);
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 4 * MIN);
+  say(st, "lead", a.id, "go on", 5 * MIN);
+  assertEq(takeCommands(st, "pc").find((c) => c.session === a.id)?.effort ?? "", "xhigh");
+  assertThrows(() => setSessionEffort(st, OPERATOR, a.id, "huge", 6 * MIN));
 }

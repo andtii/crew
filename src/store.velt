@@ -139,6 +139,7 @@ export type Command = {
   mode: string;
   model: string;
   resume: string; // Claude's session id, to resume
+  effort?: string; // a start: --effort (low | medium | high | xhigh | max; "" = Claude Code's default)
   profile?: string; // the Claude Code profile to run under ("" = the runner's default)
   agent: string; // the crew name the session joins as
   by: string; // who spawned it
@@ -197,6 +198,7 @@ export type Session = {
   context?: i64; // tokens in its context now (the last prompt it sent, cache included)
   runModel?: string; // the model Claude Code says it runs (model is what was asked, "" = its default)
   wantModel?: string; // the model asked for, while crew runs another because its week is used up
+  effort?: string; // its reasoning effort (low | medium | high | xhigh | max; "" = the crew's default, else Claude Code's)
   tokensOut?: i64; // output tokens, all turns
   tokensSpent?: i64; // every token sent and written, all turns
   contextWarned?: i64; // told about its context (automatic handovers off)
@@ -317,6 +319,7 @@ export type State = {
   statSamples?: StatSample[]; // the fleet every 5 minutes, the last day (stats.velt)
   statDays?: DayStat[]; // per day, the last 30 (stats.velt)
   usagePolicy?: UsagePolicy; // crew usage policy
+  defaultEffort?: string; // crew effort default: the reasoning effort sessions start with ("" = Claude Code's)
   defaultModel?: string; // crew model default: what a spawn, handover, cloud start or resume runs without a model of its own ("" = the subscription's)
   memories?: Memory[];
   questions?: Question[];

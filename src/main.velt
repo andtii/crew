@@ -131,7 +131,7 @@ Profiles on this machine (one per Claude subscription; the runner here offers th
                                   link to open on any device; then crew profile code <id> <code>
 
   crew spawn <prompt> [--on <runner>] [--os darwin|linux|win32] [--dir <d>] [--mode bypassPermissions|auto|acceptEdits|plan|default]
-             [--profile <name>|any] [--model <m>] [--title <t>] [--body-file <f>]
+             [--profile <name>|any] [--model <m>] [--effort <level>] [--title <t>] [--body-file <f>]
                                   --profile any: the ready profile with the most usage left, then
                                   the fewest sessions on its account (a full machine only with --force)
                                   start a session (mode: bypassPermissions unless the runner has --no-bypass,
@@ -139,6 +139,10 @@ Profiles on this machine (one per Claude subscription; the runner here offers th
   crew sessions [--all]           running sessions (--all: ended ones too)
   crew remove <session> ...       ended sessions off the hub (their handover notes stay)
   crew model <session> <model>    switch its model (fable, opus, sonnet, haiku, default); same conversation
+  crew effort <session> <level>   its reasoning effort: low, medium, high, xhigh, max, default (from its
+                                  next start: Claude Code takes it when a session starts or resumes)
+  crew effort default [<level>|none]
+                                  the crew's default effort for sessions without one (CREW_DEFAULT_EFFORT seeds it)
   crew model default [<model>|none]
                                   the crew's default model: every spawn, handover, cloud start and resume
                                   without a model of its own runs on it (CREW_DEFAULT_MODEL seeds it)
@@ -257,6 +261,7 @@ function parser(): ArgParser {
     .option("profile", {})
     .option("profiles", {})
     .option("owner", {})
+    .option("effort", {})
     .option("default-profile", {})
     .option("note", {})
     .flag("default", {})
@@ -906,7 +911,7 @@ async function run(argv: string[]): Promise<void> {
       const s = JSON.parse<Session>(await call({
         op: "spawn", as: whoAmI(asFlag), text: prompt, on: a.get("on") ?? "", os: a.get("os") ?? "",
         dir: a.get("dir") ?? "", mode: a.get("mode") ?? "", model: a.get("model") ?? "", title: a.get("title") ?? "",
-        profile: a.get("profile") ?? "", force: a.flag("force"),
+        profile: a.get("profile") ?? "", force: a.flag("force"), effort: a.get("effort") ?? "",
         role: a.flag("coordinator") ? "coordinator" : "", tags: tagList(a.get("tags")), keep: a.flag("keep"),
         task: a.getInt("task") ?? 0,
       }));
@@ -929,6 +934,33 @@ async function run(argv: string[]): Promise<void> {
       for (const c of list.slice(list.length > 20 ? list.length - 20 : 0)) {
         console.log(`${c.id} ${c.status} ${c.runner}/${c.profile}${c.model !== "" ? ` ${c.model}` : ""}${c.agent !== "" ? ` as ${c.agent}` : ""}${c.session !== "" ? ` ${sessionUrl(c.session)}` : ""}: ${c.title}  (by ${c.by}, ${ago(c.updated)})${c.error !== "" ? `  [${c.error}]` : ""}`);
       }
+      return;
+    }
+    case "effort": {
+      // crew effort <session> <level|default> | crew effort default [<level>|none]
+      const id = a.positionals[1] ?? "";
+      const level = a.positionals[2] ?? "";
+      let who = "operator";
+      try {
+        who = whoAmI(asFlag);
+      } catch (e) {
+        // not a crew session: as the operator
+      }
+      if (id === "default") {
+        if (level === "") {
+          const snap = JSON.parse<{ defaultEffort?: string }>(await call({ op: "snapshot", as: asFlag ?? "" }));
+          console.log((snap.defaultEffort ?? "") !== "" ? `the crew's default effort: ${snap.defaultEffort}` : "no crew default effort: sessions start on Claude Code's (crew effort default <level> sets one)");
+          return;
+        }
+        const r = JSON.parse<{ effort: string }>(await call({ op: "default-effort", as: who, effort: level }));
+        console.log(r.effort !== "" ? `the crew's default effort is ${r.effort}: sessions without one of their own start on it` : "no crew default effort: sessions start on Claude Code's");
+        return;
+      }
+      if (id === "" || level === "") {
+        throw new UsageError("crew effort <session> <low|medium|high|xhigh|max|default>  |  crew effort default [<level>|none]");
+      }
+      const s = JSON.parse<Session>(await call({ op: "session-effort", as: who, session: id, effort: level }));
+      console.log(`${s.id}: effort ${(s.effort ?? "") !== "" ? s.effort : "default"}${["exited", "failed", "lost"].includes(s.status) ? " (it resumes on it)" : " from its next start (Claude Code takes the effort when a session starts)"}`);
       return;
     }
     case "model": {

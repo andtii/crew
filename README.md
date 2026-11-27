@@ -387,6 +387,16 @@ one (Fable, then Opus, then Sonnet), a new session asking for it starts on the n
 once that week resets. The session's page says so (*asked Fable: its week is used up*). Only the shared
 session and week windows take a profile out.
 
+**Crew defaults.** `crew model default opus` and `crew effort default high` (or Fleet > Subscriptions >
+*Session defaults*) set what every spawn, handover, cloud start and resume runs on when it doesn't name its
+own; `none` clears them, and `CREW_DEFAULT_MODEL` / `CREW_DEFAULT_EFFORT` in the hub's `~/.crew/env` seed
+them until then.
+
+**Reasoning effort.** `crew spawn --effort low|medium|high|xhigh|max` (the New session form's **Effort**),
+or `crew effort <session> <level>` (the menu beside the model in its chat). Claude Code takes the effort when
+a session starts, so a change to a running one applies from its next start, a resume; a handover keeps it.
+Cloud sessions run on their routine's.
+
 ## Running unattended (away from the machine)
 
 For a hub, runner and coordinator that keep going while nobody is at the machine:
