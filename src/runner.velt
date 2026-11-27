@@ -628,6 +628,10 @@ async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now:
     spawn(probe(o, c.profile ?? "", now, auth.clone()));
     return;
   }
+  if (c.kind === "cloud-say") {
+    spawn(cloudSay(o, c, now));
+    return;
+  }
   if (c.kind === "cloud") {
     spawn(cloudStart(o, c, now));
     return;
@@ -1022,6 +1026,68 @@ async function routineCall(o: RunnerOptions, c: Command, now: Offer, trigger: st
     // its answer is what counts
   }
   return parseOutcome(out, trigger, env);
+}
+
+type SentOut = { ok?: bool };
+
+// `--output-format json` answers {"ok": true, "session_id": ..., "url": ...} when it went through.
+export function sentOk(out: string): bool {
+  for (const l of out.split("\n")) {
+    const t = l.trim();
+    if (!t.startsWith("{")) {
+      continue;
+    }
+    try {
+      if (JSON.parse<SentOut>(t).ok ?? false) {
+        return true;
+      }
+    } catch (e) {
+      // not that line
+    }
+  }
+  return false;
+}
+
+// A message into a cloud session this runner started: `claude -p <text> --cloud <session>` under
+// its profile posts it as the next turn (it doesn't wait for the answer: the session's own hooks
+// send its chat to the hub). Only a failure is reported.
+async function cloudSay(o: RunnerOptions, c: Command, now: Offer): Promise<void> {
+  const p = profileFor(now.profiles, c.profile ?? "");
+  const exe = resolveClaude(o.claude);
+  const args: string[] = [];
+  for (const a of exe.pre) {
+    args.push(a);
+  }
+  for (const a of ["-p", c.text, "--cloud", c.resume, "--output-format", "json"]) {
+    args.push(a);
+  }
+  const env2 = new Map<string, string>();
+  env2.set("CREW_DISABLE", "1");
+  if (p != null && p.dir !== "") {
+    env2.set("CLAUDE_CONFIG_DIR", p.dir);
+  }
+  let why = "";
+  try {
+    const child = spawnChild(exe.program, args, { cwd: o.home, env: env2, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const out = await timeout(readAll(child), 120000);
+    let code: i64 = -1;
+    try {
+      code = await child.wait();
+    } catch (e) {
+      // its answer is what counts
+    }
+    if (code !== 0 || !sentOk(out)) {
+      why = `could not send to the cloud session: ${clip(out.trim().split("\n")[0], 300)}`;
+    }
+  } catch (e) {
+    why = `could not send to the cloud session: ${e.message}`;
+  }
+  tell(o.log, `crew runner ${o.name}: ${c.session} cloud-say ${why === "" ? "sent" : why}`);
+  try {
+    await call({ op: "cloud-note", as: o.name, session: c.session, text: why });
+  } catch (e) {
+    // the hub hears of it next time, or not
+  }
 }
 
 async function readAll(child: ChildProcess): Promise<string> {

@@ -188,10 +188,14 @@ Loose ends (what you still have to follow up; the hub reminds you with REMIND li
   crew answer <id> <n | text>     answer one: an option's number, or your own words
 
 The coordinator and memory:
-  crew spawn --cloud <brief>|--task <id> [--model m] [--profile p|any] [--repo url]
+  crew spawn --cloud <brief>|--task <id> [--model m] [--profile p|any] [--on runner] [--repo url]
                                   a Claude Code cloud session, started by a runner's profile (CREW_CLOUD_ENV,
                                   CREW_CLOUD_REPO); it joins the crew and takes the task
   crew cloud                      the cloud sessions crew started
+  crew log c<n> | crew say c<n> <text> | crew stop c<n> | crew remove c<n>
+                                  a cloud session's chat (its hooks send it), a message into it
+                                  (through its runner), stop (it pushes, reports and leaves),
+                                  off the hub once it ended; archiving it is on claude.ai only
   crew spawn --task <id> [...]    a session for task #id: its brief, its model; the task is assigned to it
   crew spawn ... --coordinator    start the coordinator: one at a time, joins as maintainer and
                                   github (or --tags), passes the role on when it hands over
@@ -886,7 +890,7 @@ async function run(argv: string[]): Promise<void> {
         }
         const cs = JSON.parse<CloudStart>(await call({
           op: "cloud-spawn", as: whoAmI(asFlag), text: prompt, task: a.getInt("task") ?? 0, model: a.get("model") ?? "",
-          profile: a.get("profile") ?? "any", repo: a.get("repo") ?? "",
+          profile: a.get("profile") ?? "any", repo: a.get("repo") ?? "", on: a.get("on") ?? "",
         }));
         console.log(`${cs.id} queued: ${cs.runner}/${cs.profile} starts a cloud session${cs.model !== "" ? ` on ${cs.model}` : ""} in ${cs.repo}; CLOUD lines on your watch say when it started and joined (crew cloud lists them)`);
         return;

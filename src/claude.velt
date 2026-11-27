@@ -436,3 +436,57 @@ export function agentBrief(input: JsonValue | null): string {
   const bg = input != null && (input.get("run_in_background")?.asBool() ?? false) ? " (background)" : "";
   return `${kind !== "" ? `${kind}: ` : ""}${what}${bg}`;
 }
+
+// A session's own transcript (the JSONL file Claude Code keeps, which hooks are given as
+// transcript_path) as transcript lines: what was said to it, what it said and did. For cloud
+// sessions, whose chat crew can't otherwise see (cloudlog in session.velt).
+export function transcriptLines(jsonl: string): Out[] {
+  const out: Out[] = [];
+  for (const raw of jsonl.split("\n")) {
+    const t = raw.trim();
+    if (t === "" || !t.startsWith("{")) {
+      continue;
+    }
+    let v = JsonValue.object();
+    try {
+      v = JsonValue.parse(t);
+    } catch (e) {
+      continue;
+    }
+    const type = str(v, "type");
+    if (type !== "user" && type !== "assistant") {
+      continue;
+    }
+    const meta = v.get("isMeta");
+    if (meta != null && meta.isBool() && (meta.asBool() ?? false)) {
+      continue;
+    }
+    const msg = v.get("message");
+    const content = msg == null ? null : msg.get("content");
+    if (type === "user" && content != null && content.isString()) {
+      const text = (content.asString() ?? "").trim();
+      // What the user typed; not the harness's own notes (<command-name>, <system-reminder>, ...).
+      if (text !== "" && !text.startsWith("<")) {
+        out.push({ kind: "user", text: clip(text, 4000) });
+      }
+      continue;
+    }
+    if (type === "user" && content != null && content.isArray()) {
+      // Typed text arrives as text blocks; tool results go through parseFrame.
+      let said = "";
+      for (let i: i64 = 0; i < content.len(); i++) {
+        const b = content.at(i);
+        if (str(b, "type") === "text") {
+          said = `${said}${said !== "" ? "\n" : ""}${str(b, "text")}`;
+        }
+      }
+      if (said.trim() !== "" && !said.trim().startsWith("<")) {
+        out.push({ kind: "user", text: clip(said.trim(), 4000) });
+      }
+    }
+    for (const l of parseFrame(t).lines) {
+      out.push(l);
+    }
+  }
+  return out;
+}

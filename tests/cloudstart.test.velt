@@ -1,5 +1,7 @@
 import { emptyState, Store, OPERATOR, ProfileInfo, COORDINATOR } from "../src/store";
-import { runnerJoin, runnerSeen, takeCommands, spawnCloud, cloudReport, cloudStarted } from "../src/fleet";
+import { runnerJoin, runnerSeen, takeCommands, spawnCloud, cloudReport, cloudStarted, cloudLines, cloudSay, cloudStop, removeClouds, cloudAsSession, cloudOf } from "../src/fleet";
+import { transcriptLines } from "../src/claude";
+import { sentOk } from "../src/runner";
 import { instructions, parseOutcome, createBody, uuidFrom, cloudBrief } from "../src/cloudstart";
 
 const MIN: i64 = 60000;
@@ -71,4 +73,61 @@ export function test_routine_bodies_and_answers() {
   assertEq(bad.error, "not found");
   assert(parseOutcome("I could not", "", "").error.startsWith("no session"));
   assert(cloudBrief("c3", "op", 0, "x").includes("crew started c3"));
+}
+
+// A cloud session's own transcript (the JSONL its hooks are given) as chat lines: what was typed,
+// what it said and did; not the harness's notes or meta lines.
+export function test_transcript_lines() {
+  const jsonl = [
+    `{"type":"user","message":{"role":"user","content":"run crew who"},"uuid":"1"}`,
+    `{"type":"user","isMeta":true,"message":{"role":"user","content":"<local-command-caveat>x</local-command-caveat>"}}`,
+    `{"type":"user","message":{"role":"user","content":"<system-reminder>hook said</system-reminder>"}}`,
+    `{"type":"assistant","message":{"model":"claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"Running it."},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"crew who"}}]}}`,
+    `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"cloud-a7ba linux"}]}}`,
+    `{"type":"summary","summary":"x"}`,
+    `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"thanks"}]}}`,
+    `not json`,
+  ].join("\n");
+  const ls = transcriptLines(jsonl);
+  assertEq(ls.map((l) => l.kind).join(","), "user,assistant,tool,tool-result,user");
+  assertEq(ls[0].text, "run crew who");
+  assertEq(ls[4].text, "thanks");
+}
+
+// Its chat on the hub, a message into it (through its runner), stop, leaving, removal (crew#48
+// cloud findings): stop asks it to push and leave; it shows as ended once it left; then it goes.
+export function test_cloud_lifecycle() {
+  const st = setUp();
+  runnerSeen(st, "pc", 1 * MIN);
+  spawnCloud(st, OPERATOR, "do x", 0, "opus", "claude2", REPO, 1 * MIN);
+  takeCommands(st, "pc");
+  assertThrows(() => cloudSay(st, OPERATOR, "c1", "hi", 2 * MIN));
+  cloudReport(st, "pc", "c1", "started", "cse_9", "", 2 * MIN);
+  st.join("cloud-9", "vm", "linux", ["cloud"], "/x", 3 * MIN);
+  cloudStarted(st, "cloud-9", "c1", 3 * MIN);
+  cloudLines(st, "cloud-9", [{ kind: "assistant", text: "on it" }], 4 * MIN);
+  cloudSay(st, OPERATOR, "c1", "also push a branch", 5 * MIN);
+  const c = takeCommands(st, "pc")[0];
+  assertEq(`${c.kind} ${c.session} ${c.resume} ${c.profile} ${c.text}`, "cloud-say c1 cse_9 claude2 also push a branch");
+  assertEq(cloudAsSession(cloudOf(st, "c1")!, 0).lines.map((l) => `${l.kind}:${l.text}`).join("|"), "assistant:on it|user:also push a branch");
+  assertThrows(() => removeClouds(st, OPERATOR, ["c1"], 6 * MIN));
+  assertEq(cloudStop(st, OPERATOR, "c1", 6 * MIN).status, "stopping");
+  assert(takeCommands(st, "pc")[0].text.includes("crew leave"));
+  st.leave("cloud-9", 7 * MIN);
+  const left = cloudAsSession(cloudOf(st, "c1")!, 0);
+  assertEq(`${left.status} ${left.exit}`, "exited Left the crew");
+  assertEq(removeClouds(st, OPERATOR, ["c1"], 8 * MIN).join(","), "c1");
+  assertEq((st.s.cloudStarts ?? []).length, 0);
+}
+
+// --on picks the runner when several offer the profile (crew#48 cloud finding 3).
+export function test_cloud_on_a_runner() {
+  const st = setUp();
+  const info: ProfileInfo[] = [{ name: "claude2", note: "", account: "", loggedIn: true, limitedUntil: 0, limit: "" }];
+  runnerJoin(st, "mac", "m", "darwin", ["/x"], true, [], 1 * MIN, ["claude2"], info);
+  runnerSeen(st, "pc", 1 * MIN);
+  assertThrows(() => spawnCloud(st, OPERATOR, "x", 0, "", "claude2", REPO, 1 * MIN));
+  assertEq(spawnCloud(st, OPERATOR, "x", 0, "", "claude2", REPO, 1 * MIN, "mac").runner, "mac");
+  assertEq(sentOk(`{"ok": true, "session_id": "cse_1", "url": "u"}`), true);
+  assertEq(sentOk(`Error: Attaching to an existing cloud session is not enabled`), false);
 }
