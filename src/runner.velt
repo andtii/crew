@@ -982,7 +982,8 @@ function saveRoutine(o: RunnerOptions, profile: string, trigger: string, env: st
   }
 }
 
-// CREW_CLOUD_ENV: one environment id for every profile, or profile=env_...,profile=env_...
+// CREW_CLOUD_ENV: one environment id for every profile (one account), or, with profiles on
+// several accounts (an environment belongs to one), profile=env_...,profile=env_...
 function envSetting(profile: string): string {
   const v = setting("CREW_CLOUD_ENV").trim();
   if (v === "") {
@@ -1112,11 +1113,13 @@ async function cloudStart(o: RunnerOptions, c: Command, now: Offer): Promise<voi
     const known = readRoutines(o).find((x) => x.profile === profile);
     const env = envSetting(profile) !== "" ? envSetting(profile) : known != null ? known.env : "";
     let r = await routineCall(o, c, now, known != null ? known.trigger : "", env);
-    // The routine is gone (deleted at claude.ai): make a new one.
+    // The routine is gone (deleted at claude.ai), or belongs to another account (the profile was
+    // signed in to a different one): make a new one, in an environment found again in this
+    // account; the remembered one may be the other account's. CREW_CLOUD_ENV still wins.
     if (r.error !== "" && known != null) {
       tell(o.log, `crew runner ${o.name}: cloud ${c.session} on ${profile}: routine ${known.trigger}: ${r.error}; making a new one`);
       saveRoutine(o, profile, "", "");
-      r = await routineCall(o, c, now, "", env);
+      r = await routineCall(o, c, now, "", envSetting(profile));
     }
     if (r.trigger !== "") {
       saveRoutine(o, profile, r.trigger, r.env);

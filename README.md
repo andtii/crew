@@ -603,7 +603,9 @@ cloud**, or **…in the cloud** on an open task. The operator, the coordinator a
 How: a runner that has the profile runs `claude -p` under it and, with Claude Code's own routine tool,
 keeps one **crew cloud worker** routine for that account: it sets the routine's first message and model and
 runs it (the account's token never leaves Claude Code). The cloud session runs in the account's environment
-whose name contains **crew** (or `CREW_CLOUD_ENV` on the runner: one id, or `profile=env_...,...`); that
+whose name contains **crew** (or `CREW_CLOUD_ENV` on the runner: one id, or `profile=env_...,...`); with
+profiles on several accounts each account needs its own such environment (an environment belongs to one
+account), and `CREW_CLOUD_ENV`, if set, must name one per profile; that
 environment's setup script installs crew and joins it, and the brief's `crew started <id>` ties it to the start.
 The repository is `--repo`, else `CREW_CLOUD_REPO` on the hub, else the PR ledger's. `crew cloud` and the
 Sessions page list them with their claude.ai links (they show on claude.ai as runs of the routine,
