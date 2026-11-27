@@ -200,6 +200,7 @@ export type Session = {
   tokensOut?: i64; // output tokens, all turns
   tokensSpent?: i64; // every token sent and written, all turns
   contextWarned?: i64; // told about its context (automatic handovers off)
+  stalledAt?: i64; // when its starter was told it has been working with nothing new (stallCheck)
   exit: string; // why it ended
   created: i64;
   updated: i64;
@@ -496,7 +497,13 @@ export class Store {
   }
 
   join(name: string, host: string, os: string, tags: string[], dir: string, now: i64, profile: string = "", link: string = ""): Agent {
-    const isNew = this.agent(name) == null;
+    const was = this.agent(name);
+    const isNew = was == null;
+    // The same crew name joining from another machine while the first is still live: two sessions
+    // act as one (a copy left running, CREW_NAME set twice). The coordinator hears it (crew#48 D1).
+    if (was != null && was.host !== "" && host !== "" && was.host !== host && now - was.lastSeen < 120000) {
+      this.emit(now, "msg", "crew", COORDINATOR, 0, `two sessions use the crew name ${name}: one on ${was.host} (seen ${(now - was.lastSeen) / 1000} s ago), one now joining from ${host}. Both get its messages and tasks; stop one, or give it another name (CREW_NAME, crew join <name>)`);
+    }
     const a = this.touch(name, now);
     a.host = host;
     a.os = os;

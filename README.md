@@ -492,6 +492,16 @@ crew restart runner [name|all] [--force]
                                   the same for runners, once they run no sessions (--force: now)
 ```
 
+### Two notices for the coordinator
+
+- **A stalled session.** One that is working but has said and done nothing for 45 minutes
+  (`CREW_STALL_MIN` on the hub) sends whoever started it one `SESSION STALLED` line, with the last
+  thing it did; a long build can look like this, so it is a prompt to look (`crew log`), not an
+  interrupt. A new line and a new silence tell it again.
+- **One crew name, two machines.** A session joining under a name that is still live on another
+  machine (a copy left running, `CREW_NAME` set twice) tells the coordinator: both would get that
+  name's messages and tasks.
+
 ## Housekeeping
 
 The hub keeps its state in one file and writes it on every change, so it drops what nobody needs,

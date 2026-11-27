@@ -810,6 +810,31 @@ function mayControl(st: Store, s: Session, who: string): void {
   }
 }
 
+// A session "working" that has said and done nothing for `limitMs` (no transcript line): its
+// starter hears it once (STALLED), with the last thing it did; a new line resets that. A long
+// build can look like this; the starter decides (crew log, crew interrupt) (crew#48 D2).
+export function stallCheck(st: Store, now: i64, limitMs: i64): i64 {
+  const told: string[][] = [];
+  for (let i = 0; i < st.sessions.length; i++) {
+    const s = st.sessions[i];
+    if (s.status !== "working") {
+      continue;
+    }
+    const last = s.lines.length > 0 ? s.lines[s.lines.length - 1] : null;
+    const since = last != null ? last.at : s.created;
+    if ((s.stalledAt ?? 0) >= since || now - since < limitMs) {
+      continue;
+    }
+    st.sessions[i].stalledAt = now;
+    const what = last != null ? `${last.kind}: ${firstLine(last.text, 160)}` : "nothing yet";
+    told.push([s.agent.clone(), s.by.clone(), `${s.id} has been working for ${(now - since) / 60000} min with nothing new; last: ${what} (crew log ${s.id}; crew interrupt ${s.id} if it hangs)`]);
+  }
+  for (const t of told) {
+    st.emit(now, "session.stalled", t[0], t[1], 0, t[2]);
+  }
+  return told.length as i64;
+}
+
 // A crew-started session that is idle doesn't see its watch until something gives it a turn: an
 // answer to its question or a message to it (not a broadcast) after event `since` gives it one,
 // as crew say does (crew#48). Returns how many were woken.

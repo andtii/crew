@@ -407,6 +407,8 @@ function eventLine(e: Event): string {
       return `SESSION ENDED ${e.text}`;
     case "session.limit":
       return `SESSION LIMIT ${e.text}`;
+    case "session.stalled":
+      return `SESSION STALLED ${e.text}`;
     case "alert":
       return `ALERT ${e.text}`;
     case "alert.resolved":

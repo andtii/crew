@@ -9,7 +9,7 @@ import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe } from "./github";
 import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow, MachineStats, Session } from "./store";
-import { LineIn, runner, profileRows, applyUsage, setDefaultModel, cloudOf, cloudAsSession, cloudBrief2, cloudSay, cloudStop, cloudLines, cloudNote, removeClouds, wakeIdle, clearLimit, setUsagePolicy, policyText, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, getMemory, setMemory, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask, spawnCloud, cloudReport, cloudStarted } from "./fleet";
+import { LineIn, runner, profileRows, applyUsage, stallCheck, setDefaultModel, cloudOf, cloudAsSession, cloudBrief2, cloudSay, cloudStop, cloudLines, cloudNote, removeClouds, wakeIdle, clearLimit, setUsagePolicy, policyText, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, getMemory, setMemory, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask, spawnCloud, cloudReport, cloudStarted } from "./fleet";
 import { say } from "./log";
 import { runTunnel } from "./tunnel";
 import { cloudScript, extraCa } from "./cloud";
@@ -1026,6 +1026,8 @@ async function watchdog(store: shared<Mutex<Store>>, logPath: string): Promise<v
   await delay(20000); // runners report in first
   let tidiedAt: i64 = 0;
   const keepDays = (parseInt(setting("CREW_KEEP_DAYS"), 10) || 14) as i64;
+  // A session working with nothing new for this long: its starter hears it once (crew#48 D2).
+  const stallMs = ((parseInt(setting("CREW_STALL_MIN"), 10) || 45) as i64) * 60000;
   const sessionDays = (parseInt(setting("CREW_SESSION_KEEP_DAYS"), 10) || 1) as i64;
   while (true) {
     // Housekeeping (housekeeping.velt): at start, then every hour.
@@ -1052,6 +1054,9 @@ async function watchdog(store: shared<Mutex<Store>>, logPath: string): Promise<v
         s.dirty = true;
       }
       if (sampleStats(s, nowMs())) {
+        s.dirty = true;
+      }
+      if (stallCheck(s, nowMs(), stallMs) > 0) {
         s.dirty = true;
       }
       if (remind(s, nowMs()) > 0) {
