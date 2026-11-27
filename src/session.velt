@@ -4,14 +4,47 @@
 // when no hub is up, so a session never waits on the crew.
 
 import { readAll, stdin } from "velt/process";
-import { appendFileSync } from "velt/fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "velt/fs";
 import { platform, hostname } from "velt/os";
 import { timeout } from "velt/task";
-import { call, chosenName, hubUrl, sessionName, setting, tagsSetting, profileName, readWatch, forgetWatch, WatchBeat } from "./client";
+import { call, chosenName, hubUrl, sessionName, setting, tagsSetting, profileName, readWatch, forgetWatch, WatchBeat, home } from "./client";
+import { transcriptLines } from "./claude";
+import { LineIn } from "./fleet";
 import { cloudSessionId, cloudLink } from "./cloud";
 import { Agent } from "./store";
 
-type HookInput = { session_id?: string; cwd?: string; source?: string; stop_hook_active?: bool };
+type HookInput = { session_id?: string; cwd?: string; source?: string; stop_hook_active?: bool; transcript_path?: string };
+
+// A cloud session's chat can't be read from outside (claude.ai has no API for it), so its own
+// hooks send the hub what is new in its transcript: at the end of every turn (Stop) and when it
+// ends. ~/.crew/cloudlog-<session> keeps how many transcript lines went already. A transcript
+// written late (Claude Code writes it asynchronously) goes with the next turn.
+async function forwardTranscript(name: string, inp: HookInput): Promise<void> {
+  const path = inp.transcript_path ?? "";
+  if (cloudSessionId() === "" || path === "" || !existsSync(path)) {
+    return;
+  }
+  const mark = `${home()}/cloudlog-${sessionName(inp.session_id ?? "")}`;
+  let sent: i64 = 0;
+  try {
+    sent = (parseInt(existsSync(mark) ? readFileSync(mark).trim() : "0", 10) || 0) as i64;
+  } catch (e) {
+    sent = 0;
+  }
+  const text = readFileSync(path);
+  const all = text.split("\n");
+  // Lines that are complete: the piece after the last newline is empty, or still being written.
+  const whole = (all.length - 1) as i64;
+  if (whole <= sent) {
+    return;
+  }
+  const lines = transcriptLines(all.slice(sent, whole).join("\n"));
+  if (lines.length > 0) {
+    const out: LineIn[] = lines.map((l) => ({ kind: l.kind, text: l.text, sub: l.sub ?? "", ref: l.ref ?? "" }));
+    await timeout(call({ op: "cloud-lines", as: name, lines: out }), 3000);
+  }
+  writeFileSync(mark, `${whole}`);
+}
 
 async function input(): Promise<HookInput> {
   if (stdin.isTTY) {
@@ -79,6 +112,11 @@ function hookName(sid: string): string {
 export async function sessionEnd(): Promise<void> {
   const inp = await input();
   const name = hookName(inp.session_id ?? "");
+  try {
+    await forwardTranscript(name, inp);
+  } catch (e) {
+    // the chat stays as far as it got
+  }
   forgetWatch(name);
   try {
     await timeout(call({ op: "leave", as: name }), 3000);
@@ -113,6 +151,11 @@ export async function sessionStop(): Promise<void> {
     return;
   }
   const inp = await input();
+  try {
+    await forwardTranscript(hookName(inp.session_id ?? ""), inp);
+  } catch (e) {
+    // the next turn sends it
+  }
   const reason = stopReason(readWatch(hookName(inp.session_id ?? "")), Date.now() as i64, inp.stop_hook_active ?? false);
   if (reason !== "") {
     const reply: StopReply = { decision: "block", reason };

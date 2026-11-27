@@ -1598,7 +1598,7 @@ function mayStartCloud(st: Store, who: string): bool {
 
 // Asks a runner to start a Claude Code cloud session under one of its profiles: for task #task
 // (its brief and model, the task assigned to it once it joins) or with `text` as its brief.
-export function spawnCloud(st: Store, by: string, text: string, task: i64, model: string, profile: string, repo: string, now: i64): CloudStart {
+export function spawnCloud(st: Store, by: string, text: string, task: i64, model: string, profile: string, repo: string, now: i64, on: string | null = null): CloudStart {
   if (!mayStartCloud(st, by)) {
     throw new CrewError(403, "only the operator, the coordinator or a trusted member starts cloud sessions");
   }
@@ -1627,12 +1627,17 @@ export function spawnCloud(st: Store, by: string, text: string, task: i64, model
   }
   let runnerName = "";
   let prof = profile;
+  // --on picks the runner (several can offer the same profile name).
   if (profile === "" || profile === "any") {
-    const pick = pickAny(st, null, null, now, "", true);
+    const pick = pickAny(st, on, null, now, "", true);
     runnerName = pick.runner;
     prof = pick.name;
   } else {
-    runnerName = pickRunner(st, null, null, now, profile).name;
+    runnerName = pickRunner(st, on, null, now, profile).name;
+    const r = runner(st, runnerName);
+    if (r != null && !(r.profiles ?? []).includes(profile)) {
+      throw new CrewError(404, `runner ${runnerName} has no profile ${profile} (it has ${(r.profiles ?? []).join(", ")})`);
+    }
   }
   const n = st.s.nextCloud ?? 1;
   st.s.nextCloud = n + 1;
@@ -1684,6 +1689,151 @@ export function cloudReport(st: Store, runnerName: string, id: string, status: s
     st.emit(now, "cloud", "crew", cs.by, cs.task, `${id} could not start a cloud session on ${cs.runner}/${cs.profile}: ${error}`);
   }
   return cs;
+}
+
+const CLOUD_LINES: i64 = 400;
+
+function cloudLine(cs: CloudStart, now: i64, kind: string, text: string, sub: string = "", ref: string = ""): void {
+  const lines = cs.lines ?? [];
+  const n = cs.nextLine ?? 1;
+  const l: Line = { n, at: now, kind, text: ownCopy(text) };
+  if (sub !== "") {
+    l.sub = ownCopy(sub);
+  }
+  if (ref !== "") {
+    l.ref = ownCopy(ref);
+  }
+  lines.push(l);
+  cs.nextLine = n + 1;
+  cs.lines = lines.length > CLOUD_LINES ? lines.slice(lines.length - CLOUD_LINES) : lines;
+}
+
+// The cloud start `who` (a cloud session's crew name) belongs to, newest first; or by its c<n>.
+export function cloudOf(st: Store, idOrAgent: string): CloudStart | null {
+  const all = st.s.cloudStarts ?? [];
+  for (let i = all.length - 1; i >= 0; i--) {
+    if (all[i].id === idOrAgent || (all[i].agent !== "" && all[i].agent === idOrAgent)) {
+      return all[i];
+    }
+  }
+  return null;
+}
+
+// What a cloud session's Stop hook forwards from its transcript.
+export function cloudLines(st: Store, who: string, lines: LineIn[], now: i64): CloudStart {
+  const cs = cloudOf(st, who);
+  if (cs == null) {
+    throw new CrewError(404, `${who} is no cloud session crew started`);
+  }
+  for (const l of lines) {
+    cloudLine(cs, now, l.kind, l.text, l.sub ?? "", l.ref ?? "");
+  }
+  cs.updated = now;
+  return cs;
+}
+
+// A message into the cloud session itself (a turn, not only a line on its watch): the runner that
+// started it sends it with `claude -p <text> --cloud <session>` under the same profile.
+export function cloudSay(st: Store, who: string, id: string, text: string, now: i64): CloudStart {
+  if (!mayStartCloud(st, who)) {
+    throw new CrewError(403, "only the operator, the coordinator or a trusted member talks to cloud sessions");
+  }
+  const cs = cloudOf(st, id);
+  if (cs == null) {
+    throw new CrewError(404, `no cloud session ${id}`);
+  }
+  if (cs.session === "") {
+    throw new CrewError(409, `${cs.id} has no cloud session yet (${cs.status})`);
+  }
+  if (text.trim() === "") {
+    throw new CrewError(400, "nothing to say");
+  }
+  const c = st.s.nextCommand ?? 1;
+  st.s.nextCommand = c + 1;
+  st.commands.push({ n: c, runner: cs.runner, session: cs.id, kind: "cloud-say", text: ownCopy(text), dir: "", mode: "", model: "", resume: ownCopy(cs.session), profile: ownCopy(cs.profile), agent: "", by: ownCopy(who) });
+  cloudLine(cs, now, "user", `${who === cs.by || who === OPERATOR ? "" : `(${who}) `}${text}`);
+  cs.updated = now;
+  return cs;
+}
+
+// `crew stop c<n>`: the cloud session is told to finish, push and leave the crew. A claude.ai
+// session can't be archived from outside (only on claude.ai), so its page link is the last step.
+export function cloudStop(st: Store, who: string, id: string, now: i64): CloudStart {
+  const cs = cloudOf(st, id);
+  if (cs == null) {
+    throw new CrewError(404, `no cloud session ${id}`);
+  }
+  if (cs.status === "left" || cs.status === "failed") {
+    return cs;
+  }
+  if (cs.session === "") {
+    cs.status = "failed";
+    cs.error = `stopped by ${who} before it started`;
+    st.setCommands(st.commands.filter((x) => x.session !== cs.id));
+    return cs;
+  }
+  cloudSay(st, who, cs.id, `[crew] Stop now (asked by ${who}): finish or undo the step you are in, commit and push your work, post your result (crew done / crew note), then run \`crew leave\` and end your turn.`, now);
+  cs.status = "stopping";
+  if (cs.agent !== "" && st.agent(cs.agent) != null) {
+    st.send(who === OPERATOR ? OPERATOR : who, cs.agent, `Stop now: push your work, report, then crew leave (${cs.id})`, now);
+  }
+  return cs;
+}
+
+// What the runner says after sending: "" when it went through.
+export function cloudNote(st: Store, runnerName: string, id: string, text: string, now: i64): void {
+  runnerSeen(st, runnerName, now);
+  const cs = cloudOf(st, id);
+  if (cs == null || text === "") {
+    return;
+  }
+  cloudLine(cs, now, "error", text);
+  st.emit(now, "cloud", "crew", cs.by, cs.task, `${cs.id}: ${text}`);
+}
+
+// Cloud records off the hub: ended ones (left, failed), or one whose session is gone from the crew.
+export function removeClouds(st: Store, who: string, ids: string[], now: i64): string[] {
+  const gone: string[] = [];
+  for (const id of ids) {
+    const cs = (st.s.cloudStarts ?? []).find((x) => x.id === id) ?? null;
+    if (cs == null) {
+      continue;
+    }
+    if (!mayStartCloud(st, who) && cs.by !== who) {
+      throw new CrewError(403, `only ${cs.by}, the coordinator, a trusted member or the operator removes ${id}`);
+    }
+    const live = cs.agent !== "" && st.present(cs.agent);
+    if (live && (cs.status === "joined" || cs.status === "stopping")) {
+      throw new CrewError(409, `${id} is ${cs.status} as ${cs.agent}: crew stop ${id} first`);
+    }
+    gone.push(cs.id.clone());
+  }
+  if (gone.length > 0) {
+    st.s.cloudStarts = (st.s.cloudStarts ?? []).filter((x) => !gone.includes(x.id));
+    st.setCommands(st.commands.filter((c) => !gone.includes(c.session)));
+  }
+  return gone;
+}
+
+// A cloud start as a session, for `crew log c<n>` and the dashboard: its chat, its state.
+export function cloudAsSession(cs: CloudStart, since: i64): Session {
+  const status = cs.status === "left" ? "exited" : cs.status === "failed" ? "failed" : cs.status === "joined" ? "cloud" : cs.status;
+  return {
+    id: ownCopy(cs.id), runner: ownCopy(cs.runner), os: "cloud", dir: ownCopy(cs.repo), by: ownCopy(cs.by), title: ownCopy(cs.title), mode: "",
+    model: ownCopy(cs.model), profile: ownCopy(cs.profile), agent: ownCopy(cs.agent), status, claudeId: ownCopy(cs.session), cost: 0.0,
+    turns: 0, steps: 0, context: 0, tokensOut: 0, tokensSpent: 0, runModel: "", wantModel: "",
+    exit: ownCopy(cs.status === "left" ? "Left the crew" : cs.error), created: cs.at, updated: cs.updated,
+    lines: (cs.lines ?? []).filter((l) => l.n > since), nextLine: cs.nextLine ?? 1,
+    continues: "", relievedAt: 0, role: "cloud", tags: [],
+  };
+}
+
+// The record without its chat (lists and the snapshot carry many).
+export function cloudBrief2(cs: CloudStart): CloudStart {
+  return {
+    id: cs.id, by: cs.by, runner: cs.runner, profile: cs.profile, model: cs.model, repo: cs.repo, task: cs.task, title: cs.title,
+    status: cs.status, at: cs.at, updated: cs.updated, session: cs.session, agent: cs.agent, error: cs.error, nextLine: cs.nextLine ?? 1,
+  };
 }
 
 // The cloud session, once it has joined: `crew started <id>`. Its task is assigned to it.

@@ -9,7 +9,7 @@ import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe } from "./github";
 import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow, MachineStats, Session } from "./store";
-import { LineIn, runner, profileRows, applyUsage, wakeIdle, clearLimit, setUsagePolicy, policyText, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, getMemory, setMemory, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask, spawnCloud, cloudReport, cloudStarted } from "./fleet";
+import { LineIn, runner, profileRows, applyUsage, cloudOf, cloudAsSession, cloudBrief2, cloudSay, cloudStop, cloudLines, cloudNote, removeClouds, wakeIdle, clearLimit, setUsagePolicy, policyText, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, getMemory, setMemory, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask, spawnCloud, cloudReport, cloudStarted } from "./fleet";
 import { say } from "./log";
 import { runTunnel } from "./tunnel";
 import { cloudScript, extraCa } from "./cloud";
@@ -210,7 +210,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
         alerts: (st.s.alerts ?? []).filter((x) => x.resolvedAt === 0 || now - x.resolvedAt < 3600000),
         handoffs: (st.s.handoffs ?? []).slice((st.s.handoffs ?? []).length > 20 ? (st.s.handoffs ?? []).length - 20 : 0),
         coordinatorSetup: st.s.coordinator ?? null,
-        cloudStarts: st.s.cloudStarts ?? [],
+        cloudStarts: (st.s.cloudStarts ?? []).map((x) => cloudBrief2(x)),
         coordinatorTodos: coordinatorOf(st) != null ? todosFor(st, (coordinatorOf(st) as Session).agent, now) : [],
         memories: st.s.memories ?? [],
         contextLimit: st.contextLimit,
@@ -261,8 +261,13 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
     }
     case "usage":
       return ok(ownProfile(st, need(r.as, "name"), now));
-    case "kill":
+    case "kill": {
+      const cs = cloudOf(st, need(r.session, "session"));
+      if (cs != null && !st.sessions.some((x) => x.id === r.session || x.agent === r.session)) {
+        return ok(cloudAsSession(cloudStop(st, need(r.as, "name"), cs.id, now), 1 << 30));
+      }
       return ok(summary(kill(st, need(r.as, "name"), need(r.session, "session"), now)));
+    }
     case "handoff":
       return ok(handoff(st, need(r.as, "name"), r.text ?? "", orNull(r.on), orNull(r.os), r.profile ?? "", r.dir ?? "", r.mode ?? "", r.model ?? "", r.keep ?? false, now));
     case "profile-login":
@@ -358,30 +363,57 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
     }
     case "cloud-spawn": {
       const repo = (r.repo ?? "") !== "" ? (r.repo ?? "") : cloudRepo;
-      return ok(spawnCloud(st, need(r.as, "name"), r.text ?? "", r.task ?? 0, r.model ?? "", r.profile ?? "", repo, now));
+      return ok(spawnCloud(st, need(r.as, "name"), r.text ?? "", r.task ?? 0, r.model ?? "", r.profile ?? "", repo, now, orNull(r.on)));
     }
     case "cloud-report":
       return ok(cloudReport(st, need(r.as, "name"), need(r.session, "session"), r.status ?? "", r.cloudSession ?? "", r.error ?? "", now));
     case "cloud-started":
       return ok(cloudStarted(st, need(r.as, "name"), need(r.session, "session"), now));
     case "cloud-starts":
-      return ok(st.s.cloudStarts ?? []);
+      return ok((st.s.cloudStarts ?? []).map((x) => cloudBrief2(x)));
     case "session-model":
       return ok(summary(setSessionModel(st, need(r.as, "name"), need(r.session, "session"), r.model ?? "", now)));
     case "session-remove":
-      return ok({ removed: removeSessions(st, need(r.as, "name"), r.ids ?? (r.session != null ? [r.session ?? ""] : []), now) });
+      {
+        const ids = r.ids ?? (r.session != null ? [r.session ?? ""] : []);
+        const clouds = ids.filter((x) => x.startsWith("c") && cloudOf(st, x) != null);
+        const gone = removeClouds(st, need(r.as, "name"), clouds, now);
+        const rest = removeSessions(st, need(r.as, "name"), ids.filter((x) => !clouds.includes(x)), now);
+        return ok({ removed: gone.concat(rest) });
+      }
     case "sessions": {
       const all = r.all ?? false;
       return ok(st.sessions.filter((x) => all || !["exited", "failed", "lost"].includes(x.status)).map((x) => summary(x)));
     }
-    case "session":
+    case "session": {
+      // c<n>: a cloud session crew started, its chat as its own hooks forward it.
+      const cs = cloudOf(st, need(r.session, "session"));
+      if (cs != null && (r.session ?? "").startsWith("c")) {
+        return ok(cloudAsSession(cs, r.since ?? 0));
+      }
       return ok(linesSince(session(st, need(r.session, "session")), r.since ?? 0));
-    case "say":
+    }
+    case "say": {
+      const cs = cloudOf(st, need(r.session, "session"));
+      if (cs != null && (r.session ?? "").startsWith("c")) {
+        return ok(cloudAsSession(cloudSay(st, need(r.as, "name"), cs.id, r.text ?? "", now), 1 << 30));
+      }
       return ok(summary(sayTo(st, need(r.as, "name"), need(r.session, "session"), r.text ?? "", now, r.images ?? [])));
+    }
+    case "cloud-lines":
+      return ok(cloudBrief2(cloudLines(st, need(r.as, "name"), r.lines ?? [], now)));
+    case "cloud-note":
+      cloudNote(st, need(r.as, "runner name"), need(r.session, "session"), r.text ?? "", now);
+      return ok({ ok: true });
     case "interrupt":
       return ok(summary(interrupt(st, need(r.as, "name"), need(r.session, "session"), now)));
-    case "stop":
+    case "stop": {
+      const cs = cloudOf(st, need(r.session, "session"));
+      if (cs != null && !st.sessions.some((x) => x.id === r.session || x.agent === r.session)) {
+        return ok(cloudAsSession(cloudStop(st, need(r.as, "name"), cs.id, now), 1 << 30));
+      }
       return ok(summary(stop(st, need(r.as, "name"), need(r.session, "session"), now)));
+    }
     case "session-out":
       return ok(summary(report(st, need(r.as, "runner name"), need(r.session, "session"), r.lines ?? [], r.status ?? "", r.claudeId ?? "", r.cost ?? -1.0, r.exit ?? "", r.dir ?? "", now, r.profile ?? "", r.limitUntil ?? -1, r.usage ?? [], (r.context ?? -1.0) as i64, (r.outTokens ?? 0.0) as i64, (r.spentTokens ?? 0.0) as i64, r.runModel ?? "")));
     case "send": {

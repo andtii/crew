@@ -510,6 +510,14 @@ export class Store {
   }
 
   leave(name: string, now: i64): i64 {
+    // A cloud session that leaves has ended its work (the claude.ai session stays until archived there).
+    for (const cs of this.s.cloudStarts ?? []) {
+      if (cs.agent === name && (cs.status === "joined" || cs.status === "stopping" || cs.status === "started")) {
+        cs.status = "left";
+        cs.updated = now;
+        this.emit(now, "cloud", name, cs.by, cs.task, `${cs.id} (${name}) left the crew: its work is over; archive it on claude.ai when you are done with it`);
+      }
+    }
     let released: i64 = 0;
     const mine = this.s.tasks.filter((t) => t.status === "claimed" && t.claimedBy === name).map((t) => t.id);
     for (const id of mine) {
@@ -860,10 +868,14 @@ export type CloudStart = {
   repo: string;
   task: i64; // 0 = none
   title: string;
-  status: string; // queued | starting | started | joined | failed
+  status: string; // queued | starting | started | joined | stopping | left | failed
   at: i64;
   updated: i64;
   session: string; // the cloud session's id (cse_...)
   agent: string; // the crew name it joined as
   error: string;
+  // Its chat, as its own Stop hook forwards it (crew can't read a cloud session from outside),
+  // and what was sent to it from crew.
+  lines?: Line[];
+  nextLine?: i64;
 };

@@ -1,7 +1,7 @@
 // Sessions crew started: workers under the coordinator that started them, one open at a time.
 
 import { signal } from 'sigx';
-import { MODES, MODEL_CHOICES, ended, modelLabel, sessionModel, cloudUrl, type Session, type Line, type HandoffRecord } from '../api';
+import { MODES, MODEL_CHOICES, ended, modelLabel, sessionModel, cloudUrl, cloudAsSession, type Session, type Line, type HandoffRecord } from '../api';
 import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage, toBottom, type SessTab } from '../store';
 import { ago, osLabel, money } from '../util';
 import { Icon, Header } from '../ui';
@@ -16,6 +16,7 @@ const STATUS_TEXT: Record<string, string> = {
     exited: 'Exited',
     failed: 'Failed',
     lost: 'Lost',
+    cloud: 'In the cloud',
 };
 
 // Who started whom: a session's `by` is the crew name (`agent`) of the session that spawned it.
@@ -56,7 +57,8 @@ function matches(s: Session): boolean {
 const recent = (a: Session, b: Session) => Number(ended(a)) - Number(ended(b)) || b.updated - a.updated;
 
 export function Sessions() {
-    const all = st.sessions;
+    // Cloud sessions crew started sit in the list too, under whoever started them.
+    const all = [...st.sessions, ...st.cloudStarts.map(cloudAsSession)];
     const { roots, kids } = tree(all, st.handoffs);
     const succ = new Map(st.handoffs.map((h) => [h.fromSession, h.toSession]));
     const anyMatch = (s: Session): boolean => matches(s) || (kids.get(s.id) ?? []).some(anyMatch);
@@ -76,7 +78,8 @@ export function Sessions() {
                 <span class="sid mono">{s.id}</span>
                 <span class="grow">
                     <span class="sess-title">
-                        {s.role === 'coordinator' && <span class="pill coord">coordinator</span>} {s.title || '(untitled)'}
+                        {s.role === 'coordinator' && <span class="pill coord">coordinator</span>}
+                        {s.role === 'cloud' && s.status !== 'cloud' && <span class="pill cloud">cloud</span>} {s.title || '(untitled)'}
                         {succ.has(s.id) && <span class="dim sm"> → handed over to {succ.get(s.id)}</span>}
                     </span>
                     {(s.context ?? 0) > 0 && (
@@ -95,7 +98,11 @@ export function Sessions() {
                         {s.profile && <span>{s.profile}</span>}
                         <span class={s.wantModel ? 'warn' : ''} title={s.wantModel ? `Asked ${modelLabel(s.wantModel)}; its week is used up` : 'Model'}>{sessionModel(s)}</span>
                         {s.cost > 0 && <span>{money(s.cost)}</span>}
-                        <span>{s.status === 'working' ? `turn ${s.turns + 1}` : `${s.turns} turns`} · {s.steps ?? 0} steps</span>
+                        {s.role === 'cloud' ? (
+                            s.agent && <span class="mono">as {s.agent}</span>
+                        ) : (
+                            <span>{s.status === 'working' ? `turn ${s.turns + 1}` : `${s.turns} turns`} · {s.steps ?? 0} steps</span>
+                        )}
                         <span>{ago(s.updated, now.value)}</span>
                     </span>
                 </span>
@@ -157,7 +164,6 @@ export function Sessions() {
                         </div>
                     )}
                     {all.length > 0 && shown.length === 0 && <div class="empty-row">No {ui.sessFilter} sessions.</div>}
-                    {CloudList()}
                     {shown.map((s) => (
                         <div key={s.id} class="sess-group">
                             {Item(s, 0)}
@@ -611,7 +617,17 @@ function Detail(cur: Session, workers: Session[]) {
                         </div>
     );
 
-    const meta: [string, string][] = [
+    const cloud = cur.role === 'cloud';
+    const page = cloud ? cloudUrl(cur.claudeId) : '';
+    const meta: [string, string][] = cloud ? [
+        ['Cloud session', cur.claudeId || 'not started yet'],
+        ['Repository', cur.dir],
+        ['Started through', `${cur.runner} / ${cur.profile || 'default'}`],
+        ['Model', cur.model ? modelLabel(cur.model) : 'the routine\'s default'],
+        ['Crew name', cur.agent || '— (not joined yet)'],
+        ['Started by', cur.by],
+        ['Started', new Date(cur.created).toLocaleString()],
+    ] : [
         ['Runner', `${cur.runner}${cur.os ? ` (${osLabel(cur.os)})` : ''}`],
         ['Crew name', cur.agent || '—'],
         ['Started by', cur.by],
@@ -657,6 +673,30 @@ function Detail(cur: Session, workers: Session[]) {
                             <summary class="btn sm ghost" aria-label="More actions">
                                 {Icon('menu', 16)}
                             </summary>
+                            {cloud ? (
+                            <div class="menu-list" role="menu">
+                                {page && (
+                                    <a role="menuitem" class="menu-link" href={page} target="_blank" rel="noreferrer">
+                                        Open on claude.ai {Icon('external', 12)}
+                                    </a>
+                                )}
+                                {live && (
+                                    <button role="menuitem" title="It finishes or undoes its step, pushes, reports, and leaves the crew" onClick={() => confirm(`Stop ${cur.id}? It pushes its work, reports and leaves the crew.`) && act('stop', { session: cur.id })}>
+                                        Stop (it pushes, reports and leaves)
+                                    </button>
+                                )}
+                                {!live && page && (
+                                    <a role="menuitem" class="menu-link" href={page} target="_blank" rel="noreferrer" title="claude.ai has no way for crew to archive a session: on its page, ⋯ then Archive">
+                                        Archive on claude.ai (⋯ → Archive) {Icon('external', 12)}
+                                    </a>
+                                )}
+                                {!live && (
+                                    <button role="menuitem" class="danger" onClick={() => confirm(`Remove ${cur.id} from the hub? Its chat here goes; the claude.ai session stays until you archive it there.`) && act('session-remove', { session: cur.id }).then(() => { backToSessions(); refresh(); })}>
+                                        Remove from crew
+                                    </button>
+                                )}
+                            </div>
+                            ) : (
                             <div class="menu-list" role="menu">
                                 {live && (
                                     <button role="menuitem" title="Ask it to wind down: commit, write notes, hand over to a fresh session" onClick={relieve}>
@@ -686,14 +726,22 @@ function Detail(cur: Session, workers: Session[]) {
                                     </button>
                                 )}
                             </div>
+                            )}
                         </details>
                     </span>
                 </div>
                 <div class="top-facts dim sm">
+                    {cloud && <span class="pill cloud">cloud</span>}
+                    {cloud && cur.agent && <span class="mono">as {cur.agent}</span>}
                     <span>{cur.runner}</span>
                     <span>{cur.profile || 'default'}</span>
-                    <span>{sessionModel(cur)}</span>
-                    <span>{money(cur.cost)}</span>
+                    <span>{cloud ? (cur.model ? modelLabel(cur.model) : 'default model') : sessionModel(cur)}</span>
+                    {!cloud && <span>{money(cur.cost)}</span>}
+                    {page && (
+                        <a href={page} target="_blank" rel="noreferrer">
+                            open on claude.ai {Icon('external', 11)}
+                        </a>
+                    )}
                     {(cur.context ?? 0) > 0 && <span>{tok(cur.context ?? 0)} context</span>}
                     {cur.continues && (
                         <a href={`#/sessions/${cur.continues}`} onClick={(e: Event) => { e.preventDefault(); go('sessions', cur.continues as string); }}>
@@ -771,6 +819,52 @@ function Detail(cur: Session, workers: Session[]) {
 // know first (ended, asked to hand over) sits just above it.
 function Composer(cur: Session, live: boolean, winding: boolean) {
     const send = (e: Event) => sayToSession(e);
+    const cloud = cur.role === 'cloud';
+    if (cloud) {
+        const page = cloudUrl(cur.claudeId);
+        return (
+            <div class="composer-wrap">
+                <div class={`notice${live ? '' : ' warn'}`}>
+                    {live
+                        ? 'A cloud session: what you send goes into its chat on claude.ai (through the runner that started it); its replies show here at the end of each of its turns.'
+                        : `${cur.exit || cur.status}. crew can't archive a claude.ai session; `}
+                    {!live && page && (
+                        <a href={page} target="_blank" rel="noreferrer">
+                            open it on claude.ai and archive it (⋯ → Archive)
+                        </a>
+                    )}
+                </div>
+                {cur.claudeId && (
+                    <form class="composer" onSubmit={send}>
+                        <label class="sr-only" for="say-box">
+                            Message to {cur.id}
+                        </label>
+                        <textarea
+                            id="say-box"
+                            rows={1}
+                            placeholder={`Message to ${cur.id} on claude.ai…`}
+                            model={() => talk.text}
+                            onInput={(e: Event) => grow(e.target as HTMLTextAreaElement)}
+                            onKeyDown={(e: KeyboardEvent) => {
+                                if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+                                    e.preventDefault();
+                                    send(e);
+                                }
+                            }}
+                        />
+                        <button class="send" type="submit" disabled={talk.busy || !talk.text.trim()} aria-label="Send" title="Send (Enter)">
+                            {Icon('arrow', 18)}
+                        </button>
+                    </form>
+                )}
+                {talk.error && (
+                    <div class="err send-err" role="alert">
+                        Not sent: {talk.error}. Your message is still in the box; Enter tries again.
+                    </div>
+                )}
+            </div>
+        );
+    }
     return (
         <div class="composer-wrap">
             {!live && (
@@ -850,34 +944,6 @@ function grow(el: HTMLTextAreaElement) {
 }
 
 
-// Cloud sessions crew started: where each is, with its page on claude.ai.
-function CloudList() {
-    const list = st.cloudStarts.filter((c) => c.status !== 'joined' || now.value - c.updated < 86400000).slice(-8).reverse();
-    if (list.length === 0) return null;
-    return (
-        <div class="cloud-list">
-            <h3 class="subhead">Cloud sessions crew started</h3>
-            {list.map((c) => (
-                <div key={c.id} class="cloud-row">
-                    <span class="mono dim">{c.id}</span> <span class={`chip st-${c.status === 'failed' ? 'failed' : c.status === 'joined' ? 'working' : 'idle'}`}>{c.status}</span>{' '}
-                    <span>{c.title}</span>
-                    <div class="dim sm">
-                        {c.runner}/{c.profile}
-                        {c.model ? ` · ${modelLabel(c.model)}` : ''}
-                        {c.agent ? ` · as ${c.agent}` : ''} · {ago(c.updated, now.value)}
-                        {c.session && (
-                            <>
-                                {' · '}
-                                <a href={cloudUrl(c.session)} target="_blank" rel="noopener">open on claude.ai</a>
-                            </>
-                        )}
-                        {c.error && <div class="err">{c.error}</div>}
-                    </div>
-                </div>
-            ))}
-        </div>
-    );
-}
 
 // Which ended groups are unfolded (by parent session id).
 const fold = signal({ open: [] as string[] });

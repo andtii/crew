@@ -182,7 +182,7 @@ export type Session = {
     wantModel?: string;
     profile?: string;
     agent: string;
-    status: 'queued' | 'starting' | 'working' | 'idle' | 'stopping' | 'exited' | 'failed' | 'lost';
+    status: 'queued' | 'starting' | 'working' | 'idle' | 'stopping' | 'exited' | 'failed' | 'lost' | 'cloud'; // cloud: a cloud session crew started, on the crew
     claudeId: string;
     cost: number;
     turns: number;
@@ -384,13 +384,24 @@ export type CloudStart = {
     repo: string;
     task: number;
     title: string;
-    status: 'queued' | 'starting' | 'started' | 'joined' | 'failed';
+    status: 'queued' | 'starting' | 'started' | 'joined' | 'stopping' | 'left' | 'failed';
     at: number;
     updated: number;
     session: string;
     agent: string;
     error: string;
 };
+
+/** A cloud session crew started, as a session in the list (its chat comes from the hub's "session"
+ *  call with its c<n> id, which its own hooks feed). */
+export function cloudAsSession(c: CloudStart): Session {
+    const status = c.status === 'left' ? 'exited' : c.status === 'joined' ? 'cloud' : c.status === 'started' || c.status === 'queued' ? 'starting' : c.status;
+    return {
+        id: c.id, runner: c.runner, os: 'cloud', dir: c.repo, by: c.by, title: c.title, mode: '', model: c.model, profile: c.profile,
+        agent: c.agent, status, claudeId: c.session, cost: 0, turns: 0, steps: 0, exit: c.status === 'left' ? 'Left the crew' : c.error,
+        created: c.at, updated: c.updated, lines: [], nextLine: 1, role: 'cloud',
+    } as Session;
+}
 
 /** A cloud session's page on claude.ai. */
 export function cloudUrl(session: string): string {

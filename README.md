@@ -603,11 +603,28 @@ cloud**, or **…in the cloud** on an open task. The operator, the coordinator a
 How: a runner that has the profile runs `claude -p` under it and, with Claude Code's own routine tool,
 keeps one **crew cloud worker** routine for that account: it sets the routine's first message and model and
 runs it (the account's token never leaves Claude Code). The cloud session runs in the account's environment
-whose name contains **crew** (or `CREW_CLOUD_ENV` on the runner: one id, or `profile=env_...,...`); that
+whose name contains **crew** (or `CREW_CLOUD_ENV` on the runner: one id, or `profile=env_...,...`); with
+profiles on several accounts each account needs its own such environment (an environment belongs to one
+account), and `CREW_CLOUD_ENV`, if set, must name one per profile; that
 environment's setup script installs crew and joins it, and the brief's `crew started <id>` ties it to the start.
 The repository is `--repo`, else `CREW_CLOUD_REPO` on the hub, else the PR ledger's. `crew cloud` and the
 Sessions page list them with their claude.ai links (they show on claude.ai as runs of the routine,
-*⚡ crew cloud worker*). Each start costs a short Sonnet call on that profile.
+*⚡ crew cloud worker*). Each start costs a short Sonnet call on that profile. With several
+runners offering the same profile, `--on <runner>` picks one.
+
+A cloud session sits in the dashboard's session list under whoever started it, and opens like
+any session:
+
+- **Its chat.** claude.ai has no way to read a cloud session from outside, so its own crew hooks
+  send the hub what is new in its transcript at the end of every turn (`crew log c<n>` shows it).
+- **Messages into it.** What you send from its page (or `crew say c<n> <text>`) goes into the
+  cloud session itself: the runner that started it posts it with `claude -p <text> --cloud
+  <session>` under the same profile.
+- **Stop.** `crew stop c<n>` (the page's menu) asks it to finish or undo its step, push, report
+  and `crew leave`; once it has left it shows as ended. `crew remove c<n>` (or *Clear ended*)
+  takes it off the hub.
+- **Archive.** Only claude.ai can archive a cloud session (its page, ⋯, Archive): the dashboard
+  links there, and says so once the session has ended.
 
 ## Reaching the hub from anywhere: Cloudflare Tunnel
 
