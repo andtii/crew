@@ -1,6 +1,8 @@
 import { writeFileSync, mkdirSync } from "velt/fs";
-import { tmpdir } from "velt/os";
-import { parseSums, checkSum, sha256File, versionDirOf, validName, startTrial, afterTrialExit, versionOf, RoleState, otherAlive, ALIVE_FOR_MS } from "../src/update";
+import { tmpdir, platform } from "velt/os";
+import { spawn as spawnChild } from "velt/process/child";
+import { delay } from "velt/time";
+import { parseSums, checkSum, sha256File, versionDirOf, validName, startTrial, afterTrialExit, versionOf, RoleState, otherAlive, ALIVE_FOR_MS, watchExit, childEnd } from "../src/update";
 import { pickRelease, queueRunnerUpdates, runnerUpdateReport, parseReleases, setUpdate, updateBusy, queueRunnerRestarts } from "../src/hubupdate";
 import { emptyState, Store, OPERATOR } from "../src/store";
 import { runnerJoin, takeCommands } from "../src/fleet";
@@ -33,6 +35,25 @@ export function test_version_dirs_and_names() {
   assert(!validName("v1/../../x"));
   assert(!validName(""));
   assertEq(versionOf("crew 0.3.2  /home/a/.crew/versions/v0.3.2/crew  built 2026-11-25 10:00Z"), "0.3.2");
+}
+
+// A child that dies the way a crash does is seen to end, with its code: on Windows an exit code
+// over 0x80000000 (0xC0000005, an access violation), which velt 0.6's `exitCode` reports as
+// "still running" for ever; elsewhere a SIGSEGV (128 + 11).
+export async function test_supervisor_sees_a_crashed_child_end() {
+  const win = platform() === "win32";
+  const child = win
+    ? spawnChild("cmd.exe", ["/c", "exit -1073741819"])
+    : spawnChild("sh", ["-c", "kill -SEGV $$"]);
+  const watched = watchExit(child);
+  let end = childEnd(watched);
+  for (let i = 0; i < 100 && !end.done; i++) {
+    await delay(100);
+    end = childEnd(watched);
+  }
+  assert(end.done);
+  assertEq(end.why, "");
+  assertEq(end.code, win ? (3221225477 as i64) : (139 as i64));
 }
 
 // The supervisor's states: staged -> trial; one exit is tried again, a second goes back; a trial

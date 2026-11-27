@@ -15,7 +15,7 @@
 // scripts replace, so a bad release can't break the thing that undoes it.
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync, readDirSync, copyFileSync, renameSync, removeSync, statSync, readFileBytesSync } from "velt/fs";
-import { spawn as spawnChild, exec } from "velt/process/child";
+import { spawn as spawnChild, exec, ChildProcess } from "velt/process/child";
 import { exit } from "velt/process";
 import { platform, arch } from "velt/os";
 import { delay } from "velt/time";
@@ -413,6 +413,47 @@ async function stayAlive(role: string, token: string): Promise<void> {
   }
 }
 
+// How a child the supervisor started ended: `done` once it has, with its exit code (-1 when it
+// could not be read, and then `why`).
+export interface ChildEnd {
+  done: bool;
+  code: i64;
+  why: string;
+}
+
+// Watches `child` for its end with `wait()`, not by polling `exitCode`: velt 0.6's `exitCode`
+// reads a Windows exit code at or over 0x80000000 (a crash: 0xC0000005, 0xC0000409, ...) as
+// negative, which it reports as null, "still running", for ever. A supervisor polling it never
+// saw its runner crash and never started it again.
+export function watchExit(child: ChildProcess): shared<Mutex<ChildEnd>> {
+  const end = shared(new Mutex<ChildEnd>({ done: false, code: -1, why: "" }));
+  spawn(waitFor(child, end.clone()));
+  return end;
+}
+
+async function waitFor(child: ChildProcess, end: shared<Mutex<ChildEnd>>): Promise<void> {
+  let code: i64 = -1;
+  let why = "";
+  try {
+    code = await child.wait();
+    if (code < 0 && platform() === "win32") {
+      code = code + 4294967296; // as Windows writes it: 3221225477 is 0xC0000005
+    }
+  } catch (e) {
+    why = e.message;
+  }
+  end.with((e) => {
+    e.code = code;
+    e.why = why;
+    e.done = true;
+  });
+}
+
+// What `watchExit` found, copied out of its lock (no string shared across it: velt-lang/velt#3728).
+export function childEnd(end: shared<Mutex<ChildEnd>>): ChildEnd {
+  return end.with((e) => ({ done: e.done, code: e.code, why: e.why.split("").join("") }));
+}
+
 export async function supervise(argv: string[]): Promise<void> {
   if (argv.length === 0 || (argv[0] !== "hub" && argv[0] !== "runner")) {
     console.error("usage: crew supervise hub|runner [its options]");
@@ -488,7 +529,8 @@ export async function supervise(argv: string[]): Promise<void> {
       let lookedAt: i64 = 0;
       // A hub on trial has to answer /health soon: while it doesn't, nobody reaches the crew.
       let answered = role !== "hub";
-      while (child.exitCode == null) {
+      const end = watchExit(child);
+      while (!childEnd(end).done) {
         await delay(1000);
         const now = Date.now() as i64;
         if (trial && !timedOut && now - lookedAt >= 3000) {
@@ -514,7 +556,11 @@ export async function supervise(argv: string[]): Promise<void> {
           }
         }
       }
-      code = await child.wait();
+      const ended = childEnd(end);
+      code = ended.code;
+      if (ended.why !== "") {
+        tell(`lost track of pid ${child.pid}: ${ended.why}`);
+      }
     } catch (e) {
       tell(`cannot run ${exe}: ${e.message}`);
     }
