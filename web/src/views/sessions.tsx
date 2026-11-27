@@ -2,7 +2,7 @@
 
 import { signal } from 'sigx';
 import { MODES, MODEL_CHOICES, ended, modelLabel, sessionModel, cloudUrl, cloudAsSession, type Session, type Line, type HandoffRecord } from '../api';
-import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage, toBottom, type SessTab } from '../store';
+import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage, toBottom, type SessTab, modelChoices } from '../store';
 import { ago, osLabel, money } from '../util';
 import { Icon, Header } from '../ui';
 import { Markdown } from '../markdown';
@@ -264,7 +264,7 @@ function SpawnOrEmpty(empty: boolean) {
                 <label class="field">
                     Model
                     <select model={() => sp.model}>
-                        {MODEL_CHOICES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                        {modelChoices().map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                     </select>
                 </label>
             </div>
@@ -927,7 +927,7 @@ function Composer(cur: Session, live: boolean, winding: boolean) {
                             if (v !== cur.model) act('session-model', { session: cur.id, model: v }).then(refresh);
                         }}
                     >
-                        {MODEL_CHOICES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                        {modelChoices().map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                         {cur.model && !MODEL_CHOICES.some(([v]) => v === cur.model) && <option value={cur.model}>{modelLabel(cur.model)}</option>}
                     </select>
                 </label>

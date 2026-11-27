@@ -1,6 +1,6 @@
 import { emptyState, Store, ProfileInfo, MachineStats } from "../src/store";
-import { runnerJoin, spawnSession, report, takeCommands, stop } from "../src/fleet";
-import { evaluate, worthPushing, ack, render } from "../src/alerts";
+import { runnerJoin, runnerSeen, spawnSession, report, takeCommands, stop } from "../src/fleet";
+import { evaluate, worthPushing, ack, render, conditions } from "../src/alerts";
 import { meminfo, cpuTicks, dfBytes, treeRss, roomFor, topBusy } from "../src/machine";
 
 const GB: i64 = 1073741824;
@@ -113,4 +113,25 @@ export function test_alert_conditions() {
   assertEq(down?.alert.severity ?? "", "critical");
   const msg = render(evaluate(st, 40 * 60000 + 1), "https://crew.example.com");
   assertEq(msg.length, 2);
+}
+
+const MIN: i64 = 60000;
+
+// A runner live just before a hub update that hasn't come back 3 minutes after it: an alert that
+// names the Windows firewall; one that reconnected, or was gone long before, isn't named (crew#48 A11).
+export function test_runner_lost_after_update() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0);
+  runnerJoin(st, "box", "b", "linux", ["/y"], false, [], 0);
+  runnerJoin(st, "old", "o", "linux", ["/z"], false, [], 0);
+  const at: i64 = 120 * MIN;
+  runnerSeen(st, "mac", at - MIN);
+  runnerSeen(st, "box", at - MIN);
+  st.s.updates = [{ at, from: "v0.3.3", to: "v0.3.4", outcome: "installed", text: "crew 0.3.4", by: "operator" }];
+  runnerSeen(st, "box", at + MIN);
+  assertEq(conditions(st, at + 2 * MIN).filter((c) => c.key.startsWith("update-lost:")).length, 0);
+  const c = conditions(st, at + 5 * MIN).filter((c) => c.key.startsWith("update-lost:"));
+  assertEq(c.length, 1);
+  assert(c[0].title.startsWith("mac lost since the hub update to v0.3.4"));
+  assert(c[0].text.includes("firewall"));
 }

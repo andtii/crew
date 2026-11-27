@@ -31,8 +31,7 @@ import {
     withLead,
     other,
     answerQuestion,
-    type View,
-} from '../store';
+    type View, modelChoices } from '../store';
 import { Markdown } from '../markdown';
 import { ago, liveness, LIVENESS_TEXT, dueSummary, money } from '../util';
 import { Icon, Card, Link, Ago, Header } from '../ui';
@@ -265,7 +264,7 @@ function CoordinatorCard() {
                 <label>
                     Model
                     <select model={() => co.model}>
-                        {MODEL_CHOICES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                        {modelChoices().map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                     </select>
                 </label>
                 <label class="wide">

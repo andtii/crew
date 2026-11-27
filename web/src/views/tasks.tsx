@@ -1,7 +1,7 @@
 // The task board: open, in progress, finished; the side panel posts a task or shows one.
 
 import { MODEL_CHOICES, modelLabel, taskFor, type Task } from '../api';
-import { st, ui, form, now, agents, act, post, refresh, coordinator, cloudForTask } from '../store';
+import { st, ui, form, now, agents, act, post, refresh, coordinator, cloudForTask, modelChoices } from '../store';
 import { ago, osLabel, refsIn } from '../util';
 import { Icon, Ref, Header } from '../ui';
 
@@ -171,7 +171,7 @@ function NewTask() {
             <label class="field">
                 Model
                 <select model={() => form.model}>
-                    {MODEL_CHOICES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                    {modelChoices().map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                 </select>
             </label>
             <p class="dim sm">

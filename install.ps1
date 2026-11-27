@@ -202,6 +202,16 @@ if ($RunHub) {
     Start-Sleep 1
     if (Test-Path $log) { Move-Item $log "$log.1" -Force }   # each install starts a fresh log
     Register-CrewTask $taskName $action
+    # The local network reaches the hub through a port rule: Windows' own prompt makes a rule for
+    # one crew.exe path, and an update runs the hub from another (~/.crew/versions/<tag>), which
+    # nobody is there to allow. TCP 4747 for the hub, UDP 47470 for discovery, the local subnet only.
+    foreach ($fw in @(@("crew hub (TCP 4747, local network)", "TCP", 4747), @("crew discovery (UDP 47470, local network)", "UDP", 47470))) {
+        $fwName, $proto, $fwPort = $fw
+        if (-not (Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue)) {
+            New-NetFirewallRule -DisplayName $fwName -Direction Inbound -Action Allow -Protocol $proto -LocalPort $fwPort -RemoteAddress LocalSubnet -Profile Any | Out-Null
+            Write-Host "firewall: allowed $proto $fwPort from the local network (survives updates)"
+        }
+    }
     Start-Sleep 3
     # The hub's own machine reaches it locally, whatever CREW_HUB other machines use.
     if ($Hub -eq "") { $env:CREW_HUB = "127.0.0.1:4747" }

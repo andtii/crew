@@ -469,6 +469,12 @@ PowerShell (it registers scheduled tasks): run without one, it asks Windows for 
 building; a session with no desktop (under a service) gets the command to run on the desktop
 instead. Updates after that need neither elevation nor the password.
 
+On Windows, `install.ps1 -RunHub` also allows the hub's ports from the local network (TCP 4747,
+UDP 47470 for discovery, local subnet only). Windows' own "allow access" prompt makes a rule for
+one `crew.exe` path; an update runs the hub from another (`~/.crew/versions/<tag>`), with nobody
+there to allow it, and the LAN would lose the hub while the tunnel still worked. Runners that were
+live before a hub update and don't come back within 3 minutes raise an alert that says so.
+
 One supervisor runs per role: a second one (a task started twice) leaves while the first one's
 hub or runner runs. A runner that starts ends the sessions the runner before it left running (a
 killed runner can't end them, and on Windows nothing does), so a resume never runs a session
@@ -485,6 +491,16 @@ crew restart hub                  the hub starts again under its supervisor, sam
 crew restart runner [name|all] [--force]
                                   the same for runners, once they run no sessions (--force: now)
 ```
+
+### Two notices for the coordinator
+
+- **A stalled session.** One that is working but has said and done nothing for 45 minutes
+  (`CREW_STALL_MIN` on the hub) sends whoever started it one `SESSION STALLED` line, with the last
+  thing it did; a long build can look like this, so it is a prompt to look (`crew log`), not an
+  interrupt. A new line and a new silence tell it again.
+- **One crew name, two machines.** A session joining under a name that is still live on another
+  machine (a copy left running, `CREW_NAME` set twice) tells the coordinator: both would get that
+  name's messages and tasks.
 
 ## Housekeeping
 

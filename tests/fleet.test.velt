@@ -1,5 +1,5 @@
 import { emptyState, Store, Session, ProfileInfo, OPERATOR } from "../src/store";
-import { runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory, plausibleDir, mayControlSession, folderFor, removeSessions } from "../src/fleet";
+import { stallCheck, runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory, plausibleDir, mayControlSession, folderFor, removeSessions } from "../src/fleet";
 import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, usageRequestFrame, parseUsageAnswer, checkImages } from "../src/claude";
 import { readFileSync } from "velt/fs";
 import { quickUrl, tunnelArgs } from "../src/tunnel";
@@ -932,4 +932,27 @@ export function test_relieve_passes_the_profile_on() {
   assertEq(back.id, w.id);
   const said = takeCommands(st, "pc").find((c) => c.kind === "say" && c.session === w.id);
   assert(said != null && said.text.includes("--profile claude2") && !said.text.includes("--profile any"));
+}
+
+// A session working with nothing new for the limit: its starter hears it once; a new line and a
+// new silence, again (crew#48 D2). The same crew name joining from another machine while the
+// first is live: the coordinator hears it (D1).
+export function test_stall_and_name_clash() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const s = spawnSession(st, "lead", "mac", null, "", "build it", "", "", "", 0);
+  report(st, "mac", s.id, [{ kind: "tool", text: "Bash: cargo build" }], "working", "c", -1.0, "", "", 1000);
+  assertEq(stallCheck(st, 30 * 60000, 45 * 60000), 0);
+  assertEq(stallCheck(st, 50 * 60000, 45 * 60000), 1);
+  assertEq(stallCheck(st, 55 * 60000, 45 * 60000), 0);
+  const ev = st.s.events[st.s.events.length - 1];
+  assertEq(`${ev.kind} ${ev.to ?? ""}`, "session.stalled lead");
+  assert(ev.text.includes("Bash: cargo build"));
+  report(st, "mac", s.id, [{ kind: "tool-result", text: "ok" }], "", "", -1.0, "", "", 56 * 60000);
+  assertEq(stallCheck(st, 102 * 60000, 45 * 60000), 1);
+  st.join("mac-x", "Mac.lan", "darwin", ["mac"], "/x", 0);
+  st.join("mac-x", "Mac.lan", "darwin", ["mac"], "/x", 10000);
+  assertEq(st.s.events.filter((e) => e.text.startsWith("two sessions use the crew name")).length, 0);
+  st.join("mac-x", "pc", "win32", ["windows"], "/y", 20000);
+  assertEq(st.s.events.filter((e) => e.text.startsWith("two sessions use the crew name mac-x")).length, 1);
 }

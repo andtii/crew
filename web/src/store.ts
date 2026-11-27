@@ -2,7 +2,7 @@
 // changed, plus what the operator is looking at and typing. Every view reads from here.
 
 import { signal, computed } from 'sigx';
-import {
+import { MODEL_CHOICES, modelLabel,
     rpc,
     OPERATOR,
     ended,
@@ -46,6 +46,7 @@ export const st = signal({
     coordinatorTodos: [] as Todo[],
     notify: false, // browser notifications for new alerts
     publicUrl: '',
+    defaultModel: '', // the crew's default model ('' = each subscription's)
     hub: null as HubInfo | null,
     pageBuild: null as string | null, // the hub build this page was loaded from (a new one: reload for its dashboard)
 });
@@ -53,6 +54,12 @@ export const st = signal({
 // What the operator is looking at.
 // The session page's tabs (Chat is where it opens).
 export type SessTab = 'chat' | 'details' | 'workers' | 'handoffs';
+
+// The model menus: "default" says what it means here, the crew's default model when one is set.
+export function modelChoices(): [string, string][] {
+    const d = st.defaultModel;
+    return MODEL_CHOICES.map(([v, l]) => [v, v === '' && d ? `Crew default (${modelLabel(d)})` : l]);
+}
 export type FleetTab = 'machines' | 'members' | 'subs' | 'stats' | 'updates';
 
 // Fleet > Stats: the hub's samples and day totals, read when the tab shows (and every minute).
@@ -245,6 +252,7 @@ export async function refresh() {
     st.contextLimit = s.contextLimit ?? 500000;
     st.coordinatorTodos = s.coordinatorTodos ?? [];
     st.publicUrl = s.publicUrl ?? '';
+    st.defaultModel = s.defaultModel ?? '';
     st.hub = s.hub ?? null;
     if (st.pageBuild === null && s.hub) st.pageBuild = s.hub.build;
     return s.last;

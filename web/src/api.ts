@@ -235,6 +235,7 @@ export function ended(s: Session): boolean {
 }
 
 export type Snapshot = {
+    defaultModel?: string; // the crew's default model (crew model default)
     agents: Agent[];
     tasks: Task[];
     events: CrewEvent[];

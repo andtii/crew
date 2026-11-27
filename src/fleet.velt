@@ -431,6 +431,26 @@ export function clearLimit(st: Store, who: string, name: string, on: string | nu
   return out;
 }
 
+// The model to run when none was asked for: the crew's default (crew#48 B10).
+export function crewModel(st: Store, asked: string): string {
+  return asked !== "" ? asked : ownCopy(st.s.defaultModel ?? "");
+}
+
+// `crew model default <model|none>`: the operator, the coordinator or a maintainer.
+export function setDefaultModel(st: Store, who: string, model: string, now: i64): string {
+  const a = st.agent(who);
+  if (who !== OPERATOR && who !== st.lead() && !(a != null && a.tags.includes("maintainer"))) {
+    throw new CrewError(403, "only the operator, the coordinator or a maintainer sets the crew's default model");
+  }
+  const m = model === "none" || model === "default" ? "" : model.trim();
+  if (m !== "" && !plainModel(m)) {
+    throw new CrewError(400, `not a model name: ${m} (fable, opus, sonnet, haiku or a full id)`);
+  }
+  st.s.defaultModel = ownCopy(m);
+  st.emit(now, "session.model", who, COORDINATOR, 0, m !== "" ? `the crew's default model is ${modelLabel(m)} (set by ${who}): spawns, handovers, cloud starts and resumes without a model of their own run on it` : `no crew default model any more (set by ${who}): sessions run on their subscription's default`);
+  return m;
+}
+
 export function ownerManagesUsage(st: Store): bool {
   return st.s.usagePolicy?.owner ?? false;
 }
@@ -732,6 +752,8 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
   if (m === "bypassPermissions" && !r.bypass) {
     throw new CrewError(403, `runner ${r.name} doesn't allow bypassPermissions (it was started with --no-bypass)`);
   }
+  // No model asked: the crew's default (crew model default), else the subscription's.
+  model = crewModel(st, model);
   const runs = modelFor(pi, model, now);
   const n = st.s.nextSession ?? 1;
   st.s.nextSession = n + 1;
@@ -788,6 +810,31 @@ function mayControl(st: Store, s: Session, who: string): void {
   }
 }
 
+// A session "working" that has said and done nothing for `limitMs` (no transcript line): its
+// starter hears it once (STALLED), with the last thing it did; a new line resets that. A long
+// build can look like this; the starter decides (crew log, crew interrupt) (crew#48 D2).
+export function stallCheck(st: Store, now: i64, limitMs: i64): i64 {
+  const told: string[][] = [];
+  for (let i = 0; i < st.sessions.length; i++) {
+    const s = st.sessions[i];
+    if (s.status !== "working") {
+      continue;
+    }
+    const last = s.lines.length > 0 ? s.lines[s.lines.length - 1] : null;
+    const since = last != null ? last.at : s.created;
+    if ((s.stalledAt ?? 0) >= since || now - since < limitMs) {
+      continue;
+    }
+    st.sessions[i].stalledAt = now;
+    const what = last != null ? `${last.kind}: ${firstLine(last.text, 160)}` : "nothing yet";
+    told.push([s.agent.clone(), s.by.clone(), `${s.id} has been working for ${(now - since) / 60000} min with nothing new; last: ${what} (crew log ${s.id}; crew interrupt ${s.id} if it hangs)`]);
+  }
+  for (const t of told) {
+    st.emit(now, "session.stalled", t[0], t[1], 0, t[2]);
+  }
+  return told.length as i64;
+}
+
 // A crew-started session that is idle doesn't see its watch until something gives it a turn: an
 // answer to its question or a message to it (not a broadcast) after event `since` gives it one,
 // as crew say does (crew#48). Returns how many were woken.
@@ -840,6 +887,10 @@ export function say(st: Store, who: string, id: string, text: string, now: i64, 
     }
     const why = s.exit;
     s.relievedAt = 0;
+    if (s.model === "" && (st.s.defaultModel ?? "") !== "") {
+      s.model = crewModel(st, "");
+      addLine(s, now, "system", `resumes on ${modelLabel(s.model)}, the crew's default`);
+    }
     s.status = "queued";
     s.exit = "";
     queue(st, s, "start", `${resumedNote(why)}${text}`, s.claudeId, images);
@@ -1619,6 +1670,7 @@ export function spawnCloud(st: Store, by: string, text: string, task: i64, model
   if (body.trim() === "") {
     throw new CrewError(400, "a cloud session needs a brief or a task");
   }
+  m = crewModel(st, m);
   if (m !== "" && !plainModel(m)) {
     throw new CrewError(400, `not a model name: ${m}`);
   }
