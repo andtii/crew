@@ -1,7 +1,8 @@
 import { emptyState, Store, Session, ProfileInfo, OPERATOR } from "../src/store";
 import { stallCheck, wakeIdle, runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory, plausibleDir, mayControlSession, folderFor, removeSessions } from "../src/fleet";
-import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, usageRequestFrame, parseUsageAnswer, checkImages } from "../src/claude";
+import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, writeSystemPrompt, usageRequestFrame, parseUsageAnswer, checkImages } from "../src/claude";
 import { readFileSync } from "velt/fs";
+import { tmpdir } from "velt/os";
 import { quickUrl, tunnelArgs } from "../src/tunnel";
 import { sessionPath, loginUrl } from "../src/runner";
 
@@ -241,9 +242,29 @@ export function test_claude_input_and_args() {
   assert(interruptFrame("crew-1").includes(`"subtype":"interrupt"`));
   const a = claudeArgs("plan", "opus", "sid");
   assert(a.includes("--resume") && a.includes("sid") && a.includes("plan") && a.includes("stream-json"));
+  assert(!a.join(" ").includes("--append-system-prompt"));
   const s = splitLines("a\nb\nc");
   assertEq(s.lines.join(","), "a,b");
   assertEq(s.rest, "c");
+}
+
+// A coordinator's memories passed Windows' 32,767-character command line (os error 206): the
+// system prompt goes through a file, whatever its length, and the command line stays short.
+export function test_system_prompt_through_a_file() {
+  const home = `${tmpdir()}/crew-prompt-test-${Date.now()}`;
+  const big = "m".repeat(40000);
+  const file = writeSystemPrompt(home, "s100", big);
+  assertEq(file, `${home}/prompts/s100.md`);
+  assertEq(readFileSync(file), big);
+  const a = claudeArgs("bypassPermissions", "opus", "", file, "medium");
+  const i = a.indexOf("--append-system-prompt-file");
+  assert(i >= 0 && a[i + 1] === file);
+  assert(!a.includes("--append-system-prompt"));
+  assert(a.join(" ").length < 1000);
+  // Rewritten at a resume; a name that isn't one stays inside prompts/.
+  assertEq(readFileSync(writeSystemPrompt(home, "s100", "new")), "new");
+  assertEq(writeSystemPrompt(home, "../x", "y"), `${home}/prompts/___x.md`);
+  assertEq(writeSystemPrompt(home, "s1", ""), "");
 }
 
 export function test_tunnel_url_and_args() {
