@@ -87,6 +87,21 @@ function hub(supervised: bool): Store {
   return st;
 }
 
+// velt 0.6.0 released the strings of a release once too often (velt-lang/velt#3728): reading the
+// list again and again freed what the releases held.
+export function test_parse_releases_keeps_its_strings() {
+  const json = `[{"tagName":"v0.3.2","name":"${"n".repeat(60)}","publishedAt":"2026-11-24T10:00:00Z and more than a short string","isPrerelease":false,"isLatest":true,"isDraft":false}]`;
+  const kept: string[] = [];
+  for (let i = 0; i < 2000; i++) {
+    const rs = parseReleases(json);
+    kept.push(rs[0].name);
+    kept.push(`${i}`.repeat(20));
+  }
+  for (let i = 0; i < kept.length; i += 2) {
+    assertEq(kept[i], "n".repeat(60));
+  }
+}
+
 // What a hub update may install: a listed release, latest by default; never under no supervisor,
 // never two at once.
 export function test_pick_release() {
