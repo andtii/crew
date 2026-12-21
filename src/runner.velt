@@ -1049,19 +1049,30 @@ export function sentOk(out: string): bool {
   return false;
 }
 
+// The arguments of `claude` that post a message into a cloud session. A push each, not a literal of
+// several of c's fields: in cloudSay, velt 0.6.0 released c.text once too often for it
+// (velt-lang/velt#3728), and the runner crashed later (#73).
+export function cloudSayArgs(pre: string[], c: Command): string[] {
+  const args: string[] = [];
+  for (const a of pre) {
+    args.push(a);
+  }
+  args.push("-p");
+  args.push(c.text);
+  args.push("--cloud");
+  args.push(c.resume);
+  args.push("--output-format");
+  args.push("json");
+  return args;
+}
+
 // A message into a cloud session this runner started: `claude -p <text> --cloud <session>` under
 // its profile posts it as the next turn (it doesn't wait for the answer: the session's own hooks
 // send its chat to the hub). Only a failure is reported.
 async function cloudSay(o: RunnerOptions, c: Command, now: Offer): Promise<void> {
   const p = profileFor(now.profiles, c.profile ?? "");
   const exe = resolveClaude(o.claude);
-  const args: string[] = [];
-  for (const a of exe.pre) {
-    args.push(a);
-  }
-  for (const a of ["-p", c.text, "--cloud", c.resume, "--output-format", "json"]) {
-    args.push(a);
-  }
+  const args = cloudSayArgs(exe.pre, c);
   const env2 = new Map<string, string>();
   env2.set("CREW_DISABLE", "1");
   if (p != null && p.dir !== "") {

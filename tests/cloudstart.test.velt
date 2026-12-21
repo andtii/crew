@@ -1,7 +1,7 @@
-import { emptyState, Store, OPERATOR, ProfileInfo, COORDINATOR } from "../src/store";
+import { emptyState, Store, OPERATOR, ProfileInfo, COORDINATOR, Command } from "../src/store";
 import { runnerJoin, runnerSeen, takeCommands, spawnCloud, cloudReport, cloudStarted, cloudLines, cloudSay, cloudStop, removeClouds, cloudAsSession, cloudOf } from "../src/fleet";
 import { transcriptLines } from "../src/claude";
-import { sentOk } from "../src/runner";
+import { sentOk, cloudSayArgs } from "../src/runner";
 import { instructions, parseOutcome, createBody, uuidFrom, cloudBrief } from "../src/cloudstart";
 
 const MIN: i64 = 60000;
@@ -131,4 +131,12 @@ export function test_cloud_on_a_runner() {
   assertEq(spawnCloud(st, OPERATOR, "x", 0, "", "claude2", REPO, 1 * MIN, "mac").runner, "mac");
   assertEq(sentOk(`{"ok": true, "session_id": "cse_1", "url": "u"}`), true);
   assertEq(sentOk(`Error: Attaching to an existing cloud session is not enabled`), false);
+}
+
+// The message and the session, after what starts Claude Code; the command keeps its own.
+export function test_cloud_say_args() {
+  const c: Command = { n: 1, runner: "pc", session: "c1", kind: "cloud-say", text: "hello ".repeat(20), dir: "", mode: "", model: "", resume: "session_x", agent: "", by: OPERATOR };
+  const args = cloudSayArgs(["/c", "claude.cmd"], c);
+  assertEq(args.join("|"), `/c|claude.cmd|-p|${"hello ".repeat(20)}|--cloud|session_x|--output-format|json`);
+  assertEq(c.text, "hello ".repeat(20));
 }

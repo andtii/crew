@@ -187,7 +187,12 @@ export function parseReleases(json: string): ReleaseInfo[] {
   const out: ReleaseInfo[] = [];
   for (const r of JSON.parse<GhRelease[]>(json)) {
     if (!r.isDraft && validName(r.tagName)) {
-      out.push({ tag: r.tagName, name: r.name, publishedAt: r.publishedAt, prerelease: r.isPrerelease, latest: r.isLatest });
+      // Into locals first: velt 0.6.0 releases the strings of a literal of r's own fields once too
+      // often (velt-lang/velt#3728).
+      const tag = r.tagName;
+      const name = r.name;
+      const publishedAt = r.publishedAt;
+      out.push({ tag, name, publishedAt, prerelease: r.isPrerelease, latest: r.isLatest });
     }
   }
   return out;
