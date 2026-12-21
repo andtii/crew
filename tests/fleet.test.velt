@@ -1,6 +1,7 @@
 import { emptyState, Store, Session, ProfileInfo, OPERATOR } from "../src/store";
-import { stallCheck, runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory, plausibleDir, mayControlSession, folderFor, removeSessions, summary, wakeIdle, setDefaultModel, crewModel, setSessionModel, setSessionEffort } from "../src/fleet";
+import { stallCheck, runnerJoin, takeCommands, spawnSession, spawnCloud, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory, plausibleDir, mayControlSession, folderFor, removeSessions, summary, wakeIdle, setDefaultModel, crewModel, setSessionModel, setSessionEffort } from "../src/fleet";
 import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, usageRequestFrame, parseUsageAnswer, checkImages, writeSystemPrompt } from "../src/claude";
+import { relayBatch, relayLine } from "../src/session";
 import { readFileSync } from "velt/fs";
 import { tmpdir } from "velt/os";
 import { quickUrl, tunnelArgs } from "../src/tunnel";
@@ -1174,4 +1175,30 @@ export function test_codex_models_and_efforts_per_model() {
   setSessionModel(st, "lead", s.id, "gpt-b", 30);
   assertEq(s.model, "gpt-b");
   assertEq(s.effort ?? "", "");
+}
+
+// A Codex login with more usage left doesn't draw work nobody asked Codex for: not a spawn with
+// --profile any, not a handover from a person's own Claude window, not a cloud session.
+export function test_an_idle_codex_login_draws_no_claude_work() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("default", true), codexInfo("codex")]);
+  applyUsage(st, "mac", "default", [{ window: "seven_day", utilization: 0.6, resetsAt: 9000000, status: "" }], 0);
+  applyUsage(st, "mac", "codex", [{ window: "seven_day", utilization: 0.1, resetsAt: 9000000, status: "" }], 0);
+  const a = spawnSession(st, "lead", null, null, "", "one", "", "", "", 0, "any");
+  assertEq(a.profile ?? "", "default");
+  const h = handoff(st, "someone", "go on", null, null, "any", "", "", "", false, 0);
+  assertEq(h.successor.profile ?? "", "default");
+  const c = spawnCloud(st, OPERATOR, "do it", 0, "", "", "https://github.com/a/b", 0);
+  assertEq(c.profile, "default");
+  // Named, Codex still runs.
+  assertEq(spawnSession(st, "lead", null, null, "", "two", "", "", "", 0, "any", false, "", [], "", false, "", "", "codex").profile ?? "", "codex");
+}
+
+// What a relay hands Codex at once stays under Windows' command line limit.
+export function test_relay_batches() {
+  assertEq(relayBatch(["a", "b"]), 2);
+  assertEq(relayBatch(["x".repeat(15000), "y".repeat(15000)]), 1);
+  assertEq(relayBatch(["x".repeat(25000)]), 1);
+  assert(relayLine("x".repeat(50000)).length < 20200);
+  assertEq(relayLine("short"), "short");
 }

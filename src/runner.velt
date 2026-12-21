@@ -14,7 +14,7 @@ import { timeout } from "velt/task";
 import { Profile, ProfileFile, readProfileFile, findProfiles, pickDefault, profileFor, describe, AuthStatus, parseAuthStatus, withAuth } from "./profiles";
 import { say } from "./log";
 import { LineIn } from "./fleet";
-import { claudeArgs, writeSystemPrompt, userFrame, interruptFrame, modelFrame, parseFrame, splitLines, resolveClaude, resolveExe, usageArgs, usageRequestFrame, parseUsageAnswer, UsageAnswer, ImageIn } from "./claude";
+import { claudeArgs, writeSystemPrompt, userFrame, interruptFrame, modelFrame, parseFrame, splitLines, resolveClaude, resolveExe, installed, usageArgs, usageRequestFrame, parseUsageAnswer, UsageAnswer, ImageIn } from "./claude";
 import { initFrames, threadFrame, turnFrame, steerFrame, interruptFrame as codexInterrupt, accountFrames, loginFrame, modelsFrame, parseModels, parseCodex, CodexTrack, CodexFrame, CODEX_GUIDE } from "./codex";
 import { engineOf } from "./profiles";
 import { eventLine, crewText } from "./events";
@@ -146,7 +146,10 @@ function offer(o: RunnerOptions, auth: Auth): Offer {
   } catch (e) {
     // a broken file: discovery until it is fixed
   }
-  const profiles = findProfiles(o.profileSpec, o.home, file);
+  // A Codex login where Codex can't be started (not installed, or not on a service's PATH) is not
+  // offered: a session sent there would only fail.
+  const codex = installed(o.codex, "codex");
+  const profiles = findProfiles(o.profileSpec, o.home, file).filter((p) => codex || engineOf(p) !== "codex");
   const own = process.env.CLAUDE_CONFIG_DIR ?? "";
   const key = (process.env.ANTHROPIC_API_KEY ?? "") !== "";
   const info = describe(profiles, o.home, own, key);
@@ -652,7 +655,7 @@ async function codexDrive(o: RunnerOptions, id: string, agent: string, dir: stri
   let model = model0;
   let effort = effort0;
   let pending: Msg[] = first;
-  const steers = new Map<string, string>(); // steered, not answered yet (refused: a new turn)
+  const steers = new Map<string, Msg>(); // steered, not answered yet (refused: a new turn)
   let rest = "";
   let lastUsage = "";
   let failedStart = "";
@@ -735,10 +738,10 @@ async function codexDrive(o: RunnerOptions, id: string, agent: string, dir: stri
             turn = f.turnId;
           }
         } else if (f.respId.startsWith("steer-")) {
-          const text = steers.get(f.respId) ?? "";
+          const sent = steers.get(f.respId);
           steers.delete(f.respId);
-          if (f.respError !== "" && text !== "") {
-            pending.push({ text, images: [] });
+          if (f.respError !== "" && sent != null) {
+            pending.push(sent);
           }
         } else if (f.respId !== "" && f.respError !== "" && f.respId !== "init") {
           out.push({ kind: "system", text: `${f.respId}: ${f.respError}` });
@@ -869,7 +872,7 @@ async function codexDrive(o: RunnerOptions, id: string, agent: string, dir: stri
           await child.write(turnFrame(`turn-${n}`, thread, all.text, all.images, model, effort, mode, writable));
           await report(o.name, id, [], "working", "", -1.0, "", "");
         } else {
-          steers.set(`steer-${n}`, all.text);
+          steers.set(`steer-${n}`, all);
           await child.write(steerFrame(`steer-${n}`, thread, turn, all.text, all.images));
         }
       } catch (e) {

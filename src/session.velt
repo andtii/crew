@@ -154,6 +154,9 @@ function hookName(sid: string): string {
 
 export async function sessionEnd(engine: string = "claude"): Promise<void> {
   const inp = await input();
+  if (engine === "codex" && !(await ownThread(inp.session_id ?? ""))) {
+    return;
+  }
   const name = engine === "codex" ? codexHookName(inp.session_id ?? "") : hookName(inp.session_id ?? "");
   if (engine === "codex") {
     stopRelay(name);
@@ -228,6 +231,25 @@ function codexSay(text: string): void {
   console.log(JSON.stringify(out));
 }
 
+// Whether a Codex hook speaks for a session of the crew: not for a `codex exec` that a session the
+// runner started runs as a helper. That one inherits its starter's CREW_NAME, and its end would
+// take the starter off the crew and release its tasks.
+async function ownThread(sid: string): Promise<bool> {
+  const session = process.env.CREW_SESSION ?? "";
+  if (session === "") {
+    return true;
+  }
+  if ((process.env.CREW_ENGINE ?? "") !== "codex") {
+    return false; // Claude Code's
+  }
+  try {
+    const s = JSON.parse<{ claudeId?: string }>(await timeout(call({ op: "session", session, since: 1000000000 }), 3000));
+    return (s.claudeId ?? "") === "" || s.claudeId === sid;
+  } catch (e) {
+    return false;
+  }
+}
+
 // The name a Codex hook acts as: a runner session's CREW_NAME, else the thread's (a CREW_NAME
 // in the daemon's environment belongs to whoever started it).
 function codexHookName(sid: string): string {
@@ -241,6 +263,9 @@ function codexHookName(sid: string): string {
 async function codexStart(inp: HookInput): Promise<void> {
   const cwd = inp.cwd ?? "";
   const sid = inp.session_id ?? "";
+  if (!(await ownThread(sid))) {
+    return;
+  }
   const name = codexHookName(sid);
   const profile = codexProfileName(process.env.CODEX_HOME ?? "");
   const runnerSession = (process.env.CREW_SESSION ?? "") !== "";
@@ -441,11 +466,38 @@ async function alive(pid: i64): Promise<bool> {
   }
 }
 
+// The longest text one `codex queue` gets: Windows caps a command line at 32,767 characters.
+const RELAY_MAX = 20000;
+
+// How many of `lines` go in one message (at least one).
+export function relayBatch(lines: string[]): i64 {
+  let n: i64 = 0;
+  let size: i64 = 0;
+  for (const l of lines) {
+    size += (l.length as i64) + 1;
+    if (n > 0 && size > RELAY_MAX) {
+      break;
+    }
+    n++;
+  }
+  return n;
+}
+
+export function relayLine(l: string): string {
+  return l.length <= RELAY_MAX ? l : `${l.slice(0, RELAY_MAX)}... (cut by crew: ${l.length} characters; ask the sender for the rest)`;
+}
+
+// A relay that doesn't know its Codex window (an IDE's session, say) can't see it close.
+const RELAY_BLIND_MS: i64 = 43200000;
+
 type RelayPoll = { events: Event[]; last: i64 };
 
 // Hands `text` to the Codex session: "" when queued, else why not.
 async function codexQueue(thread: string, text: string): Promise<string> {
   const exe = resolveExe(setting("CREW_CODEX"), "codex");
+  if (exe.program === "cmd") {
+    return "codex is a .cmd that crew can't pass messages through safely (set CREW_CODEX to codex.exe)";
+  }
   const args: string[] = [];
   for (const a of exe.pre) {
     args.push(a);
@@ -478,6 +530,7 @@ export async function codexRelay(thread: string, name: string, codexPid: i64): P
       // from 0, then
     }
   }
+  const started = Date.now() as i64;
   const held: string[] = [];
   let unsent: string[] = [];
   let misses = 0;
@@ -486,7 +539,7 @@ export async function codexRelay(thread: string, name: string, codexPid: i64): P
     if (now == null || now.token !== token) {
       return; // the session ended, or a newer relay took over
     }
-    if (!(await alive(codexPid))) {
+    if (!(await alive(codexPid)) || (codexPid === 0 && (Date.now() as i64) - started > RELAY_BLIND_MS)) {
       stopRelay(name);
       try {
         await timeout(call({ op: "leave", as: name }), 3000);
@@ -498,10 +551,16 @@ export async function codexRelay(thread: string, name: string, codexPid: i64): P
     beat.at = Date.now() as i64;
     writeFileSync(relayFile(name), JSON.stringify(beat));
     if (unsent.length > 0) {
-      const why = await codexQueue(thread, crewText(unsent));
+      const n = relayBatch(unsent);
+      const why = await codexQueue(thread, crewText(unsent.slice(0, n)));
       if (why === "") {
-        unsent = [];
+        unsent = unsent.slice(n);
         misses = 0;
+        // Only now: what Codex never took stays new for `crew inbox`.
+        if (unsent.length === 0) {
+          writeSeq(name, since);
+        }
+        continue;
       } else {
         misses++;
         if (misses >= 6) {
@@ -519,7 +578,7 @@ export async function codexRelay(thread: string, name: string, codexPid: i64): P
       let loud = false;
       for (const e of sn.events) {
         if (e.quiet ?? false) {
-          held.push(eventLine(e));
+          held.push(relayLine(eventLine(e)));
         } else {
           loud = true;
         }
@@ -531,13 +590,15 @@ export async function codexRelay(thread: string, name: string, codexPid: i64): P
         held.length = 0;
         for (const e of sn.events) {
           if (!(e.quiet ?? false)) {
-            unsent.push(eventLine(e));
+            unsent.push(relayLine(eventLine(e)));
           }
         }
       }
       if (sn.since !== since) {
         since = sn.since;
-        writeSeq(name, since);
+        if (unsent.length === 0 && held.length === 0) {
+          writeSeq(name, since);
+        }
       }
     } catch (e) {
       await delay(5000);

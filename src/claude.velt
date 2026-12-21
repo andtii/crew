@@ -5,6 +5,7 @@
 
 import { windowName } from "./models";
 import { platform } from "velt/os";
+import { dirname } from "velt/path";
 import { existsSync, mkdirSync, writeFileSync } from "velt/fs";
 import { UsageWindow } from "./store";
 
@@ -451,6 +452,10 @@ export function resolveClaude(configured: string): Exe {
 export function resolveExe(configured: string, fallback: string): Exe {
   if (configured !== "" && (configured.includes("/") || configured.includes("\\"))) {
     if (platform() === "win32" && configured.toLowerCase().endsWith(".cmd")) {
+      const js = npmScript(dirname(configured), fallback);
+      if (js != null) {
+        return js;
+      }
       return { program: "cmd", pre: ["/d", "/s", "/c", configured] };
     }
     return { program: configured, pre: [] };
@@ -468,10 +473,40 @@ export function resolveExe(configured: string, fallback: string): Exe {
       return { program: `${dir}\\${name}.exe`, pre: [] };
     }
     if (existsSync(`${dir}\\${name}.cmd`)) {
+      const js = npmScript(dir, name);
+      if (js != null) {
+        return js;
+      }
       return { program: "cmd", pre: ["/d", "/s", "/c", `${dir}\\${name}.cmd`] };
     }
   }
   return { program: name, pre: [] };
+}
+
+// Codex as npm installs it on Windows is codex.cmd, a wrapper around a script: the script is run
+// itself, as cmd.exe would read quotes, & and % in an argument (a crew message) as its own.
+function npmScript(dir: string, name: string): Exe | null {
+  const js = `${dir}/node_modules/@openai/codex/bin/codex.js`;
+  if (name !== "codex" || !existsSync(js)) {
+    return null;
+  }
+  return { program: existsSync(`${dir}/node.exe`) ? `${dir}/node.exe` : "node", pre: [js] };
+}
+
+// Whether `configured` (else `fallback` on PATH) is a program on this machine.
+export function installed(configured: string, fallback: string): bool {
+  if (configured.includes("/") || configured.includes("\\")) {
+    return existsSync(configured);
+  }
+  const name = configured !== "" ? configured : fallback;
+  const win = platform() === "win32";
+  const path = process.env.PATH ?? process.env.Path ?? "";
+  for (const dir of path.split(win ? ";" : ":")) {
+    if (dir !== "" && (win ? existsSync(`${dir}\\${name}.exe`) || existsSync(`${dir}\\${name}.cmd`) : existsSync(`${dir}/${name}`))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // A subagent's start: "<type>: <description>" (its prompt cut short when it has no description).

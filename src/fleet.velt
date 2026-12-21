@@ -41,6 +41,24 @@ function engineOfInfo(p: ProfileInfo | null): string {
   return p != null && (p.engine ?? "") === "codex" ? "codex" : "claude";
 }
 
+// The engine of a pick nobody named one for: Claude Code, unless the project runs on Codex
+// subscriptions only. (A Codex login on a machine must not draw Claude work to it.)
+function usualEngine(st: Store, project: string): string {
+  const own = st.project(project)?.profiles ?? [];
+  let codex = false;
+  for (const r of st.runners) {
+    for (const p of r.profileInfo ?? []) {
+      if (own.includes(p.name)) {
+        if (engineOfInfo(p) !== "codex") {
+          return "claude";
+        }
+        codex = true;
+      }
+    }
+  }
+  return codex ? "codex" : "claude";
+}
+
 // The engine a model belongs to: "codex" for OpenAI's, "claude" for Claude's, "" when it could be
 // either (a name crew doesn't know).
 export function engineOfModel(m: string): string {
@@ -908,7 +926,7 @@ export function saveSetup(st: Store, project: string, setup: CoordinatorSetup): 
 }
 
 // `project`: the one it works in (Store.pickProject says which; "" = none).
-// `engine`: claude | codex | "" (the profile's, else the model's, else either).
+// `engine`: claude | codex | "" (the profile's, else the model's, else usualEngine).
 export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64, asked: string = "", force: bool = false, role: string = "", tags: string[] = [], replacing: string = "", keep: bool = false, effort: string = "", project: string = "", engineAsked: string = ""): Session {
   if (engineAsked !== "" && engineAsked !== "claude" && engineAsked !== "codex") {
     throw new CrewError(400, `unknown engine ${engineAsked} (claude, codex)`);
@@ -936,7 +954,7 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
   let target = on;
   // A project with its own list of subscriptions doesn't run on whatever the runner's default is.
   if (asked === "any" || (asked === "" && (own?.profiles ?? []).length > 0)) {
-    const pick = pickAny(st, on, os, now, "", force, false, project, shares, engine);
+    const pick = pickAny(st, on, os, now, "", force, false, project, shares, engine !== "" ? engine : usualEngine(st, project));
     profile = pick.name;
     target = pick.runner;
   }
@@ -1273,12 +1291,16 @@ export type Handoff = { successor: Session; sessions: string[]; tasks: i64[]; st
 export function handoff(st: Store, who: string, brief: string, on: string | null, os: string | null, asked: string, dir: string, mode: string, model: string, keep: bool, now: i64, auto: string = ""): Handoff {
   const me = st.sessions.find((x) => x.agent === who && !ended(x)) ?? st.sessions.find((x) => x.agent === who) ?? null;
   let avoid = "";
+  let ownEngine = "claude";
   if (me != null) {
+    ownEngine = engineOfSession(me);
     avoid = `${me.runner}/${me.profile ?? ""}`;
   } else {
     try {
       const own = ownProfile(st, who, now);
       avoid = `${own.runner}/${own.name}`;
+      const r = runner(st, own.runner);
+      ownEngine = engineOfInfo(r != null ? infoOf(r, own.name) : null);
     } catch (e) {
       // on no known profile: any is fine
     }
@@ -1286,7 +1308,7 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
   let target = on;
   let profile = asked === "" ? "any" : asked;
   // The successor runs what this session ran, unless a model of the other engine was asked for.
-  const engine = engineOfModel(model) !== "" ? engineOfModel(model) : me != null ? engineOfSession(me) : "";
+  const engine = engineOfModel(model) !== "" ? engineOfModel(model) : ownEngine;
   if (profile === "any") {
     // A successor replaces the session handing over (it stops after), so it needs no free room;
     // with --keep both run, and the room counts. Its work in progress (worktrees, builds) is on
@@ -2104,7 +2126,7 @@ export function spawnCloud(st: Store, by: string, text: string, task: i64, model
   let prof = profile;
   // --on picks the runner (several can offer the same profile name).
   if (profile === "" || profile === "any") {
-    const pick = pickAny(st, on, null, now, "", true, false, project);
+    const pick = pickAny(st, on, null, now, "", true, false, project, false, "claude");
     runnerName = pick.runner;
     prof = pick.name;
   } else {
@@ -2112,6 +2134,9 @@ export function spawnCloud(st: Store, by: string, text: string, task: i64, model
     const r = runner(st, runnerName);
     if (r != null && !(r.profiles ?? []).includes(profile)) {
       throw new CrewError(404, `runner ${runnerName} has no profile ${profile} (it has ${(r.profiles ?? []).join(", ")})`);
+    }
+    if (r != null && engineOfInfo(infoOf(r, profile)) === "codex") {
+      throw new CrewError(400, `${profile} is a Codex login: cloud sessions are Claude Code's`);
     }
     if (allowedProfile(st, profile) && !allowedProfile(st, profile, project) && by !== OPERATOR) {
       throw new CrewError(409, `${st.projectName(project)}'s sessions run on ${(st.project(project)?.profiles ?? []).join(", ")}, not on ${profile}`);
