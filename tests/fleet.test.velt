@@ -1,5 +1,5 @@
 import { emptyState, Store, Session, ProfileInfo, OPERATOR } from "../src/store";
-import { stallCheck, runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory, plausibleDir, mayControlSession, folderFor, removeSessions } from "../src/fleet";
+import { stallCheck, wakeIdle, runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory, plausibleDir, mayControlSession, folderFor, removeSessions } from "../src/fleet";
 import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, usageRequestFrame, parseUsageAnswer, checkImages } from "../src/claude";
 import { readFileSync } from "velt/fs";
 import { quickUrl, tunnelArgs } from "../src/tunnel";
@@ -179,6 +179,61 @@ export function test_claude_frames() {
   assert(done.cost > 0.12);
   assertEq(parseFrame(`{"type":"stream_event","event":{}}`).lines.length, 0);
   assertEq(parseFrame("not json").lines[0].kind, "system");
+}
+
+// The `result` a resumed session starts with when its old process took background jobs with it
+// (as Claude Code 2.1.353 sends it): no turn ended. Every other result ends one, also those with
+// 0 turns and no text (/clear, /compact), an error, an interrupt, a turn a background event began.
+export function test_only_a_real_turn_ends_one() {
+  const ended = (rest: string): string => {
+    const f = parseFrame(`{"type":"result","session_id":"sid",${rest}}`);
+    return `${f.turnEnded}|${f.cost >= 0.0}|${f.lines.length}|${f.claudeId}`;
+  };
+  assertEq(ended(`"subtype":"success","is_error":false,"num_turns":0,"stop_reason":null,"total_cost_usd":0,"origin":{"kind":"task-notification"},"result":""`), "false|false|0|sid");
+  const real = "true|true|1|sid";
+  assertEq(ended(`"subtype":"success","is_error":false,"num_turns":1,"total_cost_usd":0.0005,"result":"hi"`), real);
+  assertEq(ended(`"subtype":"success","is_error":false,"num_turns":1,"total_cost_usd":0.0005,"origin":{"kind":"task-notification","producer":"session-task"},"result":"seen"`), real);
+  assertEq(ended(`"subtype":"success","is_error":false,"num_turns":0,"total_cost_usd":0,"result":"","local_command":"clear"`), real);
+  assertEq(ended(`"subtype":"success","is_error":false,"num_turns":0,"total_cost_usd":0.002,"result":"","local_command":"compact"`), real);
+  assertEq(ended(`"subtype":"success","is_error":false,"num_turns":0,"total_cost_usd":0,"result":"blocked by hook","prompt_ending":{"kind":"blocked_by_hook"}`), real);
+  assertEq(ended(`"subtype":"error_during_execution","is_error":true,"num_turns":2,"total_cost_usd":0.0005,"terminal_reason":"aborted_streaming"`), real);
+  assertEq(ended(`"subtype":"error_during_execution","is_error":true,"num_turns":0,"total_cost_usd":0,"startup_failure_reason":"resume_target_not_found"`), real);
+  assertEq(ended(`"subtype":"success","is_error":true,"num_turns":1,"total_cost_usd":0,"result":"API Error: 400"`), real);
+}
+
+// What the runner makes of one stdout line, reported to the hub as pump (runner.velt) does.
+function pumped(st: Store, line: string, now: i64): void {
+  const f = parseFrame(line);
+  report(st, "mac", "s1", f.lines.map((o) => ({ kind: o.kind, text: o.text })), f.turnEnded ? "idle" : "", f.claudeId, f.cost, "", "", now);
+}
+
+// A session resumed with crew say works from its first frame to the end of its real turn: the
+// empty result before that turn makes it neither idle (no turn counted, no session.idle to its
+// starter, no message pushed into its turn) nor free.
+export function test_resumed_session_stays_working_through_the_empty_result() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0);
+  spawnSession(st, "lead", "mac", null, "", "the brief", "", "", "", 0);
+  report(st, "mac", "s1", [], "working", "sid", -1.0, "", "", 1);
+  report(st, "mac", "s1", [{ kind: "assistant", text: "first answer" }], "idle", "sid", 0.5, "", "", 2);
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 3);
+  assertEq(st.sessions[0].status, "lost");
+  say(st, "lead", "s1", "go on", 4);
+  report(st, "mac", "s1", [], "working", "", -1.0, "", "", 5);
+  const idles = (): i64 => st.s.events.filter((e) => e.kind === "session.idle").length as i64;
+  assertEq(idles(), 1);
+
+  const init = `{"type":"system","subtype":"init","cwd":"/x","session_id":"sid","model":"m","permissionMode":"auto"}`;
+  pumped(st, init, 6);
+  pumped(st, `{"type":"result","subtype":"success","is_error":false,"num_turns":0,"total_cost_usd":0,"origin":{"kind":"task-notification"},"session_id":"sid","result":""}`, 7);
+  pumped(st, init, 8);
+  assertEq(`${st.sessions[0].status}|${st.sessions[0].turns}|${st.sessions[0].cost}|${idles()}`, "working|1|0.5|1");
+  const seq = st.s.nextSeq - 1;
+  st.emit(9, "msg", "lead", st.sessions[0].agent, 0, "one more thing");
+  assertEq(wakeIdle(st, seq, 9), 0);
+
+  pumped(st, `{"type":"result","subtype":"success","is_error":false,"num_turns":1,"total_cost_usd":0.7,"session_id":"sid","result":"ok"}`, 10);
+  assertEq(`${st.sessions[0].status}|${st.sessions[0].turns}|${st.sessions[0].cost}|${idles()}`, "idle|2|0.7|2");
 }
 
 export function test_claude_input_and_args() {

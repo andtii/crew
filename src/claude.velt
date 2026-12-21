@@ -132,7 +132,7 @@ export type Frame = {
   lines: Out[];
   claudeId: string; // from system/init
   model: string;
-  turnEnded: bool; // a `result` frame: the session waits for input
+  turnEnded: bool; // a `result` frame that ends a turn: the session waits for input
   cost: f64; // the session's cost so far, or -1
   limitUntil: f64; // a usage limit was hit: when it resets (s since the epoch; 0 unknown), else -1
   usage: UsageWindow[]; // the subscription's usage windows, when this frame reports them
@@ -385,14 +385,21 @@ export function parseFrame(line: string): Frame {
     return f;
   }
   if (type === "result") {
-    f.turnEnded = true;
     f.claudeId = str(v, "session_id");
-    f.cost = v.get("total_cost_usd")?.asNumber() ?? -1.0;
     const sub = str(v, "subtype");
     const turns = v.get("num_turns")?.asNumber() ?? 0.0;
     const isErr = v.get("is_error")?.asBool() ?? false;
-    const what = sub === "success" && !isErr ? "turn done" : `turn ended: ${sub}${isErr ? " (error)" : ""}`;
     const res = str(v, "result");
+    // A resumed session first notes the background jobs its old process took with it (crew watch,
+    // mostly): a `result` with no model call, before the turn it was resumed for. That ends no
+    // turn, and its cost (0 after a kill) is not the session's. Its origin tells it from /clear
+    // and /compact, which also end with 0 turns and no text but do leave the session waiting.
+    if (sub === "success" && !isErr && turns === 0.0 && res === "" && str(v.get("origin"), "kind") === "task-notification") {
+      return f;
+    }
+    f.turnEnded = true;
+    f.cost = v.get("total_cost_usd")?.asNumber() ?? -1.0;
+    const what = sub === "success" && !isErr ? "turn done" : `turn ended: ${sub}${isErr ? " (error)" : ""}`;
     f.lines.push({ kind: isErr ? "error" : "result", text: `${what}, ${turns as i64} steps${f.cost >= 0.0 ? `, $${(Math.round(f.cost * 100.0) / 100.0)}` : ""}${isErr && res !== "" ? `: ${clip(res, 300)}` : ""}` });
     return f;
   }
