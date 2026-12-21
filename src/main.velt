@@ -15,7 +15,7 @@ import { ProfileRow, Handoff, kTokens } from "./fleet";
 import { PrRow } from "./prs";
 import { mkdirSync, realpathSync, readDirSync, statSync } from "velt/fs";
 import { exec } from "velt/process/child";
-import { CloudStart, Session, Runner, Alert, HandoffRecord, LoginRecord, Memory, Question, Share } from "./store";
+import { CloudStart, Session, Runner, Alert, HandoffRecord, LoginRecord, Memory, Question, Share, Preview } from "./store";
 import { ProjectRow, Moved, ProjectPatch } from "./projects";
 import { SetupPlan, SetupDone } from "./setup";
 import { optionOf, durationMs } from "./questions";
@@ -154,6 +154,15 @@ Profiles on this machine (one per Claude subscription; the runner here offers th
   crew stop <session>             end it (it finishes the step it is in; killed after 15 s)
   crew kill <session>             end it now (its process tree; crew say resumes it later)
 
+Previews (a dev server on a runner's machine, opened from anywhere through a Cloudflare quick tunnel;
+that machine needs cloudflared, no account):
+  crew preview <port> [--on <runner>] [--session <s>] [--hours 8] [--key]
+                                  open the server on this port (this machine's, or your session's);
+                                  only whoever opens it from the dashboard gets in. --key: print the
+                                  link that lets any browser in (don't post it anywhere)
+  crew previews [--key]           the open ones
+  crew preview close <id>         close one (each closes by itself after --hours)
+
 Alerts for you (the hub looks every 30 s; one alert per thing, notified when it starts or gets
 worse, resolved by itself; CREW_ALERT_WEBHOOK=<Slack/Discord/ntfy/JSON url,...> on the hub pushes them,
 CREW_ALERT_MIN=info|warning|critical):
@@ -277,6 +286,9 @@ function parser(): ArgParser {
     .option("minutes", {})
     .option("task", {})
     .option("on", {})
+    .option("session", {})
+    .option("hours", {})
+    .flag("key", {})
     .option("dir", {})
     .option("mode", {})
     .option("model", {})
@@ -475,6 +487,8 @@ function eventLine(e: Event): string {
     case "login.done":
     case "login.failed":
       return `LOGIN ${e.text}`;
+    case "preview":
+      return `PREVIEW ${e.text}`;
     default:
       return `${e.kind}${task} ${e.from}: ${e.text}`;
   }
@@ -581,6 +595,49 @@ async function profileLogin(a: ParsedArgs, sub: string): Promise<void> {
   }
   console.log(l.status === "starting" ? `${on}/${profile}: the runner hasn't produced a link within a minute (is it running? crew runners)` : `${on}/${profile}: ${l.note}`);
   exit(1);
+}
+
+function previewLine(p: Preview, key: bool): string {
+  const where = `${p.id}  port ${p.port} on ${p.runner}${p.session !== "" ? ` (${p.session})` : ""}`;
+  if (p.status !== "open") {
+    return `${where}  ${p.status}${p.note !== "" ? `: ${p.note}` : ""}`;
+  }
+  return `${where}  ${p.url}/${key ? `?crew_key=${p.key}` : ""}  closes ${hhmm(p.until)}`;
+}
+
+// `crew preview <port>` and `crew preview close <id>` (preview.velt).
+async function previewCommand(a: ParsedArgs, asFlag: string | null): Promise<void> {
+  const what = a.positionals.length > 1 ? a.positionals[1] : "";
+  const me = whoAmI(asFlag);
+  if (what === "close") {
+    if (a.positionals.length < 3) {
+      throw new UsageError("crew preview close <id>  (crew previews lists them)");
+    }
+    const p = JSON.parse<Preview>(await call({ op: "preview-close", as: me, preview: a.positionals[2] }));
+    console.log(`${p.id} is closed`);
+    return;
+  }
+  const port = parseInt(what, 10);
+  if (isNaN(port) || `${port}` !== what) {
+    throw new UsageError("crew preview <port> [--on <runner>] [--hours 8]  (the port the dev server prints)");
+  }
+  // A session a runner started: the hub knows its machine. Any other: this machine's runner.
+  const session = a.get("session") ?? "";
+  const here = setting("CREW_RUNNER_NAME") !== "" ? setting("CREW_RUNNER_NAME") : defaultRunnerName();
+  const on = a.get("on") ?? (session !== "" || setting("CREW_SESSION") !== "" ? "" : here);
+  let p = JSON.parse<Preview>(await call({ op: "preview-open", as: me, on, session, port: port as i64, hours: (a.getInt("hours") ?? 0) as i64 }));
+  const end = (Date.now() as i64) + 75000;
+  while (p.status === "starting" && (Date.now() as i64) < end) {
+    await delay(1000);
+    p = JSON.parse<Preview>(await call({ op: "preview", as: me, preview: p.id }));
+  }
+  console.log(previewLine(p, a.flag("key")));
+  if (p.status !== "open") {
+    exit(1);
+  }
+  if (!a.flag("key")) {
+    console.log("Private: it opens from the crew dashboard (the session's Preview tab, or Fleet > Machines).");
+  }
 }
 
 async function profileCommand(a: ParsedArgs): Promise<void> {
@@ -1232,6 +1289,17 @@ async function run(argv: string[]): Promise<void> {
       const id = sessionArg(a);
       const s = JSON.parse<Session>(await call({ op: "say", as: whoAmI(asFlag), session: id, text: rest(a, 2) }));
       console.log(`${s.id}: ${s.status === "queued" ? "resuming with it" : "sent"}`);
+      return;
+    }
+    case "preview":
+      await previewCommand(a, asFlag);
+      return;
+    case "previews": {
+      const list = JSON.parse<Preview[]>(await call({ op: "previews", as: "", viewer: asFlag ?? "", project: a.get("in") ?? "" }));
+      if (list.length === 0) console.log("no previews (crew preview <port> opens one)");
+      for (const p of list) {
+        console.log(previewLine(p, a.flag("key")));
+      }
       return;
     }
     case "alerts": {

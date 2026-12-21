@@ -17,6 +17,7 @@ import { MODEL_CHOICES, EFFORT_CHOICES, modelLabel,
     type Alert,
     type HandoffRecord,
     type LoginRecord,
+    type Preview,
     RpcError,
     type PrRow, type CoordinatorSetup, type Memory, type Question, type Todo, type CloudStart, type HubInfo , type Stats, type Projects, type ProjectRow, type PrSync,
     type SetupPlan, type SetupDone, type ProjectPatch } from './api';
@@ -53,6 +54,7 @@ export const st = signal({
     projects: [] as Projects, // none: the hub works as one
     notify: false, // browser notifications for new alerts
     publicUrl: '',
+    previews: [] as Preview[],
     defaultModel: '', // the crew's default model ('' = each subscription's)
     defaultEffort: '', // the crew's default reasoning effort ('' = Claude Code's)
     hub: null as HubInfo | null,
@@ -61,7 +63,7 @@ export const st = signal({
 
 // What the operator is looking at.
 // The session page's tabs (Chat is where it opens).
-export type SessTab = 'chat' | 'details' | 'workers' | 'handoffs';
+export type SessTab = 'chat' | 'preview' | 'details' | 'workers' | 'handoffs';
 
 // The effort menus: "default" first, the crew's when one is set, else Claude Code's own.
 export function effortChoices(): [string, string][] {
@@ -378,6 +380,7 @@ export async function refresh() {
     st.projects = s.projects ?? [];
     st.prSyncs = s.prSyncs ?? [];
     st.publicUrl = s.publicUrl ?? '';
+    st.previews = s.previews ?? [];
     st.defaultModel = s.defaultModel ?? '';
     st.defaultEffort = s.defaultEffort ?? '';
     st.hub = s.hub ?? null;
@@ -460,6 +463,16 @@ export async function act(op: string, args: Record<string, unknown>) {
         st.error = (e as Error).message;
         return false;
     }
+}
+
+// Opening a preview: which form is being typed in, and whether one is on its way.
+export const pv = signal({ at: '', port: '', busy: false });
+
+export async function openPreview(on: string, session: string, port: number) {
+    pv.busy = true;
+    if (await act('preview-open', { on, session, port })) pv.port = '';
+    pv.busy = false;
+    await refresh();
 }
 
 export async function ackAlert(id: number) {

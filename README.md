@@ -770,13 +770,45 @@ random one.
 - For a fixed hostname, consider a Cloudflare Access policy in front of it as well (allow
   `/rpc` and `/hook/github` to the machines with a service token, or bypass those paths).
 
+## Previews: a session's dev server, from anywhere
+
+A session on one of your machines starts a dev server, and you are somewhere else. Open the
+session in the dashboard, **Preview** tab: pick the port (those its chat mentions are offered) and
+**Open**. Fleet > Machines does the same for any port on a machine, and sessions do it themselves:
+
+```sh
+crew preview 5173            # this machine's port, or the spawned session's machine
+crew preview 3000 --on pc    # another machine's
+crew previews                # the open ones
+crew preview close p3
+```
+
+The machine's runner starts a Cloudflare quick tunnel for each preview: install `cloudflared` on
+**each machine that should offer them** (`brew install cloudflared`, `winget install
+Cloudflare.cloudflared`; `CREW_CLOUDFLARED` names another path). No account or DNS is needed, and
+it doesn't matter how the hub itself is reached. Hub and runner both need a crew with previews.
+
+- **Who gets in.** The address is public, but a gate on the machine answers 401 to every request
+  from a browser that didn't open the preview's link with its key. The dashboard's Open button has
+  the key; `crew preview` prints the address without it (`--key` prints the link: whoever has it
+  gets in until the preview closes).
+- **How long.** 8 hours (`--hours`, at most 72), until someone closes it, or until the runner
+  restarts. Opening it again gives a new address.
+- **How many.** Cloudflare limits how fast one network may open new quick tunnels (a couple of dozen
+  within minutes is too many); the preview then says so, and works again some minutes later.
+- **What works.** Anything over HTTP, with WebSockets, so hot reload too. The server sees requests
+  for `localhost:<port>`, so Vite and Next.js need no allowed-hosts setting. Not: servers that only
+  speak https, server-sent events (quick tunnels don't carry them), and cloud sessions' servers. A
+  page that calls another port as `http://localhost:<port>` calls the visitor's own device: send
+  those calls through the dev server's proxy.
+
 ## Commands
 
 `crew help` has them all: `join`, `leave`, `who`, `status`, `post`, `tasks`, `show`, `claim`,
 `note`, `done`, `fail`, `unclaim`, `cancel`, `assign`, `wait`, `send`, `inbox`, `watch`, `hub`,
 `runner`, `runners`, `spawn`, `sessions`, `log`, `say`, `interrupt`, `stop`, `kill`, `profile`,
 `profiles`, `usage`, `handoff`, `machines`, `alerts`, `relieve`, `handoffs`, `install-hooks`,
-`dist`, `project`, `memory`, `memories`, `coordinator`.
+`dist`, `preview`, `previews`, `project`, `memory`, `memories`, `coordinator`.
 
 ## Develop
 
