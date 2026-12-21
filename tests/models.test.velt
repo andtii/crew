@@ -1,6 +1,6 @@
 import { emptyState, Store, OPERATOR, ProfileInfo } from "../src/store";
 import { runnerJoin, spawnSession, report, takeCommands, setSessionModel, followModels, profileRows } from "../src/fleet";
-import { familyOf, modelLabel, windowName, modelFor } from "../src/models";
+import { familyOf, modelLabel, windowName, modelFor, modelId } from "../src/models";
 
 const MIN: i64 = 60000;
 const DAY: i64 = 86400000;
@@ -22,6 +22,16 @@ export function test_names() {
   assertEq(modelLabel("opus"), "Opus");
   assertEq(windowName("seven_day_overage_included"), "seven_day_fable");
   assertEq(modelFor(null, "fable", 0), "fable");
+}
+
+// Cloud starts need a full id: each alias is the current model of its family, a full id stays itself.
+export function test_ids_for_cloud_starts() {
+  assertEq(modelId("fable"), "claude-fable-5-2");
+  assertEq(modelId("opus"), "claude-opus-5-6");
+  assertEq(modelId("sonnet"), "claude-sonnet-5-6");
+  assertEq(modelId("haiku"), "claude-haiku-5-5");
+  assertEq(modelId("claude-opus-5-5"), "claude-opus-5-5");
+  assertEq(modelId("default"), "");
 }
 
 // The Fable week runs out mid-session: the session goes on with Opus on the same profile (the

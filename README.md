@@ -433,7 +433,7 @@ anyone else's rides along with the session's next event, at most half an hour la
 
 ### Models
 
-A session runs the subscription's default model (Opus 5.5 on Max) unless one is picked: **Model** in the
+A session runs the subscription's default model (Opus 5.6 on Max) unless one is picked: **Model** in the
 dashboard's New session and coordinator forms, `crew spawn --model fable|opus|sonnet|haiku`, or a full id.
 Each session shows the model it actually runs. Switch a running one from its page (**Model**) or with
 `crew model <session> <model>`: the same conversation carries on, and its next request runs on the new model.
