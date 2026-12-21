@@ -1,5 +1,6 @@
 import { startHub, save } from "../src/hub";
 import { emptyState, Store, repair, seen, Event } from "../src/store";
+import { onlyOptions } from "../src/client";
 import { connect } from "velt/net";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, removeSync } from "velt/fs";
 import { tmpdir } from "velt/os";
@@ -60,6 +61,18 @@ function scratch(name: string): string {
   const d = `${tmpdir()}/crew-test-${name}-${Date.now()}`;
   mkdirSync(d, { recursive: true });
   return d;
+}
+
+// `crew hub` alone or with options starts a hub; a word after it (crew hub info) is refused by name.
+export function test_hub_takes_no_words() {
+  onlyOptions(["hub"]);
+  let why = "";
+  try {
+    onlyOptions(["hub", "info"]);
+  } catch (e) {
+    why = `${e.message}`;
+  }
+  assert(why.includes("not 'info'"));
 }
 
 function stateText(nextTask: i64): string {

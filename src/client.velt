@@ -105,6 +105,14 @@ export async function http(url: string, body: string | null, token: string, secs
 
 export class UsageError extends Error {}
 
+// `crew hub` starts a hub and takes options only. A word after it (crew hub info) is somebody
+// looking for something else, who must not get an empty hub of their own for it.
+export function onlyOptions(positionals: string[]): void {
+  if (positionals.length > 1) {
+    throw new UsageError(`crew hub starts a hub and takes only options, not '${positionals.slice(1).join(" ")}' (the running hub: crew hub-url, crew update, crew who; the options: crew help)`);
+  }
+}
+
 export function home(): string {
   const h = process.env.HOME ?? process.env.USERPROFILE ?? ".";
   return `${h}/.crew`;

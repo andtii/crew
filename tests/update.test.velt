@@ -1,9 +1,9 @@
-import { writeFileSync, mkdirSync } from "velt/fs";
+import { writeFileSync, mkdirSync, readFileSync, removeSync, renameSync, existsSync } from "velt/fs";
 import { tmpdir, platform } from "velt/os";
 import { spawn as spawnChild } from "velt/process/child";
 import { delay } from "velt/time";
 import { parseSums, checkSum, sha256File, versionDirOf, validName, startTrial, afterTrialExit, versionOf, RoleState, otherAlive, ALIVE_FOR_MS, watchExit, childEnd } from "../src/update";
-import { pickRelease, queueRunnerUpdates, runnerUpdateReport, parseReleases, setUpdate, updateBusy, queueRunnerRestarts } from "../src/hubupdate";
+import { pickRelease, queueRunnerUpdates, runnerUpdateReport, parseReleases, setUpdate, updateBusy, queueRunnerRestarts, copyState } from "../src/hubupdate";
 import { emptyState, Store, OPERATOR } from "../src/store";
 import { runnerJoin, takeCommands } from "../src/fleet";
 import { conditions } from "../src/alerts";
@@ -22,6 +22,48 @@ export function test_checksums() {
   writeFileSync(`${dir}/crew-linux-x86_64`, "hello!");
   assert(checkSum(sums, "crew-linux-x86_64", `${dir}/crew-linux-x86_64`).includes("checksum"));
   assert(checkSum(sums, "crew-darwin-arm64", `${dir}/crew-linux-x86_64`).includes("not in SHA256SUMS"));
+}
+
+function stateDir(name: string): string {
+  const dir = `${tmpdir()}/crew-update-test-${name}`;
+  try {
+    removeSync(dir, { recursive: true });
+  } catch (e) {
+    // none yet
+  }
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+// An update copies the state in the middle of a save, when <path> is renamed to <path>.prev and
+// the new one is not in its place yet: the copy waits for it, and takes the new one.
+export async function test_state_copy_waits_out_a_save() {
+  const dir = stateDir("gap");
+  const path = `${dir}/hub.json`;
+  writeFileSync(path, "old");
+  writeFileSync(`${path}.tmp`, "new");
+  renameSync(path, `${path}.prev`);
+  const copied = copyState(path, `${dir}/copy.json`);
+  await delay(300);
+  assertEq(existsSync(`${dir}/copy.json`), false);
+  renameSync(`${path}.tmp`, path);
+  await copied;
+  assertEq(readFileSync(`${dir}/copy.json`), "new");
+}
+
+// A state file that is not there at all is said to be missing, and its .prev is not taken for it.
+export async function test_state_copy_of_a_missing_file_says_so() {
+  const dir = stateDir("missing");
+  const path = `${dir}/hub.json`;
+  writeFileSync(`${path}.prev`, "old");
+  let why = "";
+  try {
+    await copyState(path, `${dir}/copy.json`, 200);
+  } catch (e) {
+    why = `${e.message}`;
+  }
+  assert(why.includes(`${path} is missing`));
+  assertEq(existsSync(`${dir}/copy.json`), false);
 }
 
 // Which version a binary runs from, Windows paths included; and what may name one.

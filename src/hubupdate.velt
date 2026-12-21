@@ -217,6 +217,30 @@ function phase(store: shared<Mutex<Store>>, p: string, tag: string, text: string
   });
 }
 
+// How long a copy of the state waits for the file to be there.
+const COPY_WAIT_MS: i64 = 5000;
+
+// Copies the state file while the hub keeps saving it. A save (hub.velt) renames it to
+// <path>.prev and the new one into its place, so for a moment there is no file, and on Windows it
+// can be held for a moment too: a copy that fails is tried again. Throws when it still fails
+// after `waitMs`.
+export async function copyState(dataPath: string, to: string, waitMs: i64 = COPY_WAIT_MS): Promise<void> {
+  const until = (Date.now() as i64) + waitMs;
+  while (true) {
+    try {
+      copyFileSync(dataPath, to);
+      return;
+    } catch (e) {
+      if ((Date.now() as i64) >= until) {
+        throw new Error(existsSync(dataPath)
+          ? `the state file ${dataPath} can't be copied: ${e.message}`
+          : `the state file ${dataPath} is missing (looked for ${waitMs} ms): ${e.message}`);
+      }
+    }
+    await delay(50);
+  }
+}
+
 // The new build as a hub on a spare port, over a copy of the state, kept from everything else (a
 // home of its own, so no ~/.crew/env: no tunnel, alert webhooks or token; CREW_TRIAL turns off
 // discovery, GitHub and the alerts in builds that know it). "" when it loaded the state and
@@ -230,7 +254,7 @@ export async function trialHub(exe: string, dataPath: string, port: i64): Promis
   }
   mkdirSync(dir, { recursive: true });
   const copy = `${dir}/hub-state.json`;
-  copyFileSync(dataPath, copy);
+  await copyState(dataPath, copy);
   let tasks: i64 = -1;
   let sessions: i64 = -1;
   try {
@@ -292,12 +316,12 @@ export async function trialHub(exe: string, dataPath: string, port: i64): Promis
   return why;
 }
 
-function backupState(dataPath: string, from: string): string {
+async function backupState(dataPath: string, from: string): Promise<string> {
   const dir = `${home()}/backups`;
   mkdirSync(dir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
   const file = `${dir}/hub-state-${stamp}-${from}.json`;
-  copyFileSync(dataPath, file);
+  await copyState(dataPath, file);
   // The newest 10.
   const all = readDirSync(dir).filter((n) => n.startsWith("hub-state-")).toSorted();
   for (let i: i64 = 0; i < (all.length as i64) - 10; i++) {
@@ -389,7 +413,7 @@ export async function updateHub(store: shared<Mutex<Store>>, ctx: HubCtx, tag: s
     if (tried !== "") {
       throw new Error(`the new build as a hub over a copy of the state: ${tried}`);
     }
-    const backup = backupState(ctx.dataPath, from.replaceAll(" ", "-"));
+    const backup = await backupState(ctx.dataPath, from.replaceAll(" ", "-"));
     await stage("hub", ctx.self, tag, rel, by, Date.now() as i64);
     phase(store, "restarting", tag, `hub update to ${tag} (crew ${versionOf(said)}): checks passed, state backed up to ${backup}; restarting into it (on trial: crew goes back to ${from} by itself if it fails)`, by, ctx);
     // Let the saver write that down, then hand over to the supervisor.

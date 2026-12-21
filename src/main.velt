@@ -24,7 +24,7 @@ import { HttpServer } from "http-server";
 import { sessionStart, sessionEnd, sessionStop } from "./session";
 import { Agent, Task, Event, seen } from "./store";
 import {
-  UsageError, call, hubUrl, profileName, whoAmI, tagsSetting, derivedName, defaultName, rememberName, forgetName, readSeq, writeSeq, home, writeWatch, readWatch, forgetWatch, clock,
+  UsageError, onlyOptions, call, hubUrl, profileName, whoAmI, tagsSetting, derivedName, defaultName, rememberName, forgetName, readSeq, writeSeq, home, writeWatch, readWatch, forgetWatch, clock,
 } from "./client";
 import { cwd } from "velt/process";
 import { setting } from "./client";
@@ -969,6 +969,7 @@ async function run(argv: string[]): Promise<void> {
       console.log(versionText());
       return;
     case "hub": {
+      onlyOptions(a.positionals);
       const port = a.getInt("port") ?? 4747;
       const data = a.get("data") ?? `${home()}/hub-state.json`;
       const web = a.get("web") ?? (existsSync("web/dist/index.html") ? "web/dist" : "");
