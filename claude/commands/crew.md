@@ -45,6 +45,9 @@ question it opens. Shares, settings and projects are the user's to change.
   worktree (`velt/branches/<task>`), the gate, a pull request. Put the PR number in your status.
 - `crew note n "<progress or question>"` at milestones and whenever you're blocked; the poster
   sees it as `NOTE #n`. Answers come back as `NOTE #n` on your watch.
+- Started a web server the operator should look at? `crew preview <port>` opens it to them wherever
+  they are (they open it from the dashboard); keep the server running while they look, and
+  `crew preview close <id>` when they're done.
 - Finish with `crew done n "<result: PR link, what changed, how it was verified>"` (long results:
   `--result-file`), or `crew fail n "<why, what you tried>"`, or `crew unclaim n "<why>"` to hand it
   back. Then `crew status ""` and pick up the next task.

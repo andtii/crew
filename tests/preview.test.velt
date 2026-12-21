@@ -1,0 +1,76 @@
+import { openPreview, closePreview, previewReport, previewsJoined, previewRows, previewArgs } from "../src/preview";
+import { runnerJoin, takeCommands } from "../src/fleet";
+import { emptyState, Store } from "../src/store";
+
+function hub(): Store {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0, ["default"]);
+  previewsJoined(st, "mac", [], 0);
+  takeCommands(st, "mac");
+  return st;
+}
+
+function refused(f: () => void): i64 {
+  try {
+    f();
+  } catch (e) {
+    return e.status as i64;
+  }
+  return 0;
+}
+
+export function test_preview_opens_and_closes() {
+  const st = hub();
+  const p = openPreview(st, "andy", "mac", "", 5173, 0, 1);
+  const c = takeCommands(st, "mac");
+  assertEq(`${c[0].kind} ${c[0].session} ${c[0].text}`, "preview p1 5173 8");
+  // The same port again is the same preview.
+  assertEq(openPreview(st, "bo", "mac", "", 5173, 0, 2).id, "p1");
+  assertEq(takeCommands(st, "mac").length, 0);
+  previewReport(st, "mac", p.id, "open", "https://x.trycloudflare.com", "k1", "", 3);
+  assertEq(previewRows(st, 4)[0].key, "k1");
+  // The event tells the address, never the key.
+  const e = st.s.events[st.s.events.length - 1];
+  assertEq(e.kind, "preview");
+  assert(e.text.includes("https://x.trycloudflare.com") && !e.text.includes("k1"));
+  closePreview(st, "operator", p.id, 5);
+  assertEq(takeCommands(st, "mac")[0].kind, "preview-close");
+  // The runner's own word that it ended comes after, and changes nothing.
+  assertEq(previewReport(st, "mac", p.id, "closed", "", "", "closed", 6).note, "closed by operator");
+  assertEq(previewRows(st, 7).length, 1);
+  assertEq(previewRows(st, 700000).length, 0);
+}
+
+export function test_preview_refusals() {
+  const st = hub();
+  assertEq(refused(() => { openPreview(st, "a", "mac", "", 0, 0, 1); }), 400);
+  assertEq(refused(() => { openPreview(st, "a", "", "", 80, 0, 1); }), 400);
+  assertEq(refused(() => { openPreview(st, "a", "pc", "", 80, 0, 1); }), 404);
+  assertEq(refused(() => { openPreview(st, "a", "", "s9", 80, 0, 1); }), 404);
+  assertEq(refused(() => { openPreview(st, "a", "mac", "", 80, 0, 100000); }), 409);
+  // A runner that says nothing of previews runs an older crew.
+  previewsJoined(st, "mac", null, 1);
+  assertEq(refused(() => { openPreview(st, "a", "mac", "", 80, 0, 1); }), 409);
+  previewsJoined(st, "mac", [], 1);
+  openPreview(st, "a", "mac", "", 80, 0, 1);
+  assertEq(refused(() => { previewReport(st, "pc", "p1", "open", "u", "k", "", 2); }), 403);
+}
+
+export function test_preview_ends_with_its_runner() {
+  const st = hub();
+  openPreview(st, "a", "mac", "", 3000, 0, 1);
+  // Not taken yet: it survives a join, and the runner still gets it.
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 2, ["default"]);
+  previewsJoined(st, "mac", [], 2);
+  assertEq(previewRows(st, 2)[0].status, "starting");
+  assertEq(takeCommands(st, "mac").length, 1);
+  previewReport(st, "mac", "p1", "open", "u", "k", "", 3);
+  previewsJoined(st, "mac", ["p1"], 4);
+  assertEq(previewRows(st, 4)[0].status, "open");
+  previewsJoined(st, "mac", [], 5);
+  assertEq(previewRows(st, 5)[0].status, "closed");
+}
+
+export function test_preview_args() {
+  assertEq(previewArgs("/c.yml", 4000).join(" "), "tunnel --config /c.yml --no-autoupdate --grace-period 2s --url http://127.0.0.1:4000");
+}

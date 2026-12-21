@@ -325,7 +325,7 @@ export function runnerJoin(st: Store, name: string, host: string, os: string, ro
     const by = s.by.clone();
     st.emit(now, "session.exited", agent, by, 0, `${s.id} lost: the runner restarted${s.claudeId !== "" ? ` (crew say ${s.id} ... resumes it)` : ""}`);
   }
-  st.setCommands(st.commands.filter((c) => c.runner !== name || c.kind === "start" || live.includes(c.session)));
+  st.setCommands(st.commands.filter((c) => c.runner !== name || c.kind === "start" || c.kind === "preview" || c.kind === "preview-close" || live.includes(c.session)));
   // A start that was handed out but whose "started" never arrived (the hub went down between):
   // running on the runner means working; not there, and no start waiting, means start it again.
   const restart: i64[] = [];
@@ -1596,7 +1596,7 @@ export function whoList(st: Store): Agent[] {
 
 // ---- remote sign-in (crew profile login) ----
 
-function pushCommand(st: Store, runnerName: string, kind: string, id: string, profile: string, text: string): void {
+export function pushCommand(st: Store, runnerName: string, kind: string, id: string, profile: string, text: string): void {
   const c = st.s.nextCommand ?? 1;
   st.s.nextCommand = c + 1;
   st.commands.push({ n: c, runner: runnerName, session: id, kind, text, dir: "", mode: "", model: "", resume: "", profile, agent: "", by: "" });

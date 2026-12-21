@@ -168,6 +168,7 @@ export type Runner = {
   version?: string; // the crew it runs (missing: older than updates from the dashboard)
   build?: string; // its versions/<name> ("" = the installed binary)
   supervised?: bool; // under crew supervise: it can update itself and roll back
+  previews?: bool; // it can open previews (preview.velt)
   update?: string; // how its update goes ("" = none asked)
   updateAt?: i64;
 };
@@ -184,7 +185,7 @@ export type Command = {
   n: i64;
   runner: string;
   session: string;
-  kind: string; // start | say | interrupt | stop | probe | login | login-code
+  kind: string; // start | say | interrupt | stop | probe | login | login-code | preview | preview-close
   text: string;
   dir: string;
   mode: string;
@@ -304,6 +305,23 @@ export type LoginRecord = {
   updated: i64;
 };
 
+// A dev server on a runner's machine, opened through a tunnel (preview.velt).
+export type Preview = {
+  id: string; // p<n>
+  runner: string;
+  session: string; // whose server it is ("" = nobody's in particular)
+  port: i64;
+  by: string;
+  project?: string;
+  status: string; // starting | open | closed | failed
+  url: string;
+  key: string; // what lets a browser in: <url>/?crew_key=<key>
+  note: string; // why it ended
+  at: i64;
+  updated: i64;
+  until: i64; // it closes by itself then
+};
+
 // What the hub remembers about one open pull request (prs.velt): enough to tell what is due.
 export type PrState = {
   number: i64;
@@ -375,6 +393,8 @@ export type State = {
   nextHandoff?: i64;
   logins?: LoginRecord[];
   nextLogin?: i64;
+  previews?: Preview[];
+  nextPreview?: i64;
   coordinator?: CoordinatorSetup;
   cloudStarts?: CloudStart[]; // cloud sessions crew asked a runner to start (newest last)
   closedClouds?: ClosedCloud[]; // those that are done: refused when they come back (newest last)

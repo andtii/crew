@@ -1,0 +1,403 @@
+// Previews: a dev server on a runner's machine, opened from anywhere. A session (`crew preview
+// 5173`) or a person (the dashboard) asks the hub; the machine's runner opens a gate on the port
+// (gate.velt) and a Cloudflare quick tunnel to it, and tells the hub the address. No account, DNS
+// or port forwarding, and it works whether or not the hub itself has a tunnel.
+//
+// The address alone lets nobody in: the key does. The hub keeps the key for the dashboard's Open
+// button; an agent gets the address without it, so a link pasted into a pull request is harmless.
+
+import { spawn as spawnChild, ChildProcess } from "velt/process/child";
+import { existsSync, mkdirSync, readDirSync, readFileSync, removeSync, writeFileSync } from "velt/fs";
+import { platform } from "velt/os";
+import { delay } from "velt/time";
+import { randomBytes } from "velt/crypto";
+import { hexEncode } from "velt/encoding";
+import { Store, Preview, CrewError, OPERATOR } from "./store";
+import { runner, pushCommand } from "./fleet";
+import { call, setting } from "./client";
+import { openGate, closeGate } from "./gate";
+import { quickUrl } from "./tunnel";
+import { commandLineOf, endTree } from "./leftovers";
+import { say } from "./log";
+import { nameServer, exists } from "./dns";
+
+export const PREVIEW_HOURS: i64 = 8;
+const MAX_HOURS: i64 = 72;
+const LIVE_MS: i64 = 90000;
+const SHOWN_AFTER_MS: i64 = 600000; // one that ended stays on the dashboard this long
+
+// ---- the hub's side ----
+
+export function over(p: Preview): bool {
+  return p.status === "closed" || p.status === "failed";
+}
+
+export function getPreview(st: Store, id: string): Preview {
+  const p = (st.s.previews ?? []).find((x) => x.id === id);
+  if (p == null) {
+    throw new CrewError(404, `no preview ${id} (crew previews lists them)`);
+  }
+  return p;
+}
+
+// `on`: the runner; "" = the one session `sid` runs on, or the asking agent's session.
+export function openPreview(st: Store, by: string, on: string, sid: string, port: i64, hours: i64, now: i64): Preview {
+  if (port < 1 || port > 65535) {
+    throw new CrewError(400, "which port? (crew preview 5173: the one the dev server prints)");
+  }
+  const s = st.sessions.find((x) => sid !== "" ? x.id === sid || x.agent === sid : x.agent === by);
+  if (sid !== "" && s == null) {
+    throw new CrewError(404, `no session ${sid} on a machine of yours (a cloud session's servers can't be previewed)`);
+  }
+  const name = on !== "" ? on : s != null ? s.runner : "";
+  if (name === "") {
+    throw new CrewError(400, "on which machine? (--on <runner>; crew runners lists them)");
+  }
+  const r = runner(st, name);
+  if (r == null) {
+    throw new CrewError(404, `no runner ${name} (crew runners lists them)`);
+  }
+  if (now - r.lastSeen >= LIVE_MS) {
+    throw new CrewError(409, `runner ${name} is not running`);
+  }
+  if (!(r.previews ?? false)) {
+    throw new CrewError(409, `runner ${name} runs a crew from before previews: crew update runners ${name}`);
+  }
+  const all = st.s.previews ?? [];
+  const same = all.find((p) => p.runner === name && p.port === port && !over(p));
+  if (same != null) {
+    return same;
+  }
+  const h = hours <= 0 ? PREVIEW_HOURS : hours > MAX_HOURS ? MAX_HOURS : hours;
+  const n = st.s.nextPreview ?? 1;
+  st.s.nextPreview = n + 1;
+  const session = s != null && s.runner === name ? s.id.clone() : "";
+  const project = s != null ? (s.project ?? "").clone() : st.projectOf(by);
+  const rec: Preview = {
+    id: `p${n}`, runner: name.clone(), session, port, by, project, status: "starting", url: "", key: "", note: "", at: now, updated: now, until: now + h * 3600000,
+  };
+  all.push(rec);
+  st.s.previews = all.length > 50 ? all.filter((p, i) => !over(p) || i >= all.length - 50) : all;
+  pushCommand(st, name, "preview", `p${n}`, "", `${port} ${h}`);
+  return rec;
+}
+
+export function closePreview(st: Store, by: string, id: string, now: i64): Preview {
+  const p = getPreview(st, id);
+  if (by !== OPERATOR && by !== p.by && st.hasProjects() && st.projectOf(by) !== (p.project ?? "")) {
+    throw new CrewError(403, `preview ${id} belongs to another project`);
+  }
+  if (!over(p)) {
+    p.status = "closed";
+    p.note = `closed by ${by}`;
+    p.updated = now;
+    pushCommand(st, p.runner.clone(), "preview-close", id, "", "");
+    st.emit(now, "preview", by, OPERATOR, 0, `${id} (port ${p.port} on ${p.runner}) closed`, p.project ?? "");
+  }
+  return p;
+}
+
+// What the runner says: open (with the address and key), closed or failed (with why).
+export function previewReport(st: Store, runnerName: string, id: string, status: string, url: string, key: string, note: string, now: i64): Preview {
+  const p = getPreview(st, id);
+  if (p.runner !== runnerName) {
+    throw new CrewError(403, `preview ${id} is not ${runnerName}'s`);
+  }
+  if (over(p) || (status !== "open" && status !== "closed" && status !== "failed")) {
+    return p;
+  }
+  p.status = status;
+  p.note = note;
+  p.updated = now;
+  if (status === "open") {
+    p.url = url;
+    p.key = key;
+  }
+  const what = `${id} (port ${p.port} on ${p.runner})`;
+  st.emit(now, "preview", runnerName, OPERATOR, 0, status === "open" ? `${what} is open: ${url}` : `${what} ${status}${note !== "" ? `: ${note}` : ""}`, p.project ?? "");
+  return p;
+}
+
+// A runner joined, holding the previews in `live` (null: a crew from before previews). Those it
+// no longer holds ended with the runner before it; one still waiting for it stays.
+export function previewsJoined(st: Store, name: string, live: string[] | null, now: i64): void {
+  const r = runner(st, name);
+  if (r != null) {
+    r.previews = live != null;
+  }
+  const held = live ?? [];
+  for (const p of st.s.previews ?? []) {
+    if (p.runner === name && !over(p) && !held.includes(p.id) && !st.commands.some((c) => c.kind === "preview" && c.session === p.id)) {
+      p.status = "closed";
+      p.note = "the runner restarted";
+      p.updated = now;
+    }
+  }
+}
+
+export function previewRows(st: Store, now: i64): Preview[] {
+  return (st.s.previews ?? []).filter((p) => !over(p) || now - p.updated < SHOWN_AFTER_MS);
+}
+
+// ---- the runner's side ----
+
+// The previews a runner holds: why each is to end ("" = it stays), and its cloudflared.
+export type Holding = { why: shared<Mutex<Map<string, string>>>; kids: shared<Mutex<Map<string, ChildProcess>>> };
+
+export function holding(): Holding {
+  return {
+    why: shared(new Mutex<Map<string, string>>(new Map<string, string>())),
+    kids: shared(new Mutex<Map<string, ChildProcess>>(new Map<string, ChildProcess>())),
+  };
+}
+
+export function heldIds(h: Holding): string[] {
+  return h.why.with((m) => {
+    const ids: string[] = [];
+    for (const k of m.keys()) {
+      ids.push(k.split("").join(""));
+    }
+    return ids;
+  });
+}
+
+function pidDir(crewHome: string, me: string): string {
+  return `${crewHome}/previews/${me}`;
+}
+
+// A service's PATH often lacks where Homebrew and the Windows installer put cloudflared.
+function cloudflared(): string {
+  const set = setting("CREW_CLOUDFLARED");
+  if (set !== "") {
+    return set;
+  }
+  const places = platform() === "win32"
+    ? ["C:\\Program Files (x86)\\cloudflared\\cloudflared.exe", "C:\\Program Files\\cloudflared\\cloudflared.exe"]
+    : ["/opt/homebrew/bin/cloudflared", "/usr/local/bin/cloudflared", "/usr/bin/cloudflared"];
+  for (const p of places) {
+    if (existsSync(p)) {
+      return p;
+    }
+  }
+  return "cloudflared";
+}
+
+export function previewArgs(config: string, port: i64): string[] {
+  // Its own empty config: quick tunnels don't work beside a ~/.cloudflared/config.yml.
+  return ["tunnel", "--config", config, "--no-autoupdate", "--grace-period", "2s", "--url", `http://127.0.0.1:${port}`];
+}
+
+// The runner's log: stdout, or its --log file.
+function logLine(log: string, msg: string): void {
+  if (log === "") {
+    console.log(msg);
+  } else {
+    say(log, msg);
+  }
+}
+
+async function tellHub(me: string, id: string, status: string, url: string, key: string, note: string): Promise<void> {
+  for (let i = 0; i < 5; i++) {
+    try {
+      await call({ op: "preview-report", as: me, preview: id, status, url, key, text: note });
+      return;
+    } catch (e) {
+      if (e.message.includes("no preview")) {
+        return;
+      }
+      await delay(2000);
+    }
+  }
+}
+
+export function endPreview(h: Holding, id: string, reason: string): void {
+  const held: bool = h.why.with((m) => {
+    if (!m.has(id)) {
+      return false;
+    }
+    m.set(id, reason);
+    return true;
+  });
+  if (!held) {
+    return;
+  }
+  h.kids.with((m) => {
+    const ch = m.get(id);
+    if (ch != null) {
+      try {
+        ch.kill("SIGTERM");
+      } catch (e) {
+        // gone already
+      }
+    }
+  });
+}
+
+// Ends a preview when its time is up, or when it has no address a minute after it started.
+async function timekeeper(h: Holding, id: string, opened: shared<Mutex<bool[]>>, hours: i64): Promise<void> {
+  const start = Date.now() as i64;
+  while (true) {
+    await delay(2000);
+    const going: bool = h.why.with((m) => m.has(id));
+    if (!going) {
+      return;
+    }
+    const age = (Date.now() as i64) - start;
+    const isOpen: bool = opened.with((o) => o.length > 0);
+    if (!isOpen && age > 70000) {
+      endPreview(h, id, "no address from Cloudflare within a minute (is the machine online?)");
+      return;
+    }
+    if (age > hours * 3600000) {
+      endPreview(h, id, `its ${hours} hours are up`);
+      return;
+    }
+  }
+}
+
+// Marks it held at once, so a join in between counts it; then runPreview does the work.
+export function holdPreview(h: Holding, id: string): bool {
+  return h.why.with((m) => {
+    if (m.has(id)) {
+      return false;
+    }
+    m.set(id, "");
+    return true;
+  });
+}
+
+// Tells the hub the address once it can be opened. The name comes up to 10 s after the tunnel
+// connects, and a browser that looks too early remembers for a minute that it doesn't exist.
+// Without an answer in 30 s (DNS blocked on this network) it is told anyway.
+async function announce(h: Holding, me: string, log: string, id: string, port: i64, url: string, key: string, opened: shared<Mutex<bool[]>>): Promise<void> {
+  const until = (Date.now() as i64) + 30000;
+  const at = await nameServer("trycloudflare.com");
+  while ((Date.now() as i64) < until && !(at !== "" && (await exists(at, url.slice(8))))) {
+    await delay(500);
+  }
+  const stays: bool = h.why.with((m) => m.get(id) === "");
+  if (!stays) {
+    return;
+  }
+  opened.with((o) => {
+    o.push(true);
+  });
+  logLine(log, `crew runner ${me}: preview ${id}: port ${port} open at ${url}`);
+  await tellHub(me, id, "open", url, key, "");
+}
+
+export async function runPreview(h: Holding, me: string, log: string, crewHome: string, id: string, port: i64, hours: i64): Promise<void> {
+  let failed = "";
+  const opened = shared(new Mutex<bool[]>([]));
+  let last = "";
+  try {
+    const key = hexEncode(randomBytes(16));
+    const dir = pidDir(crewHome, me);
+    mkdirSync(dir, { recursive: true });
+    const config = `${dir}/cloudflared.yml`;
+    writeFileSync(config, "no-autoupdate: true\n");
+    const gate = await openGate({ port, key, label: me });
+    try {
+      const program = cloudflared();
+      let started: ChildProcess | null = null;
+      try {
+        started = spawnChild(program, previewArgs(config, gate.port as i64), { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+      } catch (e) {
+        failed = `cannot run cloudflared on ${me}: install it there (macOS: brew install cloudflared; Windows: winget install Cloudflare.cloudflared) or set CREW_CLOUDFLARED (${e.message})`;
+      }
+      if (started != null) {
+        const child = started;
+        h.kids.with((m) => {
+          m.set(id, child);
+        });
+        const pidFile = `${dir}/${id}.pid`;
+        writeFileSync(pidFile, `${child.pid}`);
+        // Closed while it started: endPreview found no process to end then.
+        const already: string = h.why.with((m) => (m.get(id) ?? "").split("").join(""));
+        if (already !== "") {
+          endPreview(h, id, already);
+        }
+        spawn(timekeeper(h, id, opened.clone(), hours));
+        let url = "";
+        let up = false;
+        let announced = false;
+        let rest = "";
+        while (true) {
+          const chunk = await child.readStderr();
+          if (chunk === "") {
+            break;
+          }
+          const lines = `${rest}${chunk}`.split("\n");
+          rest = lines.pop() ?? "";
+          for (const line of lines) {
+            const u = quickUrl(line);
+            if (u !== "") {
+              url = u;
+            }
+            if (line.includes("Registered tunnel connection")) {
+              up = true;
+            }
+            if (line.includes(" ERR ") || line.includes("failed")) {
+              last = line.trim();
+            }
+          }
+          if (!announced && url !== "" && up) {
+            announced = true;
+            spawn(announce(h, me, log, id, port, url, key, opened.clone()));
+          }
+        }
+        const code = await child.wait();
+        h.kids.with((m) => {
+          m.delete(id);
+        });
+        child.close();
+        if (existsSync(pidFile)) {
+          removeSync(pidFile);
+        }
+        if (last === "") {
+          last = `cloudflared ended (${code})`;
+        }
+      }
+    } finally {
+      await closeGate(gate);
+    }
+  } catch (e) {
+    failed = e.message;
+  }
+  const why: string = h.why.with((m) => {
+    const w = (m.get(id) ?? "").split("").join("");
+    m.delete(id);
+    return w;
+  });
+  const wasOpen: bool = opened.with((o) => o.length > 0);
+  const busy = last.includes("429") ? "Cloudflare is limiting new quick tunnels from this network: try again in a few minutes" : last;
+  const note = failed !== "" ? failed : why !== "" ? why : busy;
+  logLine(log, `crew runner ${me}: preview ${id} ended: ${note}`);
+  await tellHub(me, id, wasOpen ? "closed" : "failed", "", "", note);
+}
+
+// Ends the cloudflared processes a runner before this one left (as leftovers.velt does sessions).
+export async function endOldPreviews(crewHome: string, me: string): Promise<void> {
+  const dir = pidDir(crewHome, me);
+  if (!existsSync(dir)) {
+    return;
+  }
+  for (const name of readDirSync(dir)) {
+    if (!name.endsWith(".pid")) {
+      continue;
+    }
+    const f = `${dir}/${name}`;
+    try {
+      const pid = parseInt(readFileSync(f).trim(), 10);
+      if (!isNaN(pid) && pid > 0) {
+        const cmd = await commandLineOf(pid as i64);
+        if (cmd.includes("cloudflared") && cmd.includes("--url")) {
+          await endTree(pid as i64);
+        }
+      }
+      removeSync(f);
+    } catch (e) {
+      // can't look: carry on
+    }
+  }
+}

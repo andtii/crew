@@ -2,6 +2,7 @@
 // the subscriptions (profiles), the hub's graphs, and updates; one tab at a time.
 
 import type { Runner, ProfileRow, UsageWindow, Agent, Session, StatSample, DayStat } from '../api';
+import { PreviewRow, PreviewForm } from '../previews';
 import { ended, MODEL_CHOICES, EFFORT_CHOICES, profileEngine } from '../api';
 import { st, ui, msg, lg, now, agents, agentTasks, liveRunners, checking, send, signIn, sendCode, expiresSoon, checkUsage, modelChoices, go, stats, loadStats, act, refresh, type FleetTab } from '../store';
 import { ago, liveness, LIVENESS_TEXT, refsIn, osLabel, gb, windowLabel, usagePct, money } from '../util';
@@ -105,6 +106,13 @@ function MachineCard(r: Runner) {
                 <div class="subhead inline">Sessions here <span class="count">{here.length}</span></div>
                 {here.length === 0 ? <span class="dim sm">None running.</span> : here.map(SessionLine)}
             </div>
+            {up && r.previews && (
+                <div class="box">
+                    <div class="subhead inline">Previews</div>
+                    {st.previews.filter((p) => p.runner === r.name).map(PreviewRow)}
+                    {PreviewForm(r.name, '')}
+                </div>
+            )}
             {subs.length > 0 && (
                 <div class="box">
                     <div class="subhead inline">Subscriptions</div>

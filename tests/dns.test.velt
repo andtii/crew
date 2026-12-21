@@ -1,0 +1,13 @@
+import { query, answered } from "../src/dns";
+
+export function test_dns_query_and_answer() {
+  const q = query(258, "a.bc");
+  assertEq(q.map((b) => `${b}`).join(" "), "1 2 0 0 0 1 0 0 0 0 0 0 1 97 2 98 99 0 0 1 0 1");
+  const yes: u8[] = [1, 2, 132, 0, 0, 1, 0, 2, 0, 0, 0, 0];
+  assert(answered(258, yes));
+  assert(!answered(259, yes)); // someone else's
+  assert(!answered(258, q)); // a query, not a reply
+  const no: u8[] = [1, 2, 132, 3, 0, 1, 0, 0, 0, 1, 0, 0];
+  assert(!answered(258, no));
+  assert(!answered(258, []));
+}

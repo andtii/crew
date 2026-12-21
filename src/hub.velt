@@ -12,6 +12,7 @@ import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileI
 import { LineIn, closedText, runner, forgetRunner, profileRows, applyUsage, setSessionEffort, setDefaultEffort, stallCheck, setDefaultModel, cloudOf, cloudAsSession, cloudBrief2, cloudSay, cloudStop, cloudLines, cloudNote, removeClouds, wakeIdle, clearLimit, setUsagePolicy, policyText, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, readMemory, setMemory, moveMemory, setupOf, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask, spawnCloud, cloudReport, cloudStarted } from "./fleet";
 import { say } from "./log";
 import { runTunnel } from "./tunnel";
+import { openPreview, closePreview, getPreview, previewReport, previewsJoined, previewRows } from "./preview";
 import { cloudScript, extraCa } from "./cloud";
 import { platform, arch } from "velt/os";
 import { evaluate, worthPushing, push, ack, Notice } from "./alerts";
@@ -107,6 +108,12 @@ export type Rpc = {
   version?: string;
   build?: string;
   supervised?: bool;
+  // previews
+  preview?: string;
+  port?: i64;
+  hours?: i64;
+  key?: string;
+  previews?: string[]; // runner-join: those it holds
 };
 
 type Reply = { status: number; body: string };
@@ -173,7 +180,7 @@ function scopeOf(st: Store, r: Rpc): string {
 function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Reply {
   const me = r.as ?? "";
   // A runner is not an agent: its requests don't put it on the crew.
-  const byRunner = r.op.startsWith("runner-") || r.op === "session-out" || r.op === "profile-usage" || r.op === "login-report";
+  const byRunner = r.op.startsWith("runner-") || r.op === "session-out" || r.op === "profile-usage" || r.op === "login-report" || r.op === "preview-report";
   if (me !== "" && me !== OPERATOR && r.op !== "leave" && !byRunner) {
     const closed = st.closedCloud(me, r.op === "join" ? r.link ?? "" : "");
     if (closed == null) {
@@ -309,6 +316,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
           return { repo: x !== "" ? x : st.hubRepo, project: ledgerProject(st, x), at: y.at, note: y.note };
         }),
         publicUrl: st.publicUrl,
+        previews: previewRows(st, now),
         hub: hubInfo(st),
       });
     }
@@ -372,6 +380,18 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       return ok(getLogin(st, need(r.session, "sign-in")));
     case "login-report":
       return ok(loginReport(st, need(r.as, "runner name"), need(r.session, "sign-in"), r.status ?? "", r.url ?? "", r.text ?? "", now, fresh(r.code ?? "")));
+    case "preview-open":
+      return ok(openPreview(st, need(r.as, "name"), r.on ?? "", r.session ?? "", r.port ?? 0, r.hours ?? 0, now));
+    case "preview-close":
+      return ok(closePreview(st, need(r.as, "name"), need(r.preview, "preview"), now));
+    case "preview-report":
+      return ok(previewReport(st, need(r.as, "runner name"), need(r.preview, "preview"), r.status ?? "", r.url ?? "", r.key ?? "", r.text ?? "", now));
+    case "preview":
+      return ok(getPreview(st, need(r.preview, "preview")));
+    case "previews": {
+      const of = scopeOf(st, r);
+      return ok(previewRows(st, now).filter((p) => of === "" || (p.project ?? "") === of));
+    }
     case "ask":
       return ok(ask(st, need(r.as, "name"), r.text ?? "", r.options ?? [], r.recommend ?? 0, r.decideAfter ?? 0, now, r.person ?? false));
     case "escalate":
@@ -449,6 +469,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
         rn.build = fresh(r.build ?? "");
         rn.supervised = r.supervised ?? false;
       }
+      previewsJoined(st, need(r.as, "runner name"), r.previews ?? null, now);
       return ok(rn);
     }
     // Updates (hubupdate.velt); update-hub and update-rollback are answered before the lock.
@@ -705,7 +726,7 @@ async function saver(store: shared<Mutex<Store>>, path: string, logPath: string)
 }
 
 // The RPCs that only read: they don't make the saver write the state.
-const READS = ["stats", "who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts", "handoffs", "login", "prs", "memory", "memories", "questions", "question", "todo", "projects", "setup-plan"];
+const READS = ["stats", "who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts", "handoffs", "login", "prs", "memory", "memories", "questions", "question", "todo", "projects", "setup-plan", "preview", "previews"];
 
 // The longest a long poll waits: a client asking for more gets an empty answer after this.
 const MAX_WAIT_S: i64 = 60;

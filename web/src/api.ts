@@ -146,6 +146,24 @@ export type Runner = {
     supervised?: boolean; // under crew supervise: can update itself and roll back
     update?: string; // how its update goes
     updateAt?: number;
+    previews?: boolean; // it can open previews
+};
+
+// A dev server on a machine, opened through a tunnel (src/preview.velt).
+export type Preview = {
+    id: string;
+    runner: string;
+    session: string; // '' = nobody's in particular
+    port: number;
+    by: string;
+    project?: string;
+    status: 'starting' | 'open' | 'closed' | 'failed';
+    url: string;
+    key: string;
+    note: string;
+    at: number;
+    updated: number;
+    until: number;
 };
 
 // The hub's own update (src/hubupdate.velt).
@@ -303,6 +321,7 @@ export type Snapshot = {
     alerts: Alert[];
     handoffs: HandoffRecord[];
     publicUrl: string;
+    previews?: Preview[];
     prs?: PrRow[];
     coordinatorSetup?: CoordinatorSetup | null;
     cloudStarts?: CloudStart[];

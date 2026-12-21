@@ -62,6 +62,8 @@ export function eventLine(e: Event): string {
     case "login.done":
     case "login.failed":
       return `LOGIN ${e.text}`;
+    case "preview":
+      return `PREVIEW ${e.text}`;
     default:
       return `${e.kind}${task} ${e.from}: ${e.text}`;
   }

@@ -5,7 +5,7 @@
 
 import { windowName } from "./models";
 import { platform } from "velt/os";
-import { existsSync } from "velt/fs";
+import { existsSync, mkdirSync, writeFileSync } from "velt/fs";
 import { UsageWindow } from "./store";
 
 // The arguments that start (or resume) a session.
@@ -19,12 +19,33 @@ export function effortsText(): string {
   return "low, medium, high, xhigh, max";
 }
 
-export function claudeArgs(mode: string, model: string, resume: string, system: string = "", effort: string = ""): string[] {
+// Writes a session's system prompt to `<crewHome>/prompts/<session>.md` and returns the path, or
+// "" for an empty prompt. One file per session, rewritten at every start and resume (the
+// memories may have changed), so the directory holds one small file per session crew started.
+export function writeSystemPrompt(crewHome: string, session: string, system: string): string {
+  if (system === "") {
+    return "";
+  }
+  const dir = `${crewHome}/prompts`;
+  mkdirSync(dir, { recursive: true });
+  let name = "";
+  for (const ch of session) {
+    const ok = (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || (ch >= "0" && ch <= "9") || ch === "-" || ch === "_";
+    name += ok ? ch : "_";
+  }
+  const file = `${dir}/${name === "" ? "session" : name}.md`;
+  writeFileSync(file, system);
+  return file;
+}
+
+export function claudeArgs(mode: string, model: string, resume: string, systemFile: string = "", effort: string = ""): string[] {
   const a = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--permission-mode", mode];
   // crew's intro and the session's memories: in the system prompt, so the first message stays
-  // what was asked (a slash command such as /maintain still runs).
-  if (system !== "") {
-    a.push("--append-system-prompt", system);
+  // what was asked (a slash command such as /maintain still runs). From a file, not the command
+  // line: Windows caps a whole command line at 32,767 characters, and a coordinator's memories
+  // alone passed that (CreateProcess: "The filename or extension is too long", os error 206).
+  if (systemFile !== "") {
+    a.push("--append-system-prompt-file", systemFile);
   }
   // Nobody can answer Claude Code's own question picker in a headless session: it would end the
   // turn unanswered. Sessions crew starts ask with `crew ask` (see the intro) instead.

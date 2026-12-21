@@ -1,0 +1,323 @@
+// The door in front of a previewed dev server (preview.velt). A preview's tunnel address is on
+// the open internet, and a dev server has no login: it hands its source to whoever asks. So the
+// tunnel points here, and only a browser that opened the preview's link (?crew_key=<key>, kept
+// as a cookie from then on) gets through.
+//
+// To the dev server each request looks local (Host and Origin say localhost:<port>): Vite and
+// Next.js refuse a host they don't know. After the first head, bytes pass both ways untouched, so
+// WebSockets (hot reload), uploads and streams work.
+//
+// One request per connection, both sides ("Connection: close"): cloudflared shares its
+// connections between visitors, so a connection let in once says nothing of its next request.
+
+import { connect, listen, TcpListener, TcpStream } from "velt/net";
+import { timingSafeEqual } from "velt/crypto";
+import { utf8Encode, utf8DecodeLossy } from "velt/encoding";
+import { delay } from "velt/time";
+import { timeout } from "velt/task";
+
+export const KEY_PARAM = "crew_key";
+const COOKIE = "crew_preview";
+const MAX_HEAD = 65536;
+const HEAD_WITHIN_MS = 15000;
+
+export type Gate = { port: i64; key: string; label: string };
+
+// A request or response head: its first line, and its header lines as they came.
+export type Head = { first: string; lines: string[] };
+
+export function parseHead(text: string): Head {
+  const all = text.split("\r\n").filter((l) => l !== "");
+  return { first: all.length > 0 ? all[0] : "", lines: all.slice(1) };
+}
+
+function nameOf(line: string): string {
+  const c = line.indexOf(":");
+  return c < 0 ? "" : line.slice(0, c).trim().toLowerCase();
+}
+
+function valueOf(line: string): string {
+  const c = line.indexOf(":");
+  return c < 0 ? "" : line.slice(c + 1).trim();
+}
+
+export function header(h: Head, name: string): string {
+  for (const l of h.lines) {
+    if (nameOf(l) === name) {
+      return valueOf(l);
+    }
+  }
+  return "";
+}
+
+function sameKey(a: string, b: string): bool {
+  return a !== "" && a.length === b.length && timingSafeEqual(utf8Encode(a), utf8Encode(b));
+}
+
+function cookieKey(cookies: string): string {
+  for (const c of cookies.split(";")) {
+    const t = c.trim();
+    if (t.startsWith(`${COOKIE}=`)) {
+      return t.slice(COOKIE.length + 1);
+    }
+  }
+  return "";
+}
+
+// A path without the key, and the key it had ("" = none).
+export function takeKey(path: string): { path: string; key: string } {
+  const q = path.indexOf("?");
+  if (q < 0) {
+    return { path, key: "" };
+  }
+  let key = "";
+  const rest: string[] = [];
+  for (const p of path.slice(q + 1).split("&")) {
+    if (p.startsWith(`${KEY_PARAM}=`)) {
+      key = p.slice(KEY_PARAM.length + 1);
+    } else {
+      rest.push(p);
+    }
+  }
+  const base = path.slice(0, q);
+  return { path: rest.length > 0 ? `${base}?${rest.join("&")}` : base, key };
+}
+
+function page(status: string, extra: string, title: string, text: string): string {
+  const body = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title}</title><body style="font:16px/1.5 system-ui;max-width:34rem;margin:15vh auto;padding:0 1.5rem"><h1 style="font-size:1.25rem">${title}</h1><p>${text}</p>`;
+  return `HTTP/1.1 ${status}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: ${body.length}\r\ncache-control: no-store\r\n${extra}connection: close\r\n\r\n${body}`;
+}
+
+// What the gate does with a request: answer it itself, or pass this head on.
+export type Verdict = { pass: bool; text: string };
+
+export function judge(h: Head, g: Gate): Verdict {
+  const parts = h.first.split(" ");
+  if (parts.length !== 3 || !parts[2].startsWith("HTTP/1.")) {
+    return { pass: false, text: page("400 Bad Request", "", "Bad request", "That is not an HTTP request.") };
+  }
+  const asked = takeKey(parts[1]);
+  if (sameKey(asked.key, g.key)) {
+    // One leading slash: "//host/" in a Location would lead to another site.
+    const to = `/${asked.path.replace(/^[\/\\]+/, "")}`;
+    return { pass: false, text: `HTTP/1.1 302 Found\r\nlocation: ${to}\r\nset-cookie: ${COOKIE}=${g.key}; Path=/; HttpOnly; Secure; SameSite=Lax\r\ncache-control: no-store\r\nreferrer-policy: no-referrer\r\ncontent-length: 0\r\nconnection: close\r\n\r\n` };
+  }
+  let let_in = false;
+  for (const l of h.lines) {
+    if (nameOf(l) === "cookie" && sameKey(cookieKey(valueOf(l)), g.key)) {
+      let_in = true;
+    }
+  }
+  if (!let_in) {
+    return { pass: false, text: page("401 Unauthorized", "", "This preview is private", "Open it from the crew dashboard: the session&rsquo;s Preview tab, or Fleet &rsaquo; Machines.") };
+  }
+  const host = header(h, "host");
+  const local = `localhost:${g.port}`;
+  const upgrade = header(h, "upgrade") !== "";
+  const out: string[] = [h.first, `Host: ${local}`, upgrade ? "Connection: Upgrade" : "Connection: close"];
+  for (const l of h.lines) {
+    const n = nameOf(l);
+    if (n === "host" || n === "connection" || n === "keep-alive" || n === "expect") {
+      continue;
+    }
+    if (n === "cookie") {
+      // The key is the gate's own business.
+      const kept = valueOf(l).split(";").map((c) => c.trim()).filter((c) => c !== "" && !c.startsWith(`${COOKIE}=`));
+      if (kept.length > 0) {
+        out.push(`Cookie: ${kept.join("; ")}`);
+      }
+      continue;
+    }
+    if (n === "origin" || n === "referer") {
+      // The preview's own address becomes the local one; any other site stays what it is.
+      const v = valueOf(l);
+      const own = [`https://${host}`, `http://${host}`].find((o) => v === o || v.startsWith(`${o}/`));
+      out.push(own != null ? `${n}: http://${local}${v.slice(own.length)}` : l);
+      continue;
+    }
+    out.push(l);
+  }
+  return { pass: true, text: `${out.join("\r\n")}\r\n\r\n` };
+}
+
+// The dev server's response head as the browser gets it: a redirect to its local address becomes
+// a path, and the connection ends with the response.
+export function answerHead(h: Head, port: i64): string {
+  const upgraded = h.first.includes(" 101");
+  const out: string[] = [h.first];
+  for (const l of h.lines) {
+    const n = nameOf(l);
+    if (!upgraded && (n === "connection" || n === "keep-alive")) {
+      continue;
+    }
+    if (n === "location") {
+      const v = valueOf(l);
+      const own = [`localhost:${port}`, `127.0.0.1:${port}`, `[::1]:${port}`].flatMap((a) => [`http://${a}`, `https://${a}`]).find((o) => v === o || v.startsWith(`${o}/`) || v.startsWith(`${o}?`));
+      if (own != null) {
+        const path = v.slice(own.length);
+        out.push(`Location: ${path.startsWith("/") ? path : `/${path}`}`);
+        continue;
+      }
+    }
+    out.push(l);
+  }
+  if (!upgraded) {
+    out.push("Connection: close");
+  }
+  return `${out.join("\r\n")}\r\n\r\n`;
+}
+
+// Where the head in `b` ends (after its blank line), or -1.
+function headEnd(b: u8[]): i64 {
+  for (let i = 3; i < b.length; i++) {
+    if (b[i] === 10 && b[i - 1] === 13 && b[i - 2] === 10 && b[i - 3] === 13) {
+      return (i + 1) as i64;
+    }
+  }
+  return -1;
+}
+
+type Read = { head: string; rest: u8[] };
+
+// Reads up to the end of a head; `had`: bytes already read. An empty head: the peer closed, or
+// sent something that isn't one.
+async function readHead(s: TcpStream, had: u8[]): Promise<Read> {
+  let got: u8[] = had;
+  while (true) {
+    const end = headEnd(got);
+    if (end >= 0) {
+      return { head: utf8DecodeLossy(got.slice(0, end as number)), rest: got.slice(end as number) };
+    }
+    if (got.length > MAX_HEAD) {
+      return { head: "", rest: [] };
+    }
+    const more = await s.read();
+    if (more.length === 0) {
+      return { head: "", rest: [] };
+    }
+    for (const x of more) {
+      got.push(x);
+    }
+  }
+}
+
+// Passes bytes on until `from` ends or either side fails.
+async function pass(from: TcpStream, to: TcpStream): Promise<void> {
+  try {
+    while (true) {
+      const b = await from.read();
+      if (b.length === 0) {
+        return;
+      }
+      await to.writeBytes(b);
+    }
+  } catch (e) {
+    // one of them is gone
+  }
+}
+
+// The browser's side of a connection; when it goes, the dev server's side ends with it.
+async function upward(client: TcpStream, server: TcpStream): Promise<void> {
+  await pass(client, server);
+  server.abort();
+}
+
+// Dev servers listen on 127.0.0.1 or only on ::1 (Node resolves localhost to either).
+async function dial(port: i64): Promise<TcpStream | null> {
+  for (const a of [`127.0.0.1:${port}`, `[::1]:${port}`]) {
+    try {
+      return await timeout(connect(a), 5000);
+    } catch (e) {
+      // the other one, or nothing listens
+    }
+  }
+  return null;
+}
+
+async function relay(client: TcpStream, server: TcpStream, port: i64, head: string, rest: u8[]): Promise<void> {
+  await server.write(head);
+  if (rest.length > 0) {
+    await server.writeBytes(rest);
+  }
+  spawn(upward(client, server));
+  let had: u8[] = [];
+  while (true) {
+    const r = await readHead(server, had);
+    if (r.head === "") {
+      await client.write(page("502 Bad Gateway", "", "No answer", `The server on port ${port} closed the connection without an HTTP answer.`));
+      return;
+    }
+    const h = parseHead(r.head);
+    // An interim answer (103 Early Hints): the real one follows it.
+    const interim = h.first.includes(" 1") && h.first.split(" ")[1].startsWith("1") && !h.first.includes(" 101");
+    if (interim) {
+      had = r.rest;
+      continue;
+    }
+    await client.write(answerHead(h, port));
+    if (r.rest.length > 0) {
+      await client.writeBytes(r.rest);
+    }
+    break;
+  }
+  await pass(server, client);
+}
+
+async function visit(client: TcpStream, g: Gate): Promise<void> {
+  try {
+    const r = await timeout(readHead(client, []), HEAD_WITHIN_MS);
+    if (r.head !== "") {
+      const v = judge(parseHead(r.head), g);
+      if (!v.pass) {
+        await client.write(v.text);
+      } else {
+        const server = await dial(g.port);
+        if (server == null) {
+          await client.write(page("502 Bad Gateway", "", "Nothing is running there", `Nothing listens on port ${g.port} on ${g.label}. Start the dev server and reload.`));
+        } else {
+          try {
+            await relay(client, server, g.port, v.text, r.rest);
+          } finally {
+            server.close();
+          }
+        }
+      }
+      client.shutdown();
+      // The rest of the answer is on its way: the peer closes when it has it.
+      await delay(3000);
+    }
+  } catch (e) {
+    // it went away
+  }
+  client.abort();
+  client.close();
+}
+
+async function acceptLoop(l: TcpListener, g: Gate): Promise<void> {
+  while (true) {
+    try {
+      const c = await l.accept();
+      spawn(visit(c, { port: g.port, key: g.key.clone(), label: g.label.clone() }));
+    } catch (e) {
+      return; // closed
+    }
+  }
+}
+
+// Opens the gate on a free local port; close() on the listener ends it.
+export async function openGate(g: Gate): Promise<TcpListener> {
+  const l = await listen("127.0.0.1:0");
+  spawn(acceptLoop(l, g));
+  return l;
+}
+
+export async function closeGate(l: TcpListener): Promise<void> {
+  const port = l.port;
+  l.close();
+  // An accept already waiting holds the socket until one more connection comes.
+  try {
+    (await connect(`127.0.0.1:${port}`)).close();
+  } catch (e) {
+    // closed already
+  }
+}

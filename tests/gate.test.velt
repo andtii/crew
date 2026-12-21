@@ -1,0 +1,126 @@
+import { judge, parseHead, takeKey, answerHead, openGate, closeGate, Gate } from "../src/gate";
+import { connect, listen, TcpListener } from "velt/net";
+import { delay } from "velt/time";
+
+const KEY = "0123456789abcdef0123456789abcdef";
+
+function gate(port: i64): Gate {
+  return { port, key: KEY, label: "mac" };
+}
+
+export function test_gate_takes_the_key_out_of_the_path() {
+  const a = takeKey(`/a?x=1&crew_key=${KEY}&y=2`);
+  assertEq(a.path, "/a?x=1&y=2");
+  assertEq(a.key, KEY);
+  assertEq(takeKey(`/?crew_key=k`).path, "/");
+  assertEq(takeKey("/a?x=1").key, "");
+}
+
+export function test_gate_keeps_strangers_out() {
+  const g = gate(5173);
+  for (const head of [
+    "GET / HTTP/1.1\r\nHost: x.trycloudflare.com\r\n",
+    "GET /?crew_key=wrong HTTP/1.1\r\nHost: x.trycloudflare.com\r\n",
+    `GET /?crew_key= HTTP/1.1\r\nHost: x.trycloudflare.com\r\nCookie: crew_preview=\r\n`,
+    `GET / HTTP/1.1\r\nHost: x\r\nCookie: crew_preview=${KEY}0\r\n`,
+    `GET / HTTP/1.1\r\nHost: x\r\nX-Note: crew_preview=${KEY}\r\n`,
+  ]) {
+    const v = judge(parseHead(head), g);
+    assertEq(v.pass, false);
+    assert(v.text.startsWith("HTTP/1.1 401"));
+    assert(!v.text.includes(KEY));
+  }
+}
+
+export function test_gate_link_sets_the_cookie_and_stays_on_site() {
+  const v = judge(parseHead(`GET //evil.com/a?crew_key=${KEY} HTTP/1.1\r\nHost: x\r\n`), gate(5173));
+  assertEq(v.pass, false);
+  assert(v.text.includes("location: /evil.com/a\r\n"));
+  assert(v.text.includes(`set-cookie: crew_preview=${KEY}; Path=/; HttpOnly; Secure`));
+}
+
+export function test_gate_makes_a_request_local() {
+  const v = judge(parseHead(`GET /a HTTP/1.1\r\nHost: x.trycloudflare.com\r\nOrigin: https://x.trycloudflare.com\r\nReferer: https://x.trycloudflare.com/b\r\nConnection: keep-alive\r\nCookie: a=1; crew_preview=${KEY}; b=2\r\n`), gate(5173));
+  assert(v.pass);
+  assertEq(v.text, "GET /a HTTP/1.1\r\nHost: localhost:5173\r\nConnection: close\r\norigin: http://localhost:5173\r\nreferer: http://localhost:5173/b\r\nCookie: a=1; b=2\r\n\r\n");
+  // Another site's Origin stays, so the dev server can refuse it.
+  const other = judge(parseHead(`GET /ws HTTP/1.1\r\nHost: x\r\nOrigin: https://x.evil.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nCookie: crew_preview=${KEY}\r\n`), gate(5173));
+  assert(other.text.includes("Origin: https://x.evil.com\r\n"));
+  assert(other.text.includes("Connection: Upgrade\r\n"));
+}
+
+export function test_gate_turns_local_redirects_into_paths() {
+  const r = answerHead(parseHead("HTTP/1.1 302 Found\r\nLocation: http://localhost:3000/login?x\r\nConnection: keep-alive\r\n"), 3000);
+  assertEq(r, "HTTP/1.1 302 Found\r\nLocation: /login?x\r\nConnection: close\r\n\r\n");
+  const far = answerHead(parseHead("HTTP/1.1 302 Found\r\nLocation: http://localhost:30001/\r\n"), 3000);
+  assert(far.includes("Location: http://localhost:30001/"));
+}
+
+// Answers a request with what it got; after an upgrade, echoes bytes.
+async function origin(l: TcpListener): Promise<void> {
+  while (true) {
+    try {
+      const c = await l.accept();
+      const head = await c.readString();
+      if (head.includes("Upgrade: websocket")) {
+        await c.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+        await c.write(`echo ${await c.readString()}`);
+      } else {
+        await c.write(`HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\r\n${head}${"x".repeat(300000)}END`);
+      }
+      c.shutdown();
+      await delay(200);
+      c.close();
+    } catch (e) {
+      return;
+    }
+  }
+}
+
+async function ask(port: number, head: string): Promise<string> {
+  const c = await connect(`127.0.0.1:${port}`);
+  await c.write(head);
+  let all = "";
+  while (true) {
+    const t = await c.readString();
+    if (t === "") {
+      break;
+    }
+    all += t;
+  }
+  c.close();
+  return all;
+}
+
+export async function test_gate_passes_requests_and_upgrades() {
+  const o = await listen("127.0.0.1:0");
+  spawn(origin(o));
+  const g = await openGate(gate(o.port as i64));
+  const no = await ask(g.port, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+  assert(no.startsWith("HTTP/1.1 401"));
+  const yes = await ask(g.port, `GET /p HTTP/1.1\r\nHost: x\r\nCookie: crew_preview=${KEY}\r\n\r\n`);
+  assert(yes.startsWith("HTTP/1.1 200"));
+  assert(yes.includes(`Host: localhost:${o.port}`));
+  assert(yes.endsWith("END"));
+  const c = await connect(`127.0.0.1:${g.port}`);
+  await c.write(`GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nCookie: crew_preview=${KEY}\r\n\r\n`);
+  let got = await c.readString();
+  assert(got.startsWith("HTTP/1.1 101"));
+  await c.write("ping");
+  got = await c.readString();
+  assertEq(got, "echo ping");
+  c.close();
+  await closeGate(g);
+  o.close();
+}
+
+export async function test_gate_says_when_nothing_listens() {
+  const o = await listen("127.0.0.1:0");
+  const free = o.port as i64;
+  o.close();
+  const g = await openGate(gate(free));
+  const r = await ask(g.port, `GET / HTTP/1.1\r\nHost: x\r\nCookie: crew_preview=${KEY}\r\n\r\n`);
+  assert(r.startsWith("HTTP/1.1 502"));
+  assert(r.includes("on mac"));
+  await closeGate(g);
+}
