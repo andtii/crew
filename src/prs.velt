@@ -6,9 +6,103 @@
 // The verdict is velt's review convention: an issue comment whose last line is exactly
 // `Verdict: APPROVE` or `Verdict: CHANGES NEEDED`. Statuses come from times: a push after the
 // verdict makes CHANGES NEEDED a RE-REVIEW and an APPROVE stale.
+//
+// It follows the hub's repository (crew hub --repo) and each project's (Project.follow). Numbers
+// repeat across repositories, so an entry is found by both: `repo` is "" for the hub's own, whose
+// entries carry none (as before projects), else owner/name.
 
-import { Store, PrState } from "./store";
+import { Store, PrState, PrSync, repoKey } from "./store";
 import { countPr } from "./stats";
+
+// How a repository is written in the ledger: "" for the hub's own, else owner/name in lowercase.
+export function ledgerRepo(st: Store, repo: string): string {
+  const k = repoKey(repo);
+  return k === repoKey(st.hubRepo) ? "" : k;
+}
+
+// The repositories the ledger follows: the hub's own (unless its project says no), and every
+// project's that hasn't turned it off or been archived.
+export function followed(st: Store): string[] {
+  const out: string[] = [];
+  if (st.hubRepo !== "") {
+    const p = st.project(st.projectForRepo(st.hubRepo));
+    if (p == null || ((p.follow ?? "") !== "off" && (p.archived ?? 0) === 0)) {
+      out.push("");
+    }
+  }
+  for (const p of st.projects()) {
+    const k = ledgerRepo(st, p.repo);
+    if (repoKey(p.repo) !== "" && k !== "" && (p.follow ?? "") !== "off" && (p.archived ?? 0) === 0) {
+      out.push(k);
+    }
+  }
+  return out;
+}
+
+// The project a ledger repository belongs to ("" = none).
+export function ledgerProject(st: Store, repo: string): string {
+  return st.projectForRepo(repo !== "" ? repo : st.hubRepo);
+}
+
+// How reading a repository goes: the hub's own is kept where it was before there were several.
+export function syncOf(st: Store, repo: string): PrSync {
+  // Strings of its own, not the state's: a copy that shared the note with it freed the note under
+  // the state's feet, and the hub went down on the next snapshot (velt-lang/velt#3728).
+  if (repo === "") {
+    return {
+      repo: "", at: st.s.prsSyncedAt ?? 0, note: ownCopy(st.s.prsSyncNote ?? ""), tried: st.s.prsSyncTriedAt ?? 0,
+      reminded: st.s.prsRemindedAt ?? 0, wanted: st.s.prsSyncWanted ?? false,
+    };
+  }
+  const x = (st.s.prSyncs ?? []).find((y) => y.repo === repo);
+  if (x == null) {
+    return { repo: ownCopy(repo), at: 0, note: "", tried: 0, reminded: 0, wanted: false };
+  }
+  return { repo: ownCopy(x.repo), at: x.at, note: ownCopy(x.note), tried: x.tried, reminded: x.reminded, wanted: x.wanted };
+}
+
+function ownCopy(x: string): string {
+  return x.split("").join("");
+}
+
+export function saveSync(st: Store, x: PrSync): void {
+  if (x.repo === "") {
+    st.s.prsSyncedAt = x.at;
+    st.s.prsSyncNote = x.note;
+    st.s.prsSyncTriedAt = x.tried;
+    st.s.prsRemindedAt = x.reminded;
+    st.s.prsSyncWanted = x.wanted;
+    return;
+  }
+  const all = (st.s.prSyncs ?? []).filter((y) => y.repo !== x.repo);
+  all.push(x);
+  st.s.prSyncs = all;
+}
+
+// Asks for a read now.
+export function wantSync(st: Store, repo: string): void {
+  const x = syncOf(st, repo);
+  x.wanted = true;
+  saveSync(st, x);
+}
+
+// Drops what isn't followed any more: it would go on reminding of pull requests nobody watches.
+export function dropUnfollowed(st: Store): i64 {
+  const keep = followed(st);
+  const prs = st.s.prs ?? [];
+  const left = prs.filter((p) => keep.includes(p.repo ?? ""));
+  if (left.length < prs.length) {
+    st.s.prs = left;
+  }
+  const syncs = st.s.prSyncs ?? [];
+  if (syncs.some((x) => !keep.includes(x.repo))) {
+    st.s.prSyncs = syncs.filter((x) => keep.includes(x.repo));
+  }
+  if (!keep.includes("") && (st.s.prsSyncedAt ?? 0) > 0) {
+    st.s.prsSyncedAt = 0;
+  }
+  return (prs.length - left.length) as i64;
+}
 
 export const APPROVE = "APPROVE";
 export const CHANGES = "CHANGES NEEDED";
@@ -42,6 +136,7 @@ function needsAction(status: string): bool {
 }
 
 export type PrRow = {
+  repo: string; // owner/name
   number: i64;
   title: string;
   author: string;
@@ -88,7 +183,7 @@ export function rowOf(p: PrState): PrRow {
   const status = statusOf(p);
   const due = needsAction(status) && !(status === APPROVED_NOT_LANDED && p.mark !== "");
   return {
-    number: p.number, title: p.title, author: p.author, draft: p.draft, status, since: sinceOf(p, status), due,
+    repo: p.repo ?? "", number: p.number, title: p.title, author: p.author, draft: p.draft, status, since: sinceOf(p, status), due,
     mark: p.mark, markBy: p.markBy, verdict: p.verdict, verdictBy: p.verdictBy, verdictAt: p.verdictAt,
     pushedAt: p.pushedAt, head: p.head,
     waiting: unanswered(p) ? `${p.otherKind ?? "comment"} by ${p.otherBy ?? "?"}: ${p.otherText ?? ""}` : "",
@@ -97,23 +192,30 @@ export function rowOf(p: PrState): PrRow {
 }
 
 // The ledger as rows; `dueOnly`: what needs action, oldest first; else by number, newest first.
-export function prRows(st: Store, dueOnly: bool): PrRow[] {
-  const rows = (st.s.prs ?? []).map((p) => rowOf(p));
+// `repo`: only that repository's ("" = the hub's own; null = all).
+export function prRows(st: Store, dueOnly: bool, repo: string | null = null): PrRow[] {
+  const rows = (st.s.prs ?? []).filter((p) => repo == null || (p.repo ?? "") === repo).map((p) => {
+    const r = rowOf(p);
+    if (r.repo === "") {
+      r.repo = st.hubRepo;
+    }
+    return r;
+  });
   if (dueOnly) {
     return rows.filter((r) => r.due).toSorted((a, b) => (a.since - b.since) as f64);
   }
   return rows.toSorted((a, b) => (b.number - a.number) as f64);
 }
 
-function find(st: Store, n: i64): PrState | null {
-  return (st.s.prs ?? []).find((p) => p.number === n) ?? null;
+function find(st: Store, n: i64, repo: string): PrState | null {
+  return (st.s.prs ?? []).find((p) => p.number === n && (p.repo ?? "") === repo) ?? null;
 }
 
 // The PR's entry, made when the ledger hasn't seen it yet (a comment before any PR event). Its
 // last push is unknown (0) until a pull_request event or a sync says: `now` would read as a push
 // after a verdict whose delivery came late.
-function entry(st: Store, n: i64, now: i64): PrState {
-  const have = find(st, n);
+function entry(st: Store, n: i64, now: i64, repo: string): PrState {
+  const have = find(st, n, repo);
   if (have != null) {
     return have;
   }
@@ -122,14 +224,17 @@ function entry(st: Store, n: i64, now: i64): PrState {
     verdict: "", verdictAt: 0, verdictBy: "", verdictHead: "", review: "", reviewAt: 0,
     mark: "", markBy: "", markAt: 0, updated: now,
   };
+  if (repo !== "") {
+    p.repo = repo.clone();
+  }
   const all = st.s.prs ?? [];
   all.push(p);
   st.s.prs = all;
   return p;
 }
 
-function remove(st: Store, n: i64): void {
-  st.s.prs = (st.s.prs ?? []).filter((p) => p.number !== n);
+function remove(st: Store, n: i64, repo: string): void {
+  st.s.prs = (st.s.prs ?? []).filter((p) => p.number !== n || (p.repo ?? "") !== repo);
 }
 
 function ms(iso: string | undefined, fallback: i64): i64 {
@@ -187,7 +292,7 @@ export function unanswered(e: PrState): bool {
   return (e.otherAt ?? 0) > 0 && (e.otherAt ?? 0) > crewLast;
 }
 
-export function ledgerEvent(st: Store, event: string, body: string, now: i64, self: string = ""): string | null {
+export function ledgerEvent(st: Store, event: string, body: string, now: i64, self: string = "", repo: string = ""): string | null {
   const since = st.s.prsMarkerSince ?? 0;
   let p: Payload = {};
   try {
@@ -203,17 +308,17 @@ export function ledgerEvent(st: Store, event: string, body: string, now: i64, se
       return null;
     }
     if (action === "closed") {
-      const was = find(st, n);
+      const was = find(st, n, repo);
       const opened = was != null && was.openedAt > 0 ? was.openedAt : ms(pr.created_at, 0);
       if (pr.merged ?? false) {
         countPr(st, "merged", now, opened > 0 ? now - opened : -1);
       } else {
         countPr(st, "closed", now);
       }
-      remove(st, n);
+      remove(st, n, repo);
       return null;
     }
-    const e = entry(st, n, now);
+    const e = entry(st, n, now, repo);
     e.title = pr.title ?? e.title;
     e.author = pr.user?.login ?? e.author;
     e.draft = pr.draft ?? e.draft;
@@ -247,7 +352,7 @@ export function ledgerEvent(st: Store, event: string, body: string, now: i64, se
     if (n <= 0 || i.pull_request == null) {
       return null;
     }
-    const e = entry(st, n, now);
+    const e = entry(st, n, now, repo);
     if (e.title === "") {
       e.title = i.title ?? "";
     }
@@ -276,7 +381,7 @@ export function ledgerEvent(st: Store, event: string, body: string, now: i64, se
     if (n <= 0) {
       return null;
     }
-    const e = entry(st, n, now);
+    const e = entry(st, n, now, repo);
     e.review = (p.review?.state ?? "").toUpperCase();
     countPr(st, "review", now);
     e.reviewAt = ms(p.review?.submitted_at, now);
@@ -290,7 +395,7 @@ export function ledgerEvent(st: Store, event: string, body: string, now: i64, se
     if (n <= 0) {
       return null;
     }
-    const e = entry(st, n, now);
+    const e = entry(st, n, now, repo);
     heard(e, p.comment?.body ?? "", p.comment?.user?.login ?? "", ms(p.comment?.created_at, now), "review comment", self, since);
     e.updated = now;
   }
@@ -299,16 +404,16 @@ export function ledgerEvent(st: Store, event: string, body: string, now: i64, se
 
 // ---- marks ----
 
-export function markPr(st: Store, who: string, n: i64, text: string, now: i64): PrState {
+export function markPr(st: Store, who: string, n: i64, text: string, now: i64, repo: string = ""): PrState {
   if (n <= 0) {
     throw new Error("which PR? crew pr mark <number> <text>");
   }
   // A PR newer than the last sync: marked anyway, and the hub reads the PRs from GitHub now (a
   // sync drops it again if it isn't open) (crew#48).
-  if (find(st, n) == null) {
-    st.s.prsSyncWanted = true;
+  if (find(st, n, repo) == null) {
+    wantSync(st, repo);
   }
-  const e = entry(st, n, now);
+  const e = entry(st, n, now, repo);
   e.mark = text.trim();
   e.markBy = e.mark !== "" ? who : "";
   e.markAt = now;
@@ -399,16 +504,20 @@ export function parseSyncPage(text: string, now: i64, self: string = "", since: 
 // Merges a read of the open PRs into the ledger: new ones come, and for the rest the later of
 // what the webhooks and the API know wins; marks stay. Only a `complete` read (every page) removes
 // the PRs it didn't see: a partial one can't tell closed from not fetched.
-export function mergeSync(st: Store, open: PrState[], now: i64, complete: bool = true): void {
+export function mergeSync(st: Store, open: PrState[], now: i64, complete: bool = true, repo: string = ""): void {
   const numbers = open.map((p) => p.number);
   if (complete) {
-    st.s.prs = (st.s.prs ?? []).filter((p) => numbers.includes(p.number));
+    st.s.prs = (st.s.prs ?? []).filter((p) => (p.repo ?? "") !== repo || numbers.includes(p.number));
   }
   for (const g of open) {
-    const e = find(st, g.number);
+    const e = find(st, g.number, repo);
     if (e == null) {
+      const added = g.clone();
+      if (repo !== "") {
+        added.repo = repo.clone();
+      }
       const all = st.s.prs ?? [];
-      all.push(g);
+      all.push(added);
       st.s.prs = all;
       continue;
     }
@@ -463,8 +572,8 @@ export function ago(t: i64, now: i64): string {
 
 // The DUE line for the maintainers: what has needed action for at least `dueMs`, grouped, oldest
 // first; marked items are left out (someone is on them). "" when nothing is due.
-export function dueText(st: Store, now: i64, dueMs: i64): string {
-  const due = prRows(st, true).filter((r) => r.mark === "" && now - r.since >= dueMs);
+export function dueText(st: Store, now: i64, dueMs: i64, repo: string | null = null): string {
+  const due = prRows(st, true, repo).filter((r) => r.mark === "" && now - r.since >= dueMs);
   if (due.length === 0) {
     return "";
   }

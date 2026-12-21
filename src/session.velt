@@ -10,8 +10,9 @@ import { timeout } from "velt/task";
 import { call, chosenName, hubUrl, sessionName, setting, tagsSetting, profileName, readWatch, forgetWatch, WatchBeat, home } from "./client";
 import { transcriptLines } from "./claude";
 import { LineIn } from "./fleet";
-import { cloudSessionId, cloudLink } from "./cloud";
+import { cloudSessionId, cloudLink, checkoutRepo } from "./cloud";
 import { Agent } from "./store";
+import { ProjectRow } from "./projects";
 
 type HookInput = { session_id?: string; cwd?: string; source?: string; stop_hook_active?: bool; transcript_path?: string };
 
@@ -79,8 +80,9 @@ export async function sessionStart(): Promise<void> {
   const chosen = chosenName(sid);
   const name = setting("CREW_NAME") !== "" ? setting("CREW_NAME") : chosen !== "" ? chosen : sessionName(sid);
   try {
+    const repo = await checkoutRepo(cwd);
     const joined = await timeout(
-      call({ op: "join", as: name, host: hostname(), os: platform(), tags: tagsSetting(), dir: cwd, profile: profileName(), link: cloudLink(cloudSessionId()) }),
+      call({ op: "join", as: name, host: hostname(), os: platform(), tags: tagsSetting(), dir: cwd, profile: profileName(), link: cloudLink(cloudSessionId()), repo }),
       6000,
     );
     const ag = JSON.parse<Agent>(joined);
@@ -88,18 +90,40 @@ export async function sessionStart(): Promise<void> {
     if (envFile !== "") {
       appendFileSync(envFile, `export CREW_AS=${ag.name}\n`);
     }
+    const projects = await projectsText(ag);
     const others = JSON.parse<Agent[]>(await call({ op: "who", as: ag.name }))
       .filter((a) => a.name !== ag.name)
       .map((a) => `${a.name} (${a.os}${a.status !== "" ? `, ${a.status}` : ""})`);
     const open = JSON.parse<{ id: i64 }[]>(await call({ op: "tasks", as: ag.name })).length;
     const url = await hubUrl(false);
     console.log(`Crew: you are \`${ag.name}\` (${ag.os}${ag.tags.length > 0 ? `, tags ${ag.tags.join(",")}` : ""}) on the hub at ${url}; every crew command in this session acts as you (no --as needed).`);
-    console.log(`Also on the crew: ${others.length > 0 ? others.join("; ") : "nobody yet"}. Open or in-progress tasks: ${open}.`);
+    if (projects !== "") {
+      console.log(projects);
+    }
+    console.log(`Also ${(ag.project ?? "") !== "" ? "in your project" : "on the crew"}: ${others.length > 0 ? others.join("; ") : "nobody yet"}. Open or in-progress tasks: ${open}.`);
     console.log("");
     console.log(GUIDE);
   } catch (e) {
     // No hub: say so in one line and get out of the way.
     console.log(`Crew: no hub reachable (${e.message}); crew commands will fail until one is up.`);
+  }
+}
+
+// Which project the session works in, and what that means ("" on a hub without projects, or one
+// older than them).
+async function projectsText(me: Agent): Promise<string> {
+  try {
+    const all = JSON.parse<ProjectRow[]>(await call({ op: "projects" }));
+    if (all.length === 0) {
+      return "";
+    }
+    const mine = all.find((p) => p.id === (me.project ?? ""));
+    if (mine == null) {
+      return `The hub serves several projects (${all.map((p) => p.id).join(", ")}) and this folder is in none of them, so no messages or tasks reach you yet. If the user's work here belongs to one, ask which and run \`crew project use <id>\`; otherwise carry on without the crew.`;
+    }
+    return `You work in the ${mine.name} project${mine.repo !== "" ? ` (${mine.repo})` : ""}: your messages, tasks, coordinator and memories are its own. Its rules: \`crew memory ${mine.id}/crew\`. Other projects on the hub (${all.filter((p) => p.id !== mine.id).map((p) => p.id).join(", ")}) are reached only coordinator to coordinator.`;
+  } catch (e) {
+    return "";
   }
 }
 

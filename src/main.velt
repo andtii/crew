@@ -6,7 +6,7 @@ import { platform, hostname } from "velt/os";
 import { readFileSync, existsSync } from "velt/fs";
 import { delay } from "velt/time";
 import { startHub } from "./hub";
-import { installHooks, selfPath, cloudSessionId, cloudLink, githubRepo } from "./cloud";
+import { installHooks, selfPath, cloudSessionId, cloudLink, githubRepo, checkoutRepo } from "./cloud";
 import { argv as procArgv } from "velt/process";
 import { say } from "./log";
 import { runRunner, defaultRunnerName } from "./runner";
@@ -15,7 +15,9 @@ import { ProfileRow, Handoff, kTokens } from "./fleet";
 import { PrRow } from "./prs";
 import { mkdirSync, realpathSync, readDirSync, statSync } from "velt/fs";
 import { exec } from "velt/process/child";
-import { CloudStart, Session, Runner, Alert, HandoffRecord, LoginRecord, Memory, Question } from "./store";
+import { CloudStart, Session, Runner, Alert, HandoffRecord, LoginRecord, Memory, Question, Share } from "./store";
+import { ProjectRow, Moved, ProjectPatch } from "./projects";
+import { SetupPlan, SetupDone } from "./setup";
 import { optionOf, durationMs } from "./questions";
 import { Todo } from "./todos";
 import { HttpServer } from "http-server";
@@ -225,8 +227,33 @@ The PR ledger (the hub remembers each open PR's verdict and pushes; needs crew h
   Sessions on a profile at 95% are asked to wind down by themselves (CREW_AUTO_HANDOFF=0 on the
   hub: only told).
 
+Projects (each with its own sessions, tasks, messages, memories and coordinator; machines and
+subscriptions are shared; a hub with none works as one):
+  crew project                    the projects there are, and yours
+  crew project add <id> [--name N] [--repo owner/name] [--dirs a,b] [--between coordinators|ask|none]
+                                  the first takes over everything the hub has; a later one what works
+                                  in its folders or repository
+                                  (--from <id>: with a copy of that one's memories to start with)
+  crew project set <id> [--name N] [--repo r] [--dirs a,b] [--drop-dirs a] [--between ...]
+                                  [--shares pc=13,mac=1] sessions each machine keeps for it
+                                  [--profiles a,b|all] the subscriptions its sessions may use
+                                  [--model m|none] [--mode m|none] what they start with
+                                  [--prs on|quiet|off] follow its pull requests (quiet: no reminders)
+                                  [--cloud-repo url|none] [--archive on|off]
+  crew project setup [--yes]      how crew would sort what is here into projects (--yes does it; the
+                                  dashboard's Setup lets you change it first)
+  crew project move <session|agent|c<n>> <id>   with the sessions it started and their tasks
+  crew project use <id>           this session, when it is in none yet
+  crew project remove <id>        an empty one
+  crew coordinator set <session>  makes a running session its project's coordinator
+  crew memory move <from> <to>    e.g. velt/elmhood elmhood/crew
+  crew memory copy <from> <project>   e.g. velt/crew sigx
+  who, tasks, sessions, memories and cloud show your project's: --in <id> another's, --in all every one's;
+  spawn and post take --in <id> (from a person's own session). crew memory <id>/<name> is another's memory
+
 Messages and events:
-  crew send <to> <text> [--wake]  to a name, tag:<tag>, machine:<runner> or all (all: quiet unless --wake)
+  crew send <to> <text> [--wake]  to a name, tag:<tag>, machine:<runner> or all (all: quiet unless --wake),
+                                  in your project; <project>:coordinator reaches another's coordinator
   crew inbox                      events since you last looked
   crew watch [--minutes 29]       one line per event as it happens (for a Monitor; ends with WATCH ENDED)
 `;
@@ -283,6 +310,16 @@ function parser(): ArgParser {
     .option("max-sessions", {})
     .option("brief-file", {})
     .option("reason", {})
+    .option("in", {})
+    .option("shares", {})
+    .option("prs", {})
+    .option("cloud-repo", {})
+    .option("archive", {})
+    .option("from", {})
+    .flag("yes", {})
+    .option("dirs", {})
+    .option("drop-dirs", {})
+    .option("between", {})
     .flag("now", {})
     .flag("allow-bypass", {})
     .flag("no-bypass", {})
@@ -721,6 +758,157 @@ async function poll(me: string, since: i64, wait: i64): Promise<Poll> {
   return JSON.parse<Poll>(await call({ op: "events", as: me, since, wait }));
 }
 
+// Who is looking, for lists narrowed to their project ("" = nobody in particular: not narrowed).
+// Not sent as `as`: looking doesn't put a session on the crew.
+function viewer(asFlag: string | null): string {
+  try {
+    return whoAmI(asFlag);
+  } catch (e) {
+    return "";
+  }
+}
+
+function projectLine(p: ProjectRow): string {
+  const lead = p.coordinator !== "" ? `coordinator ${p.coordinator}` : "no coordinator";
+  const rule = p.between === "ask" ? "; messages to other projects wait for you" : p.between === "none" ? "; no messages between projects" : "";
+  const extra = `${p.shares.length > 0 ? `; keeps ${p.shares.map((s) => `${s.max} on ${s.runner}`).join(", ")}` : ""}${p.profiles.length > 0 ? `; runs on ${p.profiles.join(", ")}` : ""}${p.archived > 0 ? "; archived" : ""}`;
+  return `${p.id}  ${p.name}${p.repo !== "" ? `  ${p.repo}` : ""}  ${p.sessions} session(s), ${p.working} working; ${p.members} member(s), ${p.tasks} task(s), ${p.memories} memories; ${lead}${rule}${extra}${p.dirs.length > 0 ? `  ${p.dirs.join(", ")}` : ""}`;
+}
+
+function movedText(m: Moved, name: string): string {
+  const out: string[] = [m.moved.length > 0 ? `moved to ${name}: ${m.moved.join(", ")}` : `nothing that runs moved to ${name}`];
+  if (m.memories.length > 0) {
+    out.push(`its memories now: ${m.memories.map((x) => `${m.project}/${x}`).join(", ")} (crew memory move gives another project its own)`);
+  }
+  if (m.left.length > 0) {
+    out.push(`left where they were (another folder, or another project's coordinator): ${m.left.join(", ")} (crew project move <name> <project>; one in no project gets no messages)`);
+  }
+  return out.join("\n");
+}
+
+function noneOr(v: string): string {
+  return v === "none" || v === "default" ? "" : v;
+}
+
+// "pc=13,mac=1" as shares.
+function sharesOf(text: string): Share[] {
+  const out: Share[] = [];
+  for (const x of tagList(text)) {
+    const cut = x.lastIndexOf("=");
+    const n = cut > 0 ? parseInt(x.slice(cut + 1), 10) : NaN;
+    if (isNaN(n)) {
+      throw new UsageError("--shares <machine>=<sessions>,... (crew runners lists the machines)");
+    }
+    out.push({ runner: x.slice(0, cut), max: n as i64 });
+  }
+  return out;
+}
+
+// crew project [add|set|setup|move|use|remove] ...
+async function projectCommand(a: ParsedArgs): Promise<void> {
+  const sub = a.positionals.length > 1 ? a.positionals[1] : "list";
+  const arg = a.positionals.length > 2 ? a.positionals[2] : "";
+  const asFlag = a.get("as");
+  switch (sub) {
+    case "list": {
+      const ps = JSON.parse<ProjectRow[]>(await call({ op: "projects" }));
+      if (ps.length === 0) {
+        console.log("no projects: the hub works as one (crew project add <id> --repo owner/name --dirs <folders>)");
+        return;
+      }
+      for (const p of ps) console.log(projectLine(p));
+      const me = viewer(asFlag);
+      const mine = JSON.parse<Agent[]>(await call({ op: "who", project: "all" })).find((x) => x.name === me);
+      if (mine != null) {
+        console.log((mine.project ?? "") !== "" ? `you (${me}) work in ${mine.project ?? ""}` : `you (${me}) are in no project: crew project use <id>`);
+      }
+      return;
+    }
+    case "add": {
+      if (arg === "") {
+        throw new UsageError("crew project add <id> [--name N] [--repo owner/name] [--dirs a,b] [--between coordinators|ask|none] [--from <project>]");
+      }
+      const m = JSON.parse<Moved>(await call({
+        op: "project-add", as: whoAmI(asFlag), title: arg, text: a.get("name") ?? "", repo: a.get("repo") ?? "", dirs: tagList(a.get("dirs")), between: a.get("between") ?? "", from: a.get("from") ?? "",
+      }));
+      console.log(`project ${m.project} added`);
+      console.log(movedText(m, m.project));
+      return;
+    }
+    case "set": {
+      if (arg === "") {
+        throw new UsageError("crew project set <id> [--name N] [--repo r] [--dirs a,b] [--drop-dirs a] [--between coordinators|ask|none]");
+      }
+      const patch: ProjectPatch = { name: a.get("name") ?? "", addDirs: tagList(a.get("dirs")), dropDirs: tagList(a.get("drop-dirs")), follow: a.get("prs") ?? "" };
+      if (a.get("repo") != null) patch.repo = a.get("repo") ?? "";
+      if (a.get("between") != null) patch.between = a.get("between") ?? "";
+      if (a.get("shares") != null) patch.shares = sharesOf(a.get("shares") ?? "");
+      if (a.get("profiles") != null) patch.profiles = a.get("profiles") === "all" ? [] : tagList(a.get("profiles"));
+      if (a.get("model") != null) patch.model = noneOr(a.get("model") ?? "");
+      if (a.get("mode") != null) patch.mode = noneOr(a.get("mode") ?? "");
+      if (a.get("cloud-repo") != null) patch.cloudRepo = noneOr(a.get("cloud-repo") ?? "");
+      await call({ op: "project-set", as: whoAmI(asFlag), project: arg, patch });
+      const archive = a.get("archive") ?? "";
+      if (archive !== "") {
+        if (archive !== "on" && archive !== "off") {
+          throw new UsageError("--archive on|off");
+        }
+        await call({ op: "project-archive", as: whoAmI(asFlag), project: arg, keep: archive === "on" });
+      }
+      const row = JSON.parse<ProjectRow[]>(await call({ op: "projects" })).find((x) => x.id === arg);
+      if (row != null) {
+        console.log(`${projectLine(row)}; between projects: ${row.between}; pull requests: ${row.follow}${row.model !== "" ? `; model ${row.model}` : ""}${row.mode !== "" ? `; mode ${row.mode}` : ""}`);
+      }
+      return;
+    }
+    case "setup": {
+      const plan = JSON.parse<SetupPlan>(await call({ op: "setup-plan" }));
+      if (plan.projects.length === 0 && plan.asks.length === 0) {
+        console.log("nothing to sort: everything has its project");
+        return;
+      }
+      for (const p of plan.projects) {
+        console.log(`${p.id}  ${p.name}  ${p.repo}  ${p.running} session(s), ${p.cloud} in the cloud, ${p.own} of your own${p.lead !== "" ? `; coordinator ${p.lead}` : ""}`);
+        if (p.dirs.length > 0) console.log(`  folders: ${p.dirs.join(", ")}`);
+        if (p.memories.length > 0) console.log(`  memories: ${p.memories.map((m) => (m.from === m.to ? m.from : `${m.from} as ${m.to}`)).join(", ")}`);
+      }
+      for (const x of plan.asks) console.log(`where does ${x.kind} ${x.name} belong? ${x.text}`);
+      if (!a.flag("yes")) {
+        console.log("nothing moved. crew project setup --yes does this (what is asked about stays without a project); the dashboard's Setup lets you change it first");
+        return;
+      }
+      const r = JSON.parse<SetupDone>(await call({ op: "setup-apply", as: whoAmI(asFlag), setup: plan }));
+      console.log(`made ${r.projects.join(", ")}; left without a project: ${r.left.length > 0 ? r.left.join(", ") : "nothing"}`);
+      for (const x of r.problems) console.log(`not moved: ${x}`);
+      return;
+    }
+    case "move": {
+      const to = a.positionals.length > 3 ? a.positionals[3] : "";
+      if (to === "") {
+        throw new UsageError("crew project move <session|agent|c<n>> <project>");
+      }
+      console.log(movedText(JSON.parse<Moved>(await call({ op: "project-move", as: whoAmI(asFlag), session: arg, project: to })), to));
+      return;
+    }
+    case "use": {
+      if (arg === "") {
+        throw new UsageError("crew project use <project>");
+      }
+      const me = whoAmI(asFlag);
+      await call({ op: "project-move", as: me, session: me, project: arg });
+      console.log(`${me} works in ${arg}`);
+      return;
+    }
+    case "remove": {
+      await call({ op: "project-remove", as: whoAmI(asFlag), project: arg });
+      console.log(`project ${arg} removed`);
+      return;
+    }
+    default:
+      throw new UsageError("crew project [add|set|setup|move|use|remove]");
+  }
+}
+
 // A session that never ran the SessionStart hook (started before crew was installed) registers
 // itself on its first command, once per hub run: the marker holds the hub's agent list check.
 async function registerSession(asFlag: string | null): Promise<void> {
@@ -737,7 +925,7 @@ async function registerSession(asFlag: string | null): Promise<void> {
   if (fileExists(marker)) {
     return;
   }
-  await call({ op: "join", as: me, host: hostname(), os: platform(), tags: tagsSetting(), dir: cwd(), profile: profileName(), link: cloudLink(cloudSessionId()) });
+  await call({ op: "join", as: me, host: hostname(), os: platform(), tags: tagsSetting(), dir: cwd(), profile: profileName(), link: cloudLink(cloudSessionId()), repo: await checkoutRepo(cwd()) });
   writeFileSync(marker, "");
 }
 
@@ -769,7 +957,7 @@ async function run(argv: string[]): Promise<void> {
   const cmd = a.positionals.length > 0 ? a.positionals[0] : "help";
   const asFlag = a.get("as");
   // Only commands that take part register the session; looking (who, tasks, show, wait) doesn't.
-  if (["status", "post", "claim", "note", "done", "fail", "unclaim", "cancel", "assign", "send", "inbox", "watch", "spawn", "say", "interrupt", "stop", "kill", "handoff", "relieve"].includes(cmd)) {
+  if (["status", "post", "claim", "note", "done", "fail", "unclaim", "cancel", "assign", "send", "inbox", "watch", "spawn", "say", "interrupt", "stop", "kill", "handoff", "relieve", "project"].includes(cmd)) {
     await registerSession(asFlag);
   }
   switch (cmd) {
@@ -890,6 +1078,10 @@ async function run(argv: string[]): Promise<void> {
       }
       return;
     }
+    case "project":
+    case "projects":
+      await projectCommand(a);
+      return;
     case "spawn": {
       const bodyFile = a.get("body-file");
       const prompt = bodyFile != null ? readFileSync(bodyFile) : rest(a, 1);
@@ -900,7 +1092,7 @@ async function run(argv: string[]): Promise<void> {
         }
         const cs = JSON.parse<CloudStart>(await call({
           op: "cloud-spawn", as: whoAmI(asFlag), text: prompt, task: a.getInt("task") ?? 0, model: a.get("model") ?? "",
-          profile: a.get("profile") ?? "any", repo: a.get("repo") ?? "", on: a.get("on") ?? "",
+          profile: a.get("profile") ?? "any", repo: a.get("repo") ?? "", on: a.get("on") ?? "", project: a.get("in") ?? "",
         }));
         console.log(`${cs.id} queued: ${cs.runner}/${cs.profile} starts a cloud session${cs.model !== "" ? ` on ${cs.model}` : ""} in ${cs.repo}; CLOUD lines on your watch say when it started and joined (crew cloud lists them)`);
         return;
@@ -913,9 +1105,9 @@ async function run(argv: string[]): Promise<void> {
         dir: a.get("dir") ?? "", mode: a.get("mode") ?? "", model: a.get("model") ?? "", title: a.get("title") ?? "",
         profile: a.get("profile") ?? "", force: a.flag("force"), effort: a.get("effort") ?? "",
         role: a.flag("coordinator") ? "coordinator" : "", tags: tagList(a.get("tags")), keep: a.flag("keep"),
-        task: a.getInt("task") ?? 0,
+        task: a.getInt("task") ?? 0, project: a.get("in") ?? "",
       }));
-      console.log(`${s.id} queued on ${s.runner} (mode ${s.mode}${(s.profile ?? "") !== "" ? `, profile ${s.profile ?? ""}` : ""}); it joins the crew as ${s.agent}. Its replies arrive on your watch as SESSION lines; crew log ${s.id} shows it all`);
+      console.log(`${s.id} queued on ${s.runner}${(s.project ?? "") !== "" ? ` for ${s.project ?? ""}` : ""} (mode ${s.mode}${(s.profile ?? "") !== "" ? `, profile ${s.profile ?? ""}` : ""}); it joins the crew as ${s.agent}. Its replies arrive on your watch as SESSION lines; crew log ${s.id} shows it all`);
       return;
     }
     case "started": {
@@ -929,7 +1121,7 @@ async function run(argv: string[]): Promise<void> {
       return;
     }
     case "cloud": {
-      const list = JSON.parse<CloudStart[]>(await call({ op: "cloud-starts", as: asFlag ?? "" }));
+      const list = JSON.parse<CloudStart[]>(await call({ op: "cloud-starts", as: asFlag ?? "", viewer: viewer(asFlag), project: a.get("in") ?? "" }));
       if (list.length === 0) console.log("no cloud sessions started by crew yet (crew spawn --cloud)");
       for (const c of list.slice(list.length > 20 ? list.length - 20 : 0)) {
         console.log(`${c.id} ${c.status} ${c.runner}/${c.profile}${c.model !== "" ? ` ${c.model}` : ""}${c.agent !== "" ? ` as ${c.agent}` : ""}${c.session !== "" ? ` ${sessionUrl(c.session)}` : ""}: ${c.title}  (by ${c.by}, ${ago(c.updated)})${c.error !== "" ? `  [${c.error}]` : ""}`);
@@ -1002,7 +1194,7 @@ async function run(argv: string[]): Promise<void> {
       return;
     }
     case "sessions": {
-      const ss = JSON.parse<Session[]>(await call({ op: "sessions", as: asFlag ?? "", all: a.flag("all") }));
+      const ss = JSON.parse<Session[]>(await call({ op: "sessions", as: asFlag ?? "", all: a.flag("all"), viewer: viewer(asFlag), project: a.get("in") ?? "" }));
       if (ss.length === 0) console.log("no sessions");
       for (const s of ss) console.log(sessionLine(s));
       return;
@@ -1150,6 +1342,23 @@ async function run(argv: string[]): Promise<void> {
     case "memory": {
       // crew memory [name] | crew memory set <name> <text>|--file f | crew memory append <name> <text>
       const sub = a.positionals.length > 1 ? a.positionals[1] : "coordinator";
+      if (sub === "move") {
+        if (a.positionals.length < 4) {
+          throw new UsageError("crew memory move <from> <to>  (e.g. velt/elmhood elmhood/crew)");
+        }
+        const m = JSON.parse<Memory>(await call({ op: "memory-move", as: whoAmI(asFlag), title: a.positionals[2], to: a.positionals[3] }));
+        console.log(`memory ${a.positionals[2]} is ${(m.project ?? "") !== "" ? m.project ?? "" : "shared"}/${m.name} now`);
+        return;
+      }
+      if (sub === "copy") {
+        const from = a.positionals.length > 3 ? a.positionals[2].indexOf("/") : -1;
+        if (from <= 0) {
+          throw new UsageError("crew memory copy <project>/<name> <project>  (e.g. velt/crew sigx)");
+        }
+        const m = JSON.parse<Memory>(await call({ op: "memory-copy", as: whoAmI(asFlag), from: a.positionals[2].slice(0, from), title: a.positionals[2].slice(from + 1), to: a.positionals[3] }));
+        console.log(`${m.project ?? ""}/${m.name} is a copy of ${a.positionals[2]} now`);
+        return;
+      }
       if (sub === "set" || sub === "append") {
         if (a.positionals.length < 3) {
           throw new UsageError(`crew memory ${sub} <name> <text>  (or --file <f>)`);
@@ -1164,49 +1373,59 @@ async function run(argv: string[]): Promise<void> {
         console.log(m.text === "" ? `memory ${name} removed` : `memory ${name}: ${m.text.split("\n").length} line(s), ${m.text.length} characters`);
         return;
       }
-      const m = JSON.parse<Memory>(await call({ op: "memory", as: asFlag ?? "", title: sub }));
+      const m = JSON.parse<Memory>(await call({ op: "memory", as: asFlag ?? "", title: sub, viewer: viewer(asFlag) }));
       if (m.text === "") {
         console.log(`memory ${sub} is empty (crew memory append ${sub} "<line>")`);
         return;
       }
-      console.log(`# memory ${m.name}  (changed ${stamp(m.updated)} by ${m.by})\n`);
+      console.log(`# memory ${(m.project ?? "") !== "" ? `${m.project ?? ""}/` : ""}${m.name}  (changed ${stamp(m.updated)} by ${m.by})\n`);
       console.log(m.text);
       return;
     }
     case "memories": {
-      const ms = JSON.parse<Memory[]>(await call({ op: "memories", as: asFlag ?? "" }));
+      const ms = JSON.parse<Memory[]>(await call({ op: "memories", as: asFlag ?? "", viewer: viewer(asFlag), project: a.get("in") ?? "" }));
       if (ms.length === 0) console.log(`no memories yet (crew memory append coordinator "<line>")`);
       for (const m of ms) {
-        console.log(`${m.name}  ${m.text.split("\n").length} line(s), ${m.text.length} chars  changed ${stamp(m.updated)} by ${m.by}`);
+        console.log(`${(m.project ?? "") !== "" ? `${m.project ?? ""}/` : ""}${m.name}  ${m.text.split("\n").length} line(s), ${m.text.length} chars  changed ${stamp(m.updated)} by ${m.by}`);
       }
       return;
     }
     case "coordinator": {
       if (a.positionals.length > 2 && a.positionals[1] === "keep") {
         const on = a.positionals[2] === "on";
-        await call({ op: "coordinator-keep", as: whoAmI(asFlag), keep: on });
+        await call({ op: "coordinator-keep", as: whoAmI(asFlag), keep: on, project: a.get("in") ?? "" });
         console.log(on ? "the hub keeps a coordinator running: it resumes or restarts it after a reboot or crash" : "the hub no longer brings the coordinator back by itself");
         return;
       }
-      const ss = JSON.parse<Session[]>(await call({ op: "sessions", as: asFlag ?? "" }));
+      if (a.positionals.length > 2 && a.positionals[1] === "set") {
+        const s = JSON.parse<Session>(await call({ op: "coordinator-set", as: whoAmI(asFlag), session: a.positionals[2] }));
+        console.log(`${s.id} (${s.agent}) is the coordinator${(s.project ?? "") !== "" ? ` of ${s.project ?? ""}` : ""}`);
+        return;
+      }
+      const ss = JSON.parse<Session[]>(await call({ op: "sessions", as: asFlag ?? "", viewer: viewer(asFlag), project: a.get("in") ?? "" }));
       const c = ss.filter((x) => (x.role ?? "") === "coordinator" && x.status !== "stopping");
+      // Looking at several projects: each one's.
+      if (c.some((x) => (x.project ?? "") !== (c[0].project ?? ""))) {
+        for (const x of c) console.log(`${x.project ?? ""}: ${sessionLine(x)}`);
+        return;
+      }
       console.log(c.length > 0 ? `coordinator: ${sessionLine(c[c.length - 1])}` : "no coordinator running (crew spawn --coordinator ..., or Start coordinator on the dashboard)");
       return;
     }
     case "prs": {
       if (a.flag("sync")) {
-        await call({ op: "prs-sync", as: asFlag ?? "" });
+        await call({ op: "prs-sync", as: asFlag ?? "", viewer: viewer(asFlag), project: a.get("in") ?? "" });
         console.log("asked the hub to read the open PRs from GitHub (a few seconds)...");
         const before = Date.now() as i64;
         for (let i = 0; i < 30; i++) {
           await delay(1000);
-          const r = JSON.parse<PrList>(await call({ op: "prs", as: asFlag ?? "" }));
+          const r = JSON.parse<PrList>(await call({ op: "prs", as: asFlag ?? "", viewer: viewer(asFlag), project: a.get("in") ?? "" }));
           if (r.syncedAt >= before || (r.note !== "" && i > 3)) {
             break;
           }
         }
       }
-      const r = JSON.parse<PrList>(await call({ op: "prs", as: asFlag ?? "", due: a.flag("due") }));
+      const r = JSON.parse<PrList>(await call({ op: "prs", as: asFlag ?? "", due: a.flag("due"), viewer: viewer(asFlag), project: a.get("in") ?? "" }));
       const now = Date.now() as i64;
       const synced = r.syncedAt > 0 ? `read from GitHub ${ago(r.syncedAt)}` : "not read from GitHub yet";
       console.log(`${r.repo !== "" ? r.repo : "(no repository: crew hub --repo owner/name)"}: ${r.prs.length} ${a.flag("due") ? "due" : "open"}; ${synced}${r.note !== "" ? ` (${r.note})` : ""}`);
@@ -1227,7 +1446,7 @@ async function run(argv: string[]): Promise<void> {
       if (sub === "mark" && text.trim() === "") {
         throw new UsageError(`crew pr mark ${n} "<who/what has it>"`);
       }
-      await call({ op: "pr-mark", as: whoAmI(asFlag), id: n as i64, text });
+      await call({ op: "pr-mark", as: whoAmI(asFlag), id: n as i64, text, project: a.get("in") ?? "" });
       console.log(sub === "mark" ? `#${n} marked: ${text}` : `#${n} unmarked`);
       return;
     }
@@ -1468,7 +1687,7 @@ async function run(argv: string[]): Promise<void> {
       const name = a.positionals.length > 1 ? a.positionals[1] : (asFlag ?? defaultName());
       const tags = a.get("tags") != null ? tagList(a.get("tags")) : tagsSetting();
       const ag = JSON.parse<Agent>(
-        await call({ op: "join", as: name, host: hostname(), os: platform(), tags, dir: cwd(), profile: profileName(), link: cloudLink(cloudSessionId()) }),
+        await call({ op: "join", as: name, host: hostname(), os: platform(), tags, dir: cwd(), profile: profileName(), link: cloudLink(cloudSessionId()), repo: await checkoutRepo(cwd()) }),
       );
       rememberName(name);
       // A new name starts its inbox from now, not from the beginning of history. A name that
@@ -1491,7 +1710,8 @@ async function run(argv: string[]): Promise<void> {
       return;
     }
     case "who": {
-      const agents = JSON.parse<Agent[]>(await call({ op: "who", as: asFlag ?? "" }));
+      const agents = JSON.parse<Agent[]>(await call({ op: "who", as: asFlag ?? "", viewer: viewer(asFlag), project: a.get("in") ?? "" }));
+      const mixed = agents.some((x) => (x.project ?? "") !== (agents[0].project ?? ""));
       if (agents.length === 0) console.log("nobody yet");
       // Not seen for an hour: most likely gone without a goodbye (a cloud container that was
       // dropped, a closed laptop); --all lists them too.
@@ -1509,7 +1729,8 @@ async function run(argv: string[]): Promise<void> {
         // Its watch long-polled once but not lately: the session is there but hears nothing.
         const lw = ag.lastWatch ?? 0;
         const deaf = lw > 0 && (Date.now() as i64) - lw > 90000 ? `  (watch stopped ${ago(lw)})` : "";
-        console.log(`${ag.name}  ${where}${prof !== "" ? `/${prof}` : ""}${tags}  ${st}  seen ${ago(ag.lastSeen)}${deaf}  ${ag.dir}`);
+        const of = mixed ? `${(ag.project ?? "") !== "" ? ag.project ?? "" : "(no project)"}  ` : "";
+        console.log(`${of}${ag.name}  ${where}${prof !== "" ? `/${prof}` : ""}${tags}  ${st}  seen ${ago(ag.lastSeen)}${deaf}  ${ag.dir}`);
       }
       if (hidden > 0) {
         console.log(`(${hidden} more not seen for an hour: crew who --all)`);
@@ -1526,14 +1747,14 @@ async function run(argv: string[]): Promise<void> {
       const t = JSON.parse<Task>(
         await call({
           op: "post", as: whoAmI(asFlag), title, body,
-          to: a.get("to") ?? "", os: a.get("os") ?? "", tags: tagList(a.get("tags")), model: a.get("model") ?? "",
+          to: a.get("to") ?? "", os: a.get("os") ?? "", tags: tagList(a.get("tags")), model: a.get("model") ?? "", project: a.get("in") ?? "",
         }),
       );
       console.log(`posted #${t.id}: ${t.title}`);
       return;
     }
     case "tasks": {
-      const ts = JSON.parse<Task[]>(await call({ op: "tasks", as: asFlag ?? "", all: a.flag("all") }));
+      const ts = JSON.parse<Task[]>(await call({ op: "tasks", as: asFlag ?? "", all: a.flag("all"), viewer: viewer(asFlag), project: a.get("in") ?? "" }));
       if (ts.length === 0) console.log("no tasks");
       for (const t of ts) console.log(taskLine(t));
       return;
@@ -1587,9 +1808,9 @@ async function run(argv: string[]): Promise<void> {
       }
     }
     case "send": {
-      if (a.positionals.length < 3) throw new UsageError("crew send <name|tag:<tag>|machine:<runner>|all> <text> [--wake]");
-      await call({ op: "send", as: whoAmI(asFlag), to: a.positionals[1], text: rest(a, 2), wake: a.flag("wake") });
-      console.log("sent");
+      if (a.positionals.length < 3) throw new UsageError("crew send <name|tag:<tag>|machine:<runner>|all|<project>:coordinator> <text> [--wake]");
+      const r = JSON.parse<{ asked?: i64 }>(await call({ op: "send", as: whoAmI(asFlag), to: a.positionals[1], text: rest(a, 2), wake: a.flag("wake"), project: a.get("in") ?? "" }));
+      console.log((r.asked ?? 0) > 0 ? `not sent yet: messages between these projects wait for the operator's yes (q${r.asked ?? 0}); the answer arrives on your watch` : "sent");
       return;
     }
     case "inbox": {

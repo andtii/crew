@@ -6,7 +6,8 @@ import { countCost, countTurn, countStarted, countHandoff } from "./stats";
 import { modelFor, modelOutUntil, familyOf, scopedFamily, modelLabel, plainModel, windowName } from "./models";
 import { cloudBrief, sessionUrl } from "./cloudstart";
 import { ImageIn, checkImages, validEffort, effortsText } from "./claude";
-import { CloudStart, Store, Runner, Session, Command, Line, CrewError, OPERATOR, COORDINATOR, UsagePolicy, ProfileInfo, UsageWindow, Task, Agent, LoginRecord, Memory } from "./store";
+import { shareRefusal, useGrant, askShare, askBack } from "./shares";
+import { CloudStart, Store, Runner, Session, Command, Line, CrewError, OPERATOR, COORDINATOR, UsagePolicy, ProfileInfo, UsageWindow, Task, Agent, LoginRecord, Memory, CoordinatorSetup } from "./store";
 
 // Claude Code's permission modes a session can run in. bypassPermissions (the default) only on
 // a runner that allows it: every runner does unless started with --no-bypass.
@@ -32,6 +33,29 @@ export function ended(s: Session): bool {
 
 export function runner(st: Store, name: string): Runner | null {
   return st.runners.find((r) => r.name === name) ?? null;
+}
+
+// Takes a machine that is gone off the list (an old name, a computer that left). It comes back by
+// itself when its runner starts again. The shares projects kept there go with it.
+export function forgetRunner(st: Store, name: string, now: i64): string {
+  const r = runner(st, name);
+  if (r == null) {
+    throw new CrewError(404, `no runner ${name} (crew runners lists them)`);
+  }
+  if (now - r.lastSeen < RUNNER_LIVE_MS) {
+    throw new CrewError(409, `${name} is running: stop its runner first (it would be back in a moment)`);
+  }
+  if (st.sessions.some((s) => s.runner === name && !ended(s))) {
+    throw new CrewError(409, `${name} still has sessions that didn't end: stop or remove them first`);
+  }
+  st.runners = st.runners.filter((x) => x.name !== name);
+  for (const p of st.projects()) {
+    if ((p.shares ?? []).some((s) => s.runner === name)) {
+      p.shares = (p.shares ?? []).filter((s) => s.runner !== name);
+    }
+  }
+  st.dirty = true;
+  return name;
 }
 
 export function session(st: Store, id: string): Session {
@@ -76,7 +100,7 @@ function queue(st: Store, s: Session, kind: string, text: string, resume: string
     n, runner: s.runner, session: s.id, kind, text, dir: ownCopy(folderFor(s.dir, s.os)), mode: s.mode, model: s.model,
     effort: kind === "start" ? crewEffort(st, s.effort ?? "") : "",
     resume, profile: s.profile ?? "", agent: s.agent, by: s.by, images, tags,
-    system: kind === "start" ? systemFor(st, s.role ?? "") : "",
+    system: kind === "start" ? systemFor(st, s.role ?? "", s.project ?? "") : "",
   });
 }
 
@@ -457,7 +481,7 @@ export function setSessionEffort(st: Store, who: string, id: string, effort: str
 // `crew effort default <level|none>`: the operator, the coordinator or a maintainer.
 export function setDefaultEffort(st: Store, who: string, effort: string, now: i64): string {
   const a = st.agent(who);
-  if (who !== OPERATOR && who !== st.lead() && !(a != null && a.tags.includes("maintainer"))) {
+  if (who !== OPERATOR && !st.isLead(who) && !(a != null && a.tags.includes("maintainer"))) {
     throw new CrewError(403, "only the operator, the coordinator or a maintainer sets the crew's default effort");
   }
   const e = effort === "none" || effort === "default" ? "" : effort.trim();
@@ -470,14 +494,16 @@ export function setDefaultEffort(st: Store, who: string, effort: string, now: i6
 }
 
 // The model to run when none was asked for: the crew's default (crew#48 B10).
-export function crewModel(st: Store, asked: string): string {
-  return asked !== "" ? asked : ownCopy(st.s.defaultModel ?? "");
+// A project's own default comes first.
+export function crewModel(st: Store, asked: string, project: string = ""): string {
+  const own = st.project(project)?.model ?? "";
+  return asked !== "" ? asked : ownCopy(own !== "" ? own : (st.s.defaultModel ?? ""));
 }
 
 // `crew model default <model|none>`: the operator, the coordinator or a maintainer.
 export function setDefaultModel(st: Store, who: string, model: string, now: i64): string {
   const a = st.agent(who);
-  if (who !== OPERATOR && who !== st.lead() && !(a != null && a.tags.includes("maintainer"))) {
+  if (who !== OPERATOR && !st.isLead(who) && !(a != null && a.tags.includes("maintainer"))) {
     throw new CrewError(403, "only the operator, the coordinator or a maintainer sets the crew's default model");
   }
   const m = model === "none" || model === "default" ? "" : model.trim();
@@ -493,17 +519,18 @@ export function ownerManagesUsage(st: Store): bool {
   return st.s.usagePolicy?.owner ?? false;
 }
 
-// Whether crew may use profile `name` (crew usage policy --profiles).
-export function allowedProfile(st: Store, name: string): bool {
+// Whether crew may use profile `name` (crew usage policy --profiles), and the project may.
+export function allowedProfile(st: Store, name: string, project: string = ""): bool {
   const only = st.s.usagePolicy?.profiles ?? [];
-  return only.length === 0 || only.includes(name);
+  const own = st.project(project)?.profiles ?? [];
+  return (only.length === 0 || only.includes(name)) && (own.length === 0 || own.includes(name));
 }
 
 // `crew usage policy [--owner on|off] [--profiles a,b|all]`: who may change it is the operator,
 // the coordinator, or a maintainer.
 export function setUsagePolicy(st: Store, who: string, owner: string, profiles: string, now: i64): UsagePolicy {
   const a = st.agent(who);
-  if (who !== OPERATOR && who !== st.lead() && !(a != null && a.tags.includes("maintainer"))) {
+  if (who !== OPERATOR && !st.isLead(who) && !(a != null && a.tags.includes("maintainer"))) {
     throw new CrewError(403, "only the operator, the coordinator or a maintainer sets the usage policy");
   }
   const p: UsagePolicy = { owner: st.s.usagePolicy?.owner ?? false, profiles: st.s.usagePolicy?.profiles ?? [] };
@@ -681,14 +708,24 @@ function load(p: ProfileRow, rows: ProfileRow[]): f64 {
 // For `--profile any`: the ready profile with the most usage left (and fewest sessions), on the
 // runners that --on and --os allow. A full machine is skipped unless `force`, and even then one
 // with room comes first; a profile that is limited or logged out is never picked.
-// `roomy`: only a profile below NEARLY_FULL (throws when there is none).
-export function pickAny(st: Store, on: string | null, os: string | null, now: i64, avoid: string = "", force: bool = false, roomy: bool = false): ProfileRow {
+// `roomy`: only a profile below NEARLY_FULL (throws when there is none). `project`: only the
+// subscriptions it may use, and with `shares` a machine where its share leaves room comes first.
+export function pickAny(st: Store, on: string | null, os: string | null, now: i64, avoid: string = "", force: bool = false, roomy: bool = false, project: string = "", shares: bool = false): ProfileRow {
   const all = profileRows(st, now);
-  const rows = all.filter((p) => (on == null || p.runner === on) && (os == null || p.os === os) && `${p.runner}/${p.name}` !== avoid && allowedProfile(st, p.name));
+  const rows = all.filter((p) => (on == null || p.runner === on) && (os == null || p.os === os) && `${p.runner}/${p.name}` !== avoid && allowedProfile(st, p.name, project));
   // Ready, on a machine with room (or not known to be full); with force, full ones too.
   let ready = rows.filter((p) => p.state === "ready" && p.room !== 0);
   if (ready.length === 0 && force) {
     ready = rows.filter((p) => p.state === "ready");
+  }
+  if (shares) {
+    const within = ready.filter((p) => {
+      const r = runner(st, p.runner);
+      return r != null && shareRefusal(st, project, r, p.room, now) === "";
+    });
+    if (within.length > 0) {
+      ready = within;
+    }
   }
   // A profile at 90% or more counts as ready, but a session started there hits the limit soon:
   // only when nothing else is ready.
@@ -731,19 +768,34 @@ function pickRunner(st: Store, on: string | null, os: string | null, now: i64, p
   return live[0];
 }
 
-// The live coordinator, if there is one: the newest that isn't on its way out (after a handover
-// the old one is still stopping while its successor starts).
-export function coordinatorOf(st: Store): Session | null {
+// The project's live coordinator, if there is one: the newest that isn't on its way out (after a
+// handover the old one is still stopping while its successor starts).
+export function coordinatorOf(st: Store, project: string = ""): Session | null {
   let out: Session | null = null;
   for (const x of st.sessions) {
-    if ((x.role ?? "") === "coordinator" && !ended(x) && x.status !== "stopping") {
+    if ((x.role ?? "") === "coordinator" && (x.project ?? "") === project && !ended(x) && x.status !== "stopping") {
       out = x;
     }
   }
   return out;
 }
 
-export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64, asked: string = "", force: bool = false, role: string = "", tags: string[] = [], replacing: string = "", keep: bool = false, effort: string = ""): Session {
+// How the project's last coordinator was started ("" = a hub without projects).
+export function setupOf(st: Store, project: string): CoordinatorSetup | null {
+  return (project === "" ? st.s.coordinator : st.project(project)?.coordinator) ?? null;
+}
+
+export function saveSetup(st: Store, project: string, setup: CoordinatorSetup): void {
+  const p = project === "" ? null : st.project(project);
+  if (p != null) {
+    p.coordinator = setup;
+  } else {
+    st.s.coordinator = setup;
+  }
+}
+
+// `project`: the one it works in (Store.pickProject says which; "" = none).
+export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64, asked: string = "", force: bool = false, role: string = "", tags: string[] = [], replacing: string = "", keep: bool = false, effort: string = "", project: string = ""): Session {
   if (effort !== "" && !validEffort(effort)) {
     throw new CrewError(400, `unknown effort ${effort} (${effortsText()})`);
   }
@@ -751,22 +803,37 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
     throw new CrewError(400, `unknown role ${role} (coordinator)`);
   }
   // One coordinator at a time; the one handing over makes room for its successor.
-  const cur = role === "coordinator" ? coordinatorOf(st) : null;
+  const cur = role === "coordinator" ? coordinatorOf(st, project) : null;
   if (cur != null && cur.id !== replacing) {
-    throw new CrewError(409, `${cur.id} (${cur.agent}) is the coordinator: stop it or hand it over first`);
+    throw new CrewError(409, `${cur.id} (${cur.agent}) is the coordinator${project !== "" ? ` of ${st.projectName(project)}` : ""}: stop it or hand it over first`);
   }
+  const own = st.project(project);
+  if (own != null && (own.archived ?? 0) > 0) {
+    throw new CrewError(409, `${own.name} is archived: bring it back first (crew project set ${own.id} --archive off)`);
+  }
+  // A project always gets its coordinator, and a successor takes the place of the one before it.
+  const shares = role === "" && replacing === "" && !(force && by === OPERATOR);
   let profile = asked;
   let target = on;
-  if (asked === "any") {
-    const pick = pickAny(st, on, os, now, "", force);
+  // A project with its own list of subscriptions doesn't run on whatever the runner's default is.
+  if (asked === "any" || (asked === "" && (own?.profiles ?? []).length > 0)) {
+    const pick = pickAny(st, on, os, now, "", force, false, project, shares);
     profile = pick.name;
     target = pick.runner;
   }
   const r = pickRunner(st, target, os, now, profile);
+  if (shares && roomOf(r, now) !== 0) {
+    const why = shareRefusal(st, project, r, roomOf(r, now), now);
+    if (why !== "") {
+      const asks = by === OPERATOR ? "start it anyway with --force, or change the shares in the project's settings" : `the operator was asked whether you may start one more (q${askShare(st, by, project, r.name, why, now).id}): start it again when the answer is yes`;
+      throw new CrewError(409, `${why}; ${asks}`);
+    }
+  }
   if (!force && roomOf(r, now) === 0) {
+    const back = project !== "" ? askBack(st, project, r.name, now) : "";
     const m = r.machine;
     const mem = m != null && m.memTotal > 0 ? `, ${Math.round(((m.memTotal - m.memAvail) as f64) * 100.0 / (m.memTotal as f64))}% memory used` : "";
-    throw new CrewError(409, `${r.name} has no room for another session (${m != null ? m.sessions : 0} running${mem}); crew machines shows the others, or --force`);
+    throw new CrewError(409, `${r.name} has no room for another session (${m != null ? m.sessions : 0} running${mem}); crew machines shows the others, or --force${back !== "" ? `. ${back}` : ""}`);
   }
   // "" runs under the runner's default profile; it says which that is when the session starts.
   const offered = r.profiles ?? [];
@@ -774,6 +841,9 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
     throw new CrewError(404, `runner ${r.name} has no profile ${profile} (it has ${offered.length > 0 ? offered.join(", ") : "only its default"})`);
   }
   const pi = profile !== "" ? infoOf(r, profile) : null;
+  if (profile !== "" && allowedProfile(st, profile) && !allowedProfile(st, profile, project) && !force) {
+    throw new CrewError(409, `${st.projectName(project)}'s sessions run on ${(own?.profiles ?? []).join(", ")}, not on ${profile} (its settings on the dashboard, or crew project set ${project} --profiles ...); --force to start it anyway`);
+  }
   if (profile !== "" && !allowedProfile(st, profile) && !force) {
     throw new CrewError(409, `profile ${profile} is not one crew may use (crew usage policy: ${policyText(st.s.usagePolicy ?? {})}); --force to start it anyway`);
   }
@@ -785,8 +855,10 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
     throw new CrewError(409, `profile ${profile} on ${r.name} is at its usage limit until ${untilText(pi.limitedUntil)} (${pi.limit}); crew profiles lists others, use --profile any, or --force if it was reset (crew profile clear ${profile} takes the mark off)`);
   }
   // No mode asked: bypassPermissions where the runner allows it (a headless session has nobody to
-  // approve a tool, so anything stricter stalls on its first command), else auto.
-  const m = mode === "" ? (r.bypass ? "bypassPermissions" : "auto") : mode;
+  // approve a tool, so anything stricter stalls on its first command), else auto. A project can
+  // have its own.
+  const usual = own?.mode ?? "";
+  const m = mode !== "" ? mode : usual !== "" && (usual !== "bypassPermissions" || r.bypass) ? ownCopy(usual) : r.bypass ? "bypassPermissions" : "auto";
   if (!modes().includes(m)) {
     throw new CrewError(400, `unknown mode ${m} (${modes().join(", ")})`);
   }
@@ -794,7 +866,7 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
     throw new CrewError(403, `runner ${r.name} doesn't allow bypassPermissions (it was started with --no-bypass)`);
   }
   // No model asked: the crew's default (crew model default), else the subscription's.
-  model = crewModel(st, model);
+  model = crewModel(st, model, project);
   const runs = modelFor(pi, model, now);
   const n = st.s.nextSession ?? 1;
   st.s.nextSession = n + 1;
@@ -814,21 +886,27 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
   if (role !== "") {
     s.role = role;
   }
+  if (project !== "") {
+    s.project = ownCopy(project);
+  }
   // A coordinator hears GitHub and the PR ledger's reminders unless told otherwise.
   const joinTags = role === "coordinator" && tags.length === 0 ? ["maintainer", "github"] : tags;
   if (joinTags.length > 0) {
     s.tags = joinTags;
   }
   if (role === "coordinator" && replacing === "") {
-    st.s.coordinator = { runner: r.name, dir: ownCopy(dir), profile: asked, prompt: ownCopy(prompt), tags: joinTags, keep, model: ownCopy(model) };
+    saveSetup(st, project, { runner: r.name, dir: ownCopy(dir), profile: asked, prompt: ownCopy(prompt), tags: joinTags, keep, model: ownCopy(model) });
   }
   if (prompt.trim() !== "") {
     addLine(s, now, "user", prompt);
   }
   st.sessions.push(s);
+  if (shares) {
+    useGrant(st, project, r.name, now);
+  }
   countStarted(st, now);
   queue(st, s, "start", prompt, "");
-  st.emit(now, "session.new", by, null, 0, `${id} on ${r.name}${dir !== "" ? ` in ${dir}` : ""}: ${s.title}`);
+  st.emit(now, "session.new", by, null, 0, `${id} on ${r.name}${dir !== "" ? ` in ${dir}` : ""}: ${s.title}`, project);
   prune(st);
   return s;
 }
@@ -836,11 +914,15 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
 // Who may message, interrupt, stop or relieve a session: whoever started it, the session itself,
 // the operator, the coordinator, and the crew's trusted members (tagged trusted, or maintainer:
 // your own machines' sessions). A cloud session or other member controls only what it started.
+// All of them only in their own project: what a session is told stays in it.
 export function mayControlSession(st: Store, s: Session, who: string): bool {
   if (who === s.by || who === OPERATOR || who === s.agent) {
     return true;
   }
-  const c = coordinatorOf(st);
+  if (st.projectOf(who) !== (s.project ?? "")) {
+    return false;
+  }
+  const c = coordinatorOf(st, s.project ?? "");
   if (c != null && c.agent === who) {
     return true;
   }
@@ -850,6 +932,9 @@ export function mayControlSession(st: Store, s: Session, who: string): bool {
 
 function mayControl(st: Store, s: Session, who: string): void {
   if (!mayControlSession(st, s, who)) {
+    if (st.projectOf(who) !== (s.project ?? "")) {
+      throw new CrewError(403, `${s.id} works in ${st.projectName(s.project ?? "")}, you in ${st.projectName(st.projectOf(who))}: only its own project, whoever started it and the operator control it`);
+    }
     throw new CrewError(403, `only ${s.by} (who started it), the coordinator, a maintainer or the operator controls ${s.id}`);
   }
 }
@@ -883,14 +968,13 @@ export function stallCheck(st: Store, now: i64, limitMs: i64): i64 {
 // answer to its question or a message to it (not a broadcast) after event `since` gives it one,
 // as crew say does (crew#48). Returns how many were woken.
 export function wakeIdle(st: Store, since: i64, now: i64): i64 {
-  const lead = coordinatorOf(st);
   const due: string[] = [];
   const texts: string[] = [];
   for (const e of st.s.events) {
     if (e.seq <= since || (e.kind !== "answer" && e.kind !== "msg") || e.to == null || (e.quiet ?? false)) {
       continue;
     }
-    const to = e.to === COORDINATOR ? (lead != null ? lead.agent : "") : (e.to ?? "");
+    const to = e.to === COORDINATOR ? (coordinatorOf(st, e.project ?? "")?.agent ?? "") : (e.to ?? "");
     const s = st.sessions.find((x) => x.agent === to && x.status === "idle") ?? null;
     if (s == null || e.from === to) {
       continue;
@@ -931,8 +1015,8 @@ export function say(st: Store, who: string, id: string, text: string, now: i64, 
     }
     const why = s.exit;
     s.relievedAt = 0;
-    if (s.model === "" && (st.s.defaultModel ?? "") !== "") {
-      s.model = crewModel(st, "");
+    if (s.model === "" && crewModel(st, "", s.project ?? "") !== "") {
+      s.model = crewModel(st, "", s.project ?? "");
       addLine(s, now, "system", `resumes on ${modelLabel(s.model)}, the crew's default`);
     }
     s.status = "queued";
@@ -1067,7 +1151,7 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
     if (on == null && os == null && me != null) {
       const own = profileRows(st, now).find((p) => p.runner === me.runner && p.name === (me.profile ?? "")) ?? null;
       // (When the owner manages usage, running low is no reason to leave it either.)
-      if (own != null && own.state === "ready" && (own.used < LOW_USAGE || ownerManagesUsage(st)) && allowedProfile(st, own.name) && (!keep || own.room !== 0)) {
+      if (own != null && own.state === "ready" && (own.used < LOW_USAGE || ownerManagesUsage(st)) && allowedProfile(st, own.name, st.projectOf(who)) && (!keep || own.room !== 0)) {
         pick = own;
       }
     }
@@ -1088,13 +1172,13 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
     for (const t of tries) {
       if (pick != null) break;
       try {
-        pick = pickAny(st, t.on, t.os, now, t.avoid, !keep, t.roomy);
+        pick = pickAny(st, t.on, t.os, now, t.avoid, !keep, t.roomy, st.projectOf(who));
       } catch (e) {
         // the next
       }
     }
     if (pick == null) {
-      pick = pickAny(st, on, os, now, avoid, !keep);
+      pick = pickAny(st, on, os, now, avoid, !keep, false, st.projectOf(who));
     }
     profile = pick.name;
     target = pick.runner;
@@ -1125,7 +1209,7 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
   const inherited = dir !== "" ? dir : (me != null && !moved ? plausibleDir(me.dir) : "");
   const next = spawnSession(st, by, target, os, inherited, `${header}${brief}`,
     mode !== "" ? mode : (me != null ? me.mode : ""), model !== "" ? model : (me != null ? me.model : ""), role, now, profile,
-    !keep, me != null ? (me.role ?? "") : "", me != null ? (me.tags ?? []) : [], me != null ? me.id : "", false, me != null ? (me.effort ?? "") : "");
+    !keep, me != null ? (me.role ?? "") : "", me != null ? (me.tags ?? []) : [], me != null ? me.id : "", false, me != null ? (me.effort ?? "") : "", st.projectOf(who));
   next.continues = me != null ? me.id : who;
   for (const x of mine) {
     x.by = next.agent;
@@ -1317,7 +1401,7 @@ export function summary(s: Session): Session {
     id: s.id, runner: s.runner, os: s.os, dir: s.dir, by: s.by, title: s.title, mode: s.mode,
     model: s.model, profile: s.profile, agent: s.agent, status: s.status, claudeId: s.claudeId, cost: s.cost,
     turns: s.turns, steps: s.steps ?? 0, context: s.context ?? 0, tokensOut: s.tokensOut ?? 0, tokensSpent: s.tokensSpent ?? 0, runModel: s.runModel ?? "", wantModel: s.wantModel ?? "", exit: s.exit, created: s.created, updated: s.updated, lines: [], nextLine: s.nextLine,
-    continues: s.continues ?? "", relievedAt: s.relievedAt ?? 0, role: s.role ?? "", tags: s.tags ?? [], effort: s.effort ?? "",
+    continues: s.continues ?? "", relievedAt: s.relievedAt ?? 0, role: s.role ?? "", tags: s.tags ?? [], effort: s.effort ?? "", project: s.project ?? "",
   };
 }
 
@@ -1343,7 +1427,7 @@ function prune(st: Store): void {
 export function whoList(st: Store): Agent[] {
   const out: Agent[] = [];
   for (const a of st.s.agents) {
-    const c: Agent = { name: a.name, host: a.host, os: a.os, tags: a.tags.clone(), dir: a.dir, status: a.status, lastSeen: a.lastSeen, profile: a.profile ?? "", link: a.link ?? "", lastWatch: a.lastWatch ?? 0 };
+    const c: Agent = { name: a.name, host: a.host, os: a.os, tags: a.tags.clone(), dir: a.dir, status: a.status, lastSeen: a.lastSeen, profile: a.profile ?? "", link: a.link ?? "", lastWatch: a.lastWatch ?? 0, project: st.projectOf(a.name) };
     const s = st.sessions.find((x) => x.agent === a.name && !ended(x));
     if (s != null) {
       if (c.status === "") {
@@ -1454,8 +1538,86 @@ export function loginReport(st: Store, runnerName: string, id: string, status: s
 
 const MEMORY_MAX: i64 = 32768;
 
-export function getMemory(st: Store, name: string): Memory | null {
-  return (st.s.memories ?? []).find((m) => m.name === name) ?? null;
+// `project` "" = shared by every project (or a hub without projects).
+export function getMemory(st: Store, name: string, project: string = ""): Memory | null {
+  return (st.s.memories ?? []).find((m) => m.name === name && (m.project ?? "") === project) ?? null;
+}
+
+export type MemoryRef = { project: string; name: string };
+
+// What `who` means by a memory's name: velt/crew is that project's, shared/owner the one for all;
+// a plain name is its own project's. "owner" is always the shared one.
+export function memoryRef(st: Store, who: string, title: string): MemoryRef {
+  const t = title.trim();
+  const cut = t.indexOf("/");
+  if (!st.hasProjects()) {
+    if (cut > 0) {
+      throw new CrewError(404, `no project ${t.slice(0, cut)}: this hub has none yet (crew project add <id>)`);
+    }
+    return { project: "", name: t };
+  }
+  if (cut > 0) {
+    const p = t.slice(0, cut);
+    if (p !== "shared" && st.project(p) == null) {
+      throw new CrewError(404, `no project ${p} (${st.projectIds()})`);
+    }
+    return { project: p === "shared" ? "" : p, name: t.slice(cut + 1) };
+  }
+  return { project: t === "owner" ? "" : st.projectOf(who), name: t };
+}
+
+// The memory `who` asks for; its project's, else the shared one of that name. Someone without a
+// project (an older crew reads without saying who it is) has to say whose.
+export function readMemory(st: Store, who: string, title: string): Memory | null {
+  const ref = memoryRef(st, who, title);
+  const m = getMemory(st, ref.name, ref.project) ?? (title.includes("/") ? null : getMemory(st, ref.name));
+  if (m == null && ref.project === "" && !title.includes("/")) {
+    const whose = (st.s.memories ?? []).filter((x) => x.name === ref.name).map((x) => `${x.project ?? ""}/${x.name}`);
+    if (whose.length > 0) {
+      throw new CrewError(400, `each project has its own ${ref.name} memory: ${whose.map((x) => `crew memory ${x}`).join(", ")}`);
+    }
+  }
+  return m;
+}
+
+// Writing needs the memory's project; the shared ones, and another project's, a person.
+function mayWrite(st: Store, who: string, ref: MemoryRef): void {
+  if (!st.hasProjects() || st.manages(who)) {
+    return;
+  }
+  const own = st.projectOf(who);
+  if (ref.project === "") {
+    throw new CrewError(403, own === "" ? `you are in no project yet, so you have no ${ref.name} memory: crew project use <id> (${st.projectIds()})` : `${ref.name} is shared by every project: the operator changes it`);
+  }
+  if (ref.project !== own) {
+    throw new CrewError(403, `${ref.project}/${ref.name} is ${st.projectName(ref.project)}'s; you work in ${st.projectName(own)} (crew memory append ${ref.name} "..." writes your own)`);
+  }
+}
+
+// Moves a memory to another project or name (crew memory move elmhood-notes elmhood/crew).
+export function moveMemory(st: Store, who: string, from: string, to: string, now: i64): Memory {
+  const a = memoryRef(st, who, from);
+  const b = memoryRef(st, who, to);
+  const n = memoryName(b.name);
+  if (!st.manages(who)) {
+    mayWrite(st, who, a);
+    mayWrite(st, who, b);
+  }
+  if ((a.name === "delegate" || n === "delegate") && who !== OPERATOR) {
+    throw new CrewError(403, "only the operator (the dashboard) sets the delegate memory: what the coordinator may answer for the owner");
+  }
+  const m = getMemory(st, a.name, a.project);
+  if (m == null) {
+    throw new CrewError(404, `no memory ${from} (crew memories --in all lists them)`);
+  }
+  if (getMemory(st, n, b.project) != null) {
+    throw new CrewError(409, `there is a memory ${to} already: put them together by hand (crew memory set ${to} --file ...), then remove ${from}`);
+  }
+  m.name = ownCopy(n);
+  m.project = ownCopy(b.project);
+  m.updated = now;
+  m.by = ownCopy(who);
+  return m;
 }
 
 function nameChar(c: i64, first: bool): bool {
@@ -1477,24 +1639,29 @@ function memoryName(name: string): string {
 
 // Replaces (or, with `append`, adds a line to) a memory; "" text with replace removes it.
 export function setMemory(st: Store, who: string, name: string, text: string, append: bool, now: i64): Memory | null {
-  const n = memoryName(name);
+  const ref = memoryRef(st, who, name);
+  const n = memoryName(ref.name);
   // What the coordinator may decide for the owner is the owner's to say, from the dashboard: a
   // session must not widen its own authority (crew#48).
   if (n === "delegate" && who !== OPERATOR) {
     throw new CrewError(403, "only the operator (the dashboard) sets the delegate memory: what the coordinator may answer for the owner");
   }
+  mayWrite(st, who, ref);
   const all = st.s.memories ?? [];
-  let m = all.find((x) => x.name === n) ?? null;
+  let m = all.find((x) => x.name === n && (x.project ?? "") === ref.project) ?? null;
   const next = append && m != null ? `${m.text.trimEnd()}\n${text.trim()}` : text.trim();
   if (next.length > MEMORY_MAX) {
     throw new CrewError(413, `memory ${n} would be ${next.length} characters; keep it under ${MEMORY_MAX} (edit it down: crew memory set ${n} --file ...)`);
   }
   if (next === "" && !append) {
-    st.s.memories = all.filter((x) => x.name !== n);
+    st.s.memories = all.filter((x) => x.name !== n || (x.project ?? "") !== ref.project);
     return null;
   }
   if (m == null) {
     m = { name: n, text: next, updated: now, by: who };
+    if (ref.project !== "") {
+      m.project = ownCopy(ref.project);
+    }
     all.push(m);
   } else {
     m.text = next;
@@ -1506,18 +1673,40 @@ export function setMemory(st: Store, who: string, name: string, text: string, ap
 }
 
 // The system prompt for a session crew starts: its memories as they are now ("crew" for all,
-// "coordinator" for the coordinator), and how to keep them current.
-export function systemFor(st: Store, role: string): string {
+// "coordinator" for the coordinator), and how to keep them current. With projects: its project's,
+// and the owner's, which all share; without a project, only the owner's.
+export function systemFor(st: Store, role: string, project: string = ""): string {
+  const p = st.project(project);
+  const names = !st.hasProjects() || p != null ? (role === "coordinator" ? ["owner", "crew", "coordinator"] : ["owner", "crew"]) : ["owner"];
+  return projectText(st, role, project, names);
+}
+
+// What a cloud session crew starts is told on top of its brief (which carries the owner's memory):
+// its project and that project's "crew" memory. "" without a project.
+export function cloudProjectText(st: Store, project: string): string {
+  return st.project(project) == null ? "" : projectText(st, "", project, ["crew"]);
+}
+
+// The project a session works in, then the memories `names` as they are now.
+function projectText(st: Store, role: string, project: string, names: string[]): string {
   const parts: string[] = [];
-  const names = role === "coordinator" ? ["owner", "crew", "coordinator"] : ["owner", "crew"];
+  const p = st.project(project);
+  const pre = p != null ? `${p.id}/` : "";
+  if (p != null) {
+    parts.push(`## crew project: ${p.name}\nYou work in the ${p.name} project${p.repo !== "" ? ` (${p.repo})` : ""}. The crew hub serves other projects too; your messages, tasks, coordinator and memories are ${p.name}'s alone. ${role === "coordinator" ? "Another project's coordinator is reached with `crew send <project>:coordinator \"...\"` (crew project lists them); its sessions are not yours to direct, and the machines are shared." : "Anything for another project goes through your coordinator (`crew send coordinator`)."}`);
+  }
   for (const n of names) {
-    const m = getMemory(st, n);
+    const shared = p != null && n === "owner";
+    const m = getMemory(st, n, shared ? "" : project);
+    const at = shared ? n : `${pre}${n}`;
     if (m != null && m.text.trim() !== "") {
-      parts.push(`## crew memory: ${n}\n(Kept on the crew hub for every ${n === "coordinator" ? "coordinator, across handovers" : "session crew starts"}. Read it with \`crew memory ${n}\`; when you learn something the next ${n === "coordinator" ? "coordinator" : "session"} must know, or something here is out of date, change it with \`crew memory append ${n} "<line>"\` or \`crew memory set ${n} --file <f>\`.)\n\n${m.text}`);
+      const whom = n === "coordinator" ? "coordinator, across handovers" : "session crew starts";
+      const keep = shared ? `Every project shares it; only the operator changes it. Read it with \`crew memory ${n}\`.` : `Read it with \`crew memory ${at}\`; when you learn something the next ${n === "coordinator" ? "coordinator" : "session"} must know, or something here is out of date, change it with \`crew memory append ${at} "<line>"\` or \`crew memory set ${at} --file <f>\`.`;
+      parts.push(`## crew memory: ${at}\n(Kept on the crew hub for every ${whom}${p != null && !shared ? ` in ${p.name}` : ""}. ${keep})\n\n${m.text}`);
     }
   }
-  if (role === "coordinator" && getMemory(st, "coordinator") == null) {
-    parts.push("## crew memory: coordinator\n(Empty so far. It is kept on the crew hub for every coordinator after you, across handovers: write down what they must know (conventions, decisions, what is in flight) with `crew memory append coordinator \"<line>\"`.)");
+  if (role === "coordinator" && names.includes("coordinator") && getMemory(st, "coordinator", project) == null) {
+    parts.push(`## crew memory: ${pre}coordinator\n(Empty so far. It is kept on the crew hub for every coordinator after you, across handovers: write down what they must know (conventions, decisions, what is in flight) with \`crew memory append ${pre}coordinator "<line>"\`.)`);
   }
   return parts.join("\n\n");
 }
@@ -1669,12 +1858,12 @@ export function spawnForTask(st: Store, by: string, id: i64, on: string | null, 
   if (t.status !== "open") {
     throw new CrewError(409, `task #${id} is ${t.status}${t.claimedBy != null ? ` (by ${t.claimedBy})` : ""}`);
   }
-  const lead = st.lead();
+  const lead = st.lead(t.project ?? "");
   if (by !== t.from && by !== OPERATOR && !(lead !== "" && by === lead)) {
     throw new CrewError(403, `only ${t.from}, the coordinator or the operator starts a session for #${id}`);
   }
   const brief = `${t.title}\n\n${t.body}\n\nThis is crew task #${t.id} (crew show ${t.id}): crew claim ${t.id} first, post progress with crew note ${t.id} "...", and finish with crew done ${t.id} "<result, PR link>" (or crew fail ${t.id} "<why>").`;
-  const s = spawnSession(st, by, on, os ?? t.os, dir, brief, mode, model !== "" ? model : (t.model ?? ""), `#${t.id} ${t.title}`, now, profile, force);
+  const s = spawnSession(st, by, on, os ?? t.os, dir, brief, mode, model !== "" ? model : (t.model ?? ""), `#${t.id} ${t.title}`, now, profile, force, "", [], "", false, "", t.project ?? "");
   st.assign(by === t.from || by === OPERATOR ? by : lead, t.id, s.agent, now);
   return s;
 }
@@ -1682,9 +1871,15 @@ export function spawnForTask(st: Store, by: string, id: i64, on: string | null, 
 // ---- cloud sessions (cloudstart.velt) ----
 
 // Who may start a cloud session: the operator, the coordinator, and trusted members (not a cloud
-// session itself).
-function mayStartCloud(st: Store, who: string): bool {
-  if (who === OPERATOR || (st.lead() !== "" && who === st.lead())) {
+// session itself), for their own project. `by`: who started the one it is about.
+function mayStartCloud(st: Store, who: string, project: string, by: string = ""): bool {
+  if (who === OPERATOR) {
+    return true;
+  }
+  if (st.projectOf(who) !== project && who !== by) {
+    return false;
+  }
+  if (st.lead(project) !== "" && who === st.lead(project)) {
     return true;
   }
   const a = st.s.agents.find((x) => x.name === who);
@@ -1693,8 +1888,11 @@ function mayStartCloud(st: Store, who: string): bool {
 
 // Asks a runner to start a Claude Code cloud session under one of its profiles: for task #task
 // (its brief and model, the task assigned to it once it joins) or with `text` as its brief.
-export function spawnCloud(st: Store, by: string, text: string, task: i64, model: string, profile: string, repo: string, now: i64, on: string | null = null): CloudStart {
-  if (!mayStartCloud(st, by)) {
+export function spawnCloud(st: Store, by: string, text: string, task: i64, model: string, profile: string, repo: string, now: i64, on: string | null = null, project: string = ""): CloudStart {
+  if (st.archived(project)) {
+    throw new CrewError(409, `${st.projectName(project)} is archived: bring it back first (crew project set ${project} --archive off)`);
+  }
+  if (!mayStartCloud(st, by, project, st.manages(by) ? by : "")) {
     throw new CrewError(403, "only the operator, the coordinator or a trusted member starts cloud sessions");
   }
   let body = text;
@@ -1705,7 +1903,10 @@ export function spawnCloud(st: Store, by: string, text: string, task: i64, model
     if (t.status !== "open") {
       throw new CrewError(409, `task #${task} is ${t.status}${t.claimedBy != null ? ` (by ${t.claimedBy})` : ""}`);
     }
-    body = text !== "" ? `${text}\n\n# Task #${t.id}: ${t.title}\n\n${t.body}` : `# Task #${t.id}: ${t.title}\n\n${t.body}`;
+    if ((t.project ?? "") !== project) {
+      throw new CrewError(403, `task #${task} is ${st.projectName(t.project ?? "")}'s, not ${st.projectName(project)}'s`);
+    }
+    body =text !== "" ? `${text}\n\n# Task #${t.id}: ${t.title}\n\n${t.body}` : `# Task #${t.id}: ${t.title}\n\n${t.body}`;
     title = `#${t.id} ${t.title}`;
     if (m === "") {
       m = t.model ?? "";
@@ -1714,7 +1915,7 @@ export function spawnCloud(st: Store, by: string, text: string, task: i64, model
   if (body.trim() === "") {
     throw new CrewError(400, "a cloud session needs a brief or a task");
   }
-  m = crewModel(st, m);
+  m = crewModel(st, m, project);
   if (m !== "" && !plainModel(m)) {
     throw new CrewError(400, `not a model name: ${m}`);
   }
@@ -1725,7 +1926,7 @@ export function spawnCloud(st: Store, by: string, text: string, task: i64, model
   let prof = profile;
   // --on picks the runner (several can offer the same profile name).
   if (profile === "" || profile === "any") {
-    const pick = pickAny(st, on, null, now, "", true);
+    const pick = pickAny(st, on, null, now, "", true, false, project);
     runnerName = pick.runner;
     prof = pick.name;
   } else {
@@ -1733,6 +1934,9 @@ export function spawnCloud(st: Store, by: string, text: string, task: i64, model
     const r = runner(st, runnerName);
     if (r != null && !(r.profiles ?? []).includes(profile)) {
       throw new CrewError(404, `runner ${runnerName} has no profile ${profile} (it has ${(r.profiles ?? []).join(", ")})`);
+    }
+    if (allowedProfile(st, profile) && !allowedProfile(st, profile, project) && by !== OPERATOR) {
+      throw new CrewError(409, `${st.projectName(project)}'s sessions run on ${(st.project(project)?.profiles ?? []).join(", ")}, not on ${profile}`);
     }
   }
   const n = st.s.nextCloud ?? 1;
@@ -1742,13 +1946,16 @@ export function spawnCloud(st: Store, by: string, text: string, task: i64, model
     id, by, runner: runnerName, profile: prof, model: ownCopy(m), repo: ownCopy(repo), task, title: ownCopy(title),
     status: "queued", at: now, updated: now, session: "", agent: "", error: "",
   };
+  if (project !== "") {
+    cs.project = ownCopy(project);
+  }
   const list = st.s.cloudStarts ?? [];
   list.push(cs);
   st.s.cloudStarts = list.length > 100 ? list.slice(list.length - 100) : list;
   const c = st.s.nextCommand ?? 1;
   st.s.nextCommand = c + 1;
-  st.commands.push({ n: c, runner: runnerName, session: id, kind: "cloud", text: cloudBrief(id, by, task, body, getMemory(st, "owner")?.text ?? "", getMemory(st, "delegate")?.text ?? ""), dir: ownCopy(repo), mode: "", model: ownCopy(m), resume: "", profile: prof, agent: "", by });
-  st.emit(now, "cloud", by, null, task, `${id} queued: a cloud session on ${runnerName}/${prof}${m !== "" ? ` (${modelLabel(m)})` : ""}: ${title}`);
+  st.commands.push({ n: c, runner: runnerName, session: id, kind: "cloud", text: cloudBrief(id, by, task, body, getMemory(st, "owner")?.text ?? "", (getMemory(st, "delegate", project) ?? getMemory(st, "delegate"))?.text ?? "", cloudProjectText(st, project)), dir: ownCopy(repo), mode: "", model: ownCopy(m), resume: "", profile: prof, agent: "", by });
+  st.emit(now, "cloud", by, null, task, `${id} queued: a cloud session on ${runnerName}/${prof}${m !== "" ? ` (${modelLabel(m)})` : ""}: ${title}`, project);
   return cs;
 }
 
@@ -1831,10 +2038,10 @@ export function cloudLines(st: Store, who: string, lines: LineIn[], now: i64): C
 // A message into the cloud session itself (a turn, not only a line on its watch): the runner that
 // started it sends it with `claude -p <text> --cloud <session>` under the same profile.
 export function cloudSay(st: Store, who: string, id: string, text: string, now: i64): CloudStart {
-  if (!mayStartCloud(st, who)) {
-    throw new CrewError(403, "only the operator, the coordinator or a trusted member talks to cloud sessions");
-  }
   const cs = cloudOf(st, id);
+  if (!mayStartCloud(st, who, cs?.project ?? "", cs?.by ?? "")) {
+    throw new CrewError(403, "only the operator, the coordinator or a trusted member of its project talks to cloud sessions");
+  }
   if (cs == null) {
     throw new CrewError(404, `no cloud session ${id}`);
   }
@@ -1861,6 +2068,9 @@ export function cloudStop(st: Store, who: string, id: string, now: i64): CloudSt
   }
   if (cs.status === "left" || cs.status === "failed") {
     return cs;
+  }
+  if (st.projectOf(who) !== (cs.project ?? "") && who !== OPERATOR && who !== cs.by) {
+    throw new CrewError(403, `${cs.id} works in ${st.projectName(cs.project ?? "")}, you in ${st.projectName(st.projectOf(who))}`);
   }
   if (cs.session === "") {
     cs.status = "failed";
@@ -1895,7 +2105,7 @@ export function removeClouds(st: Store, who: string, ids: string[], now: i64): s
     if (cs == null) {
       continue;
     }
-    if (!mayStartCloud(st, who) && cs.by !== who) {
+    if (!mayStartCloud(st, who, cs.project ?? "") && cs.by !== who) {
       throw new CrewError(403, `only ${cs.by}, the coordinator, a trusted member or the operator removes ${id}`);
     }
     const live = cs.agent !== "" && st.present(cs.agent);
@@ -1920,7 +2130,7 @@ export function cloudAsSession(cs: CloudStart, since: i64): Session {
     turns: 0, steps: 0, context: 0, tokensOut: 0, tokensSpent: 0, runModel: "", wantModel: "",
     exit: ownCopy(cs.status === "left" ? "Left the crew" : cs.error), created: cs.at, updated: cs.updated,
     lines: (cs.lines ?? []).filter((l) => l.n > since), nextLine: cs.nextLine ?? 1,
-    continues: "", relievedAt: 0, role: "cloud", tags: [],
+    continues: "", relievedAt: 0, role: "cloud", tags: [], project: ownCopy(cs.project ?? ""),
   };
 }
 
@@ -1928,7 +2138,7 @@ export function cloudAsSession(cs: CloudStart, since: i64): Session {
 export function cloudBrief2(cs: CloudStart): CloudStart {
   return {
     id: cs.id, by: cs.by, runner: cs.runner, profile: cs.profile, model: cs.model, repo: cs.repo, task: cs.task, title: cs.title,
-    status: cs.status, at: cs.at, updated: cs.updated, session: cs.session, agent: cs.agent, error: cs.error, nextLine: cs.nextLine ?? 1,
+    status: cs.status, at: cs.at, updated: cs.updated, session: cs.session, agent: cs.agent, error: cs.error, nextLine: cs.nextLine ?? 1, project: cs.project ?? "",
   };
 }
 
@@ -1941,6 +2151,11 @@ export function cloudStarted(st: Store, who: string, id: string, now: i64): Clou
   cs.agent = ownCopy(who);
   cs.status = "joined";
   cs.updated = now;
+  // It works where it was started for, whatever its checkout's folder said when it joined.
+  const me = st.agent(who);
+  if (me != null && (cs.project ?? "") !== "") {
+    me.project = ownCopy(cs.project ?? "");
+  }
   if (cs.task > 0) {
     const t = st.task(cs.task);
     if (t.status === "open") {

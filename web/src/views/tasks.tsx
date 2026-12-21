@@ -1,9 +1,11 @@
-// The task board: open, in progress, finished; the side panel posts a task or shows one.
+// A project's tasks: what is open, what someone works on, what is finished; beside them the form
+// for a new one, or the task that is picked.
 
-import { MODEL_CHOICES, modelLabel, taskFor, type Task } from '../api';
-import { st, ui, form, now, agents, act, post, refresh, coordinator, cloudForTask, modelChoices } from '../store';
+import { modelLabel, taskFor, type Task } from '../api';
+import { st, ui, form, now, go, act, post, refresh, coordinatorOf, cloudForTask, modelChoices, tasks, label, projectOf, startForTask, NEW_SESSION } from '../store';
+import { reachOf, short, tileOf } from '../derive';
 import { ago, osLabel, refsIn } from '../util';
-import { Icon, Ref, Header } from '../ui';
+import { Icon, Ref, Header, ProjectField, Tile, Chip } from '../ui';
 
 const STATUS_TEXT: Record<Task['status'], string> = {
     open: 'Open',
@@ -13,183 +15,168 @@ const STATUS_TEXT: Record<Task['status'], string> = {
     cancelled: 'Cancelled',
 };
 
-export function Tasks() {
-    const f = ui.filter;
-    const visible = f ? st.tasks.filter((t) => t.claimedBy === f || t.from === f || t.to === f) : st.tasks;
-    const finished = visible
-        .filter((t) => t.status === 'done' || t.status === 'failed' || t.status === 'cancelled')
-        .sort((a, b) => b.updated - a.updated)
-        .slice(0, 30);
-    const cols = [
-        { key: 'open', title: 'Open', tasks: visible.filter((t) => t.status === 'open'), empty: 'No open tasks.' },
-        { key: 'claimed', title: 'In progress', tasks: visible.filter((t) => t.status === 'claimed'), empty: 'Nothing being worked on.' },
-        { key: 'finished', title: 'Finished', tasks: finished, empty: 'Nothing finished yet.' },
-    ];
-    const sel = st.tasks.find((t) => t.id === ui.task) ?? null;
+/** One line about a task: who it is for or who has it, what it needs, how long it waits. */
+function metaOf(t: Task): string {
+    const at = now.value;
+    const needs = [t.os ? osLabel(t.os) : '', ...t.tags].filter(Boolean);
+    if (t.status === 'open') {
+        const who = t.to === 'coordinator' ? 'For the coordinator to hand on' : t.to === 'operator' ? 'For you' : t.to ? `For ${short(t.to)}` : 'For whoever takes it first';
+        return `${who}${needs.length > 0 ? `, needs ${needs.join(', ')}` : ''}. Waiting ${ago(t.created, at)}.`;
+    }
+    const last = t.notes[t.notes.length - 1];
+    if (t.status === 'claimed') return `${short(t.claimedBy)} has it${last ? `. ${last.text.split('\n')[0]}` : ''}`;
+    return `${t.claimedBy ? `${short(t.claimedBy)}, ` : ''}${ago(t.updated, at)} ago${t.result ? `. ${t.result.split('\n')[0]}` : ''}`;
+}
 
+export function Tasks() {
+    const p = projectOf(ui.project);
+    const name = p?.name ?? '';
+    const f = ui.filter;
+    const visible = f ? tasks.value.filter((t) => t.claimedBy === f || t.from === f || t.to === f) : tasks.value;
+    const open = visible.filter((t) => t.status === 'open').sort((a, b) => a.created - b.created);
+    const claimed = visible.filter((t) => t.status === 'claimed').sort((a, b) => b.updated - a.updated);
+    const over = visible.filter((t) => t.status !== 'open' && t.status !== 'claimed').sort((a, b) => b.updated - a.updated).slice(0, 40);
+    const sel = st.tasks.find((t) => t.id === ui.task) ?? null;
+    const pick = (t: Task) => (ui.task === t.id ? go('tasks') : go('tasks', String(t.id)));
+    const Row = (t: Task) => (
+        <div key={t.id} class={`task ${ui.task === t.id ? 'sel' : ''}`}>
+            <button class="task-open" aria-pressed={ui.task === t.id ? 'true' : 'false'} onClick={() => pick(t)}>
+                <span class="mono sm dim">#{t.id}</span>
+                <span class="grow">
+                    <span class="strong block">{t.title}</span>
+                    <span class="sm muted clamp">{label(t) ? `${label(t)}. ` : ''}{metaOf(t)}</span>
+                </span>
+                {t.status === 'failed' && Chip('bad', 'gave up')}
+                {t.status === 'cancelled' && Chip('off', 'cancelled')}
+                {t.status === 'done' && Chip('ok', 'done')}
+            </button>
+            {t.status === 'open' && (
+                <button class="btn" title={`Its brief${t.model ? `, on ${modelLabel(t.model)}` : ''}; the task is assigned to it`} onClick={() => confirm(`Start a session for #${t.id}${t.model ? ` on ${modelLabel(t.model)}` : ''}?`) && startForTask(t)}>
+                    Start a session for it
+                </button>
+            )}
+        </div>
+    );
     return (
         <div class="stack">
             {Header(
-                'Tasks',
-                'Post work for the crew. Any agent that matches picks it up.',
-                <div class="row-gap wrap">
-                    {f ? (
+                name ? `${name} tasks` : 'Tasks',
+                name ? `Only ${name}’s sessions see these and can take them.` : 'Post work for the crew. A session that matches takes it.',
+                <>
+                    {f && (
                         <span class="filter-chip">
-                            Agent: {f}
-                            <button class="icon-btn sm" aria-label="Show every agent's tasks" onClick={() => (ui.filter = '')}>
-                                {Icon('x', 14)}
-                            </button>
+                            {short(f)}
+                            <button class="icon-btn sm" aria-label="Show everyone's tasks" onClick={() => (ui.filter = '')}>{Icon('x', 14)}</button>
                         </span>
-                    ) : (
-                        <label>
-                            <span class="sr-only">Agent</span>
-                            <select class="sel" model={() => ui.filter}>
-                                <option value="">All agents</option>
-                                {agents.value.map((a) => (
-                                    <option key={a.name} value={a.name}>
-                                        {a.name}
-                                    </option>
-                                ))}
-                            </select>
-                        </label>
                     )}
-                    <button class="btn primary" onClick={() => { ui.task = 0; ui.compose = true; }}>
-                        {Icon('plus', 16)} New task
-                    </button>
-                </div>,
+                    <button class="btn primary narrow-only" onClick={() => { ui.task = 0; ui.compose = true; }}>{Icon('plus', 16)} New task</button>
+                </>,
+                p ? { of: tileOf(p.id) } : undefined,
             )}
-
             <div class={`split tasks-split ${sel ? 'has-sel' : ''} ${ui.compose ? 'composing' : ''}`}>
-                <div class="board">
-                    {cols.map((c) => (
-                        <section key={c.key} class="col" aria-labelledby={`col-${c.key}`}>
-                            <h2 id={`col-${c.key}`} class="col-head">
-                                <span class={`dot col-${c.key}`} />
-                                {c.title} <span class="count">{c.tasks.length}</span>
-                            </h2>
-                            {c.tasks.length === 0 && (
-                                <div class="col-empty">
-                                    {c.empty}
-                                    {c.key === 'open' && (
-                                        <button class="btn sm" onClick={() => { ui.task = 0; ui.compose = true; }}>
-                                            Post one
-                                        </button>
-                                    )}
-                                </div>
-                            )}
-                            {c.tasks.map((t) => (
-                                <button key={t.id} class={`tcard t-${t.status} ${ui.task === t.id ? 'sel' : ''}`} onClick={() => (ui.task = ui.task === t.id ? 0 : t.id)}>
-                                    <span class="tcard-title">
-                                        <span class="dim">#{t.id}</span> {t.title}
-                                    </span>
-                                    <span class="tcard-meta">
-                                        <span class="mono">{t.from}</span>
-                                        {t.claimedBy && (
-                                            <span class="row-gap tight">
-                                                {Icon('arrow', 12)}
-                                                <span class="mono">{t.claimedBy}</span>
-                                            </span>
-                                        )}
-                                        {t.to && !t.claimedBy && <span>for {taskFor(t.to)}</span>}
-                                    </span>
-                                    <span class="tcard-meta">
-                                        {t.status === 'failed' && <span class="chip st-failed">failed</span>}
-                                        {t.status === 'cancelled' && <span class="chip">cancelled</span>}
-                                        {t.os && <span class="tag">{osLabel(t.os)}</span>}
-                                        {t.model && <span class="tag">{modelLabel(t.model)}</span>}
-                                        {t.tags.map((g) => (
-                                            <span key={g} class="tag">
-                                                {g}
-                                            </span>
-                                        ))}
-                                        {t.notes.length > 0 && <span>{t.notes.length} notes</span>}
-                                        <span class="push">{ago(t.updated, now.value)} ago</span>
-                                    </span>
-                                </button>
-                            ))}
+                <div class="main-pane stack board">
+                    <section class="card" aria-labelledby="t-open">
+                        <div class="card-head"><h2 id="t-open">Open <span class="count">{open.length}</span></h2></div>
+                        {open.length === 0 && <div class="empty-row plain-empty">No open tasks{name ? ` in ${name}` : ''}.</div>}
+                        {open.map(Row)}
+                    </section>
+                    {claimed.length > 0 && (
+                        <section class="card" aria-labelledby="t-claimed">
+                            <div class="card-head"><h2 id="t-claimed">In progress <span class="count">{claimed.length}</span></h2></div>
+                            {claimed.map(Row)}
                         </section>
-                    ))}
+                    )}
+                    {over.length > 0 && (
+                        <details class="card fold">
+                            <summary class="card-head"><h2>Finished <span class="count">{over.length}</span></h2></summary>
+                            {over.map(Row)}
+                        </details>
+                    )}
                 </div>
-
-                {/* Only when there is something to show: a task, or the form you asked for. */}
-                {(sel || ui.compose) && <aside class="card side-pane">{sel ? TaskDetail(sel) : NewTask()}</aside>}
+                <aside class="card side-pane">{sel ? TaskDetail(sel) : NewTask()}</aside>
             </div>
         </div>
     );
 }
 
 function NewTask() {
-    const os = form.os;
+    const project = ui.project || form.project;
+    const p = projectOf(project);
+    const name = p?.name ?? '';
+    const choose = st.projects.length > 0 && !project;
+    const lead = coordinatorOf(project);
+    const people = reachOf(project);
     const tags = form.tags.split(',').map((t) => t.trim()).filter(Boolean);
-    const matching = agents.value.filter(
-        (a) => (!form.to || a.name === form.to) && (!os || a.os === os) && tags.every((t) => a.tags.includes(t)),
-    );
+    const open = form.to === '' || form.to === NEW_SESSION;
+    const matching = people.filter((a) => (!form.os || a.os === form.os) && tags.every((t) => a.tags.includes(t)));
+    const says = choose
+        ? 'Choose the project it is for.'
+        : form.to === 'coordinator'
+        ? lead ? `${lead.id} hands it on: to a session that runs, or a new one on the right machine.` : 'No coordinator runs: it waits in Open for the next one.'
+        : form.to === NEW_SESSION
+        ? 'A session starts for it on a machine and subscription with room.'
+        : form.to === ''
+        ? matching.length === 0 ? 'Nobody matches right now; it waits until someone does.' : `${matching.length} can take it: ${matching.slice(0, 3).map((a) => short(a.name)).join(', ')}${matching.length > 3 ? '…' : ''}.`
+        : '';
     return (
-        <form class="pane-body form" onSubmit={post}>
-            <button type="button" class="btn sm back" onClick={() => (ui.compose = false)}>
-                ← Board
-            </button>
-            <h2>New task</h2>
-            <label class="field">
-                Title
-                <input placeholder="e.g. Fix #2041 on Windows" model={() => form.title} autofocus />
-            </label>
-            <label class="field">
-                Brief
-                <textarea rows={6} placeholder="Goal, what's ruled out, files to look at, and when it counts as done." model={() => form.body} />
-            </label>
-            <fieldset class="fields">
-                <legend>Who takes it</legend>
+        <form onSubmit={post} aria-labelledby="t-new">
+            <div class="card-head">
+                <button type="button" class="btn sm back" onClick={() => (ui.compose = false)} aria-label="All tasks">←</button>
+                <h2 id="t-new">New task{name ? ` in ${name}` : ''}</h2>
+                {p && Tile(tileOf(p.id))}
+            </div>
+            <div class="box form">
+                {ProjectField(() => form.project)}
                 <label class="field">
-                    Agent
+                    What should be done
+                    <input placeholder="A short title" model={() => form.title} />
+                </label>
+                <label class="field">
+                    Brief
+                    <textarea rows={6} placeholder={`The goal, what is ruled out, and when it counts as done.${name ? ` The session also gets ${name}’s memories.` : ''}`} model={() => form.body} />
+                </label>
+                <label class="field">
+                    Who
                     <select model={() => form.to}>
-                        <option value="coordinator">The coordinator decides</option>
-                        <option value="">Anyone matching (first to claim it)</option>
-                        {agents.value.map((a) => (
-                            <option key={a.name} value={a.name}>
-                                {a.name}
-                            </option>
-                        ))}
+                        <option value="coordinator">The coordinator decides{lead ? ` (${lead.id})` : ''}</option>
+                        <option value="">Whoever {name ? 'in this project ' : ''}takes it first</option>
+                        <option value={NEW_SESSION}>A new session</option>
+                        {people.filter((a) => a.name !== lead?.agent).map((a) => <option key={a.name} value={a.name}>{short(a.name)}</option>)}
                     </select>
                 </label>
-                <label class="field">
-                    OS
-                    <select model={() => form.os}>
-                        <option value="">Any OS</option>
-                        <option value="darwin">macOS</option>
-                        <option value="linux">Linux</option>
-                        <option value="win32">Windows</option>
-                    </select>
-                </label>
-            </fieldset>
-            {form.to !== 'coordinator' && (
-                <label class="field">
-                    Tags
-                    <input placeholder="comma separated, e.g. cloud, linux" model={() => form.tags} />
-                </label>
-            )}
-            <label class="field">
-                Model
-                <select model={() => form.model}>
-                    {modelChoices().map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-                </select>
-            </label>
-            <p class="dim sm">
-                {form.to === 'coordinator'
-                    ? coordinator.value
-                        ? `${coordinator.value.agent} gets it and hands it on: to a running session, or a new one on the right machine and model.`
-                        : 'No coordinator is running: it waits in Open for the next one.'
-                    : matching.length === 0
-                    ? 'No agent matches right now; it waits until one joins.'
-                    : `Matches ${matching.length} agent${matching.length === 1 ? '' : 's'}: ${matching.slice(0, 4).map((a) => a.name).join(', ')}${matching.length > 4 ? '…' : ''}`}
-            </p>
-            <div class="row-gap">
-                <button class="btn primary grow" type="submit">
-                    Post task
-                </button>
-                <button class="btn ghost" type="button" onClick={() => (ui.compose = false)}>
-                    Cancel
-                </button>
+                <details class="extra">
+                    <summary class="sm muted">Model{open ? ', machine' : ''}{form.to === '' ? ' and tags' : ''}</summary>
+                    <div class="fields">
+                        <label class="field">
+                            Model
+                            <select model={() => form.model}>
+                                {modelChoices().map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                            </select>
+                        </label>
+                        {open && (
+                            <label class="field">
+                                Machine
+                                <select model={() => form.os}>
+                                    <option value="">Any</option>
+                                    <option value="darwin">A Mac</option>
+                                    <option value="linux">Linux</option>
+                                    <option value="win32">Windows</option>
+                                </select>
+                            </label>
+                        )}
+                        {form.to === '' && (
+                            <label class="field">
+                                Tags
+                                <input placeholder="comma separated" model={() => form.tags} />
+                            </label>
+                        )}
+                    </div>
+                </details>
+                {says && <p class="dim sm">{says}</p>}
+                <div class="row-gap wrap">
+                    <button class="btn primary" type="submit" disabled={!form.title.trim() || choose}>Post{name ? ` in ${name}` : ' it'}</button>
+                    {ui.project && st.projects.length > 1 && <span class="sm dim hide-sm">Another project? Switch in the sidebar.</span>}
+                </div>
             </div>
         </form>
     );
@@ -205,7 +192,7 @@ function TaskDetail(t: Task) {
                 <span class="dim sm grow" title={new Date(t.updated).toLocaleString()}>
                     updated {ago(t.updated, now.value)} ago
                 </span>
-                <button class="icon-btn" aria-label="Close" onClick={() => { ui.task = 0; ui.compose = false; }}>
+                <button class="icon-btn" aria-label="Close" onClick={() => { ui.compose = false; go('tasks'); }}>
                     {Icon('x', 16)}
                 </button>
             </div>
@@ -214,11 +201,11 @@ function TaskDetail(t: Task) {
             </h2>
             <dl class="kv">
                 <dt>Posted by</dt>
-                <dd class="mono">{t.from}</dd>
+                <dd class="mono">{short(t.from)}</dd>
                 {t.claimedBy && <dt>Taken by</dt>}
-                {t.claimedBy && <dd class="mono">{t.claimedBy}</dd>}
+                {t.claimedBy && <dd class="mono">{short(t.claimedBy)}</dd>}
                 {t.to && <dt>For</dt>}
-                {t.to && <dd class="mono">{taskFor(t.to)}</dd>}
+                {t.to && <dd class="mono">{t.to === 'coordinator' ? taskFor(t.to) : short(t.to)}</dd>}
                 {t.model && <dt>Model</dt>}
                 {t.model && <dd>{modelLabel(t.model)}</dd>}
                 {t.os && <dt>OS</dt>}
@@ -241,7 +228,7 @@ function TaskDetail(t: Task) {
                     <ul class="notes">
                         {t.notes.map((n, i) => (
                             <li key={i}>
-                                <span class="mono strong">{n.by}</span> <span class="dim">{ago(n.at, now.value)} ago</span>
+                                <span class="mono strong">{short(n.by)}</span> <span class="dim">{ago(n.at, now.value)} ago</span>
                                 <div>{n.text}</div>
                             </li>
                         ))}
@@ -265,9 +252,9 @@ function TaskDetail(t: Task) {
                             <option value="" selected={t.to == null}>
                                 Anyone matching
                             </option>
-                            {agents.value.map((a) => (
+                            {reachOf(t.project ?? '').map((a) => (
                                 <option key={a.name} value={a.name} selected={t.to === a.name}>
-                                    {a.name}
+                                    {short(a.name)}
                                 </option>
                             ))}
                         </select>
@@ -279,7 +266,7 @@ function TaskDetail(t: Task) {
                     <button
                         class="btn"
                         title="Start a new session for it now: its brief, its model, the task assigned to it"
-                        onClick={() => confirm(`Start a session for #${t.id}${t.model ? ` on ${modelLabel(t.model)}` : ''}?`) && act('spawn', { task: t.id, profile: 'any', ...(t.os ? { os: t.os } : {}) }).then(refresh)}
+                        onClick={() => confirm(`Start a session for #${t.id}${t.model ? ` on ${modelLabel(t.model)}` : ''}?`) && startForTask(t)}
                     >
                         Start a session for it
                     </button>

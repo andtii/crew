@@ -7,9 +7,9 @@ import { bindUdp } from "velt/net/udp";
 import { existsSync, readFileSync, writeFile, rename, renameSync, mkdirSync, removeSync, readDirSync } from "velt/fs";
 import { dirname } from "velt/path";
 import { delay } from "velt/time";
-import { verify, describe } from "./github";
+import { verify, describe, repoOf } from "./github";
 import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow, MachineStats, Session } from "./store";
-import { LineIn, runner, profileRows, applyUsage, setSessionEffort, setDefaultEffort, stallCheck, setDefaultModel, cloudOf, cloudAsSession, cloudBrief2, cloudSay, cloudStop, cloudLines, cloudNote, removeClouds, wakeIdle, clearLimit, setUsagePolicy, policyText, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, getMemory, setMemory, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask, spawnCloud, cloudReport, cloudStarted } from "./fleet";
+import { LineIn, runner, forgetRunner, profileRows, applyUsage, setSessionEffort, setDefaultEffort, stallCheck, setDefaultModel, cloudOf, cloudAsSession, cloudBrief2, cloudSay, cloudStop, cloudLines, cloudNote, removeClouds, wakeIdle, clearLimit, setUsagePolicy, policyText, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, readMemory, setMemory, moveMemory, setupOf, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask, spawnCloud, cloudReport, cloudStarted } from "./fleet";
 import { say } from "./log";
 import { runTunnel } from "./tunnel";
 import { cloudScript, extraCa } from "./cloud";
@@ -18,9 +18,11 @@ import { evaluate, worthPushing, push, ack, Notice } from "./alerts";
 import { setting } from "./client";
 import { ImageIn } from "./claude";
 import { exec } from "velt/process/child";
-import { ledgerEvent, prRows, markPr, parseSyncPage, mergeSync, dueText, SYNC_QUERY } from "./prs";
-import { PrState, QuestionOption } from "./store";
-import { ask, answer, getQuestion, decideDue, escalate } from "./questions";
+import { ledgerEvent, prRows, markPr, parseSyncPage, mergeSync, dueText, SYNC_QUERY, followed, ledgerRepo, ledgerProject, syncOf, saveSync, wantSync, dropUnfollowed } from "./prs";
+import { PrState, QuestionOption, Share, repoKey } from "./store";
+import { ask, answer, getQuestion, decideDue, escalate, askRelay } from "./questions";
+import { projectRows, addProject, setProject, patchProject, archiveProject, copyMemory, copyStart, removeProject, moveTo, makeCoordinator, needProject, ProjectPatch } from "./projects";
+import { planSetup, applySetup, SetupPlan } from "./setup";
 import { todosFor, todoDone, remind } from "./todos";
 import { tidy, tidiedText } from "./housekeeping";
 import { keepCoordinator } from "./keeper";
@@ -87,6 +89,16 @@ export type Rpc = {
   spentTokens?: f64;
   runModel?: string;
   choice?: i64;
+  // projects: which one it is about ("all" in a list: every one), and for lists that don't put
+  // the caller on the crew, who is looking
+  project?: string;
+  viewer?: string;
+  dirs?: string[];
+  dropDirs?: string[];
+  between?: string;
+  patch?: ProjectPatch; // project-set: the settings page's
+  from?: string; // memory-copy, project-add: another project to copy memories from
+  setup?: SetupPlan; // setup-apply
   // runner-join: the crew it runs (updates)
   version?: string;
   build?: string;
@@ -140,6 +152,19 @@ function orNull(v: string | undefined): string | null {
   return v == null || v === "" ? null : v;
 }
 
+// The project a list is narrowed to: the one asked for, else the viewer's own; "" = no narrowing
+// (the dashboard, an older crew, someone without a project, --in all).
+function scopeOf(st: Store, r: Rpc): string {
+  const asked = r.project ?? "";
+  if (asked === "all" || !st.hasProjects()) {
+    return "";
+  }
+  if (asked !== "") {
+    return needProject(st, asked).id.clone();
+  }
+  return st.projectOf((r.viewer ?? "") !== "" ? (r.viewer ?? "") : (r.as ?? ""));
+}
+
 // Applies one RPC. Returns the reply and whether the state changed.
 function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Reply {
   const me = r.as ?? "";
@@ -150,21 +175,64 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
   }
   switch (r.op) {
     case "join":
-      return ok(st.join(need(r.as, "name"), r.host ?? "", r.os ?? "", r.tags ?? [], r.dir ?? "", now, r.profile ?? "", r.link ?? ""));
+      return ok(st.join(need(r.as, "name"), r.host ?? "", r.os ?? "", r.tags ?? [], r.dir ?? "", now, r.profile ?? "", r.link ?? "", r.repo ?? ""));
     case "leave":
       return ok({ released: st.leave(need(r.as, "name"), now) });
     case "status": {
       st.touch(need(r.as, "name"), now).status = r.status ?? "";
       return ok({ ok: true });
     }
-    case "who":
-      return ok(whoList(st));
+    case "who": {
+      const of = scopeOf(st, r);
+      return ok(whoList(st).filter((a) => of === "" || (a.project ?? "") === of));
+    }
     case "post":
-      return ok(st.post(need(r.as, "name"), need(r.title, "title"), r.body ?? "", orNull(r.to), orNull(r.os), r.tags ?? [], now, r.model ?? ""));
+      return ok(st.post(need(r.as, "name"), need(r.title, "title"), r.body ?? "", orNull(r.to), orNull(r.os), r.tags ?? [], now, r.model ?? "", r.project ?? ""));
     case "tasks": {
       const all = r.all ?? false;
-      return ok(st.s.tasks.filter((t) => all || t.status === "open" || t.status === "claimed"));
+      const of = scopeOf(st, r);
+      return ok(st.s.tasks.filter((t) => (all || t.status === "open" || t.status === "claimed") && (of === "" || (t.project ?? "") === of)));
     }
+    case "projects":
+      return ok(projectRows(st));
+    case "project-add": {
+      const from = r.from ?? "";
+      if (from !== "") {
+        needProject(st, from);
+      }
+      const made = addProject(st, need(r.as, "name"), need(r.title, "project id"), r.text ?? "", r.repo ?? "", r.dirs ?? [], r.between ?? "", now);
+      if (from !== "") {
+        for (const m of copyStart(st, need(r.as, "name"), from, made.project, now)) {
+          made.memories.push(m);
+        }
+      }
+      return ok(made);
+    }
+    case "project-archive":
+      return ok(archiveProject(st, need(r.as, "name"), need(r.project, "project"), r.keep ?? true, now));
+    case "memory-copy":
+      return ok(copyMemory(st, need(r.as, "name"), need(r.title, "memory name"), r.from ?? "", need(r.to, "project"), now));
+    case "setup-plan":
+      return ok(planSetup(st, now));
+    case "setup-apply": {
+      const plan = r.setup;
+      if (plan == null) {
+        throw new CrewError(400, "missing setup (setup-plan suggests one)");
+      }
+      return ok(applySetup(st, need(r.as, "name"), plan, now));
+    }
+    case "project-set":
+      if (r.patch != null) {
+        return ok(patchProject(st, need(r.as, "name"), need(r.project, "project"), r.patch ?? {}));
+      }
+      return ok(setProject(st, need(r.as, "name"), need(r.project, "project"), r.text ?? "", r.repo ?? null, r.dirs ?? [], r.dropDirs ?? [], r.between ?? ""));
+    case "project-remove":
+      removeProject(st, need(r.as, "name"), need(r.project, "project"));
+      return ok({ ok: true });
+    case "project-move":
+      return ok(moveTo(st, need(r.as, "name"), need(r.session, "session or agent"), need(r.project, "project"), now));
+    case "coordinator-set":
+      return ok(summary(makeCoordinator(st, need(r.as, "name"), need(r.session, "session"), now)));
     case "show": {
       const t = st.task(needId(r));
       // Its poster has looked at a finished task: that loose end is done.
@@ -215,18 +283,27 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
         defaultEffort: st.s.defaultEffort ?? "",
         cloudStarts: (st.s.cloudStarts ?? []).map((x) => cloudBrief2(x)),
         coordinatorTodos: coordinatorOf(st) != null ? todosFor(st, (coordinatorOf(st) as Session).agent, now) : [],
+        projects: projectRows(st).map((p) => ({ row: p, todos: p.coordinator !== "" ? todosFor(st, p.coordinator, now) : [] })),
         memories: st.s.memories ?? [],
         contextLimit: st.contextLimit,
         questions: (st.s.questions ?? []).filter((q) => q.status === "open" || now - q.answeredAt < 86400000),
         prs: prRows(st, false),
         prsSyncedAt: st.s.prsSyncedAt ?? 0,
         prsSyncNote: st.s.prsSyncNote ?? "",
+        prSyncs: followed(st).map((x) => {
+          const y = syncOf(st, x);
+          return { repo: x !== "" ? x : st.hubRepo, project: ledgerProject(st, x), at: y.at, note: y.note };
+        }),
         publicUrl: st.publicUrl,
         hub: hubInfo(st),
       });
     }
+    case "messages":
+      return ok(st.messagesOf(scopeOf(st, r), 150));
     case "runners":
       return ok(st.runners);
+    case "forget-runner":
+      return ok({ removed: forgetRunner(st, need(r.on, "runner"), now) });
     case "profiles":
       return ok(profileRows(st, now));
     case "runner-stats": {
@@ -292,24 +369,44 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
     case "question":
       return ok(getQuestion(st, r.id ?? 0));
     case "memory": {
-      const m = getMemory(st, need(r.title, "memory name"));
+      const m = readMemory(st, (r.viewer ?? "") !== "" ? (r.viewer ?? "") : (r.as ?? ""), need(r.title, "memory name"));
       return ok(m ?? { name: r.title ?? "", text: "", updated: 0, by: "" });
     }
-    case "memories":
-      return ok(st.s.memories ?? []);
+    case "memories": {
+      const of = scopeOf(st, r);
+      return ok((st.s.memories ?? []).filter((m) => of === "" || (m.project ?? "") === of || (m.project ?? "") === ""));
+    }
+    case "memory-move":
+      return ok(moveMemory(st, need(r.as, "name"), need(r.title, "memory name"), need(r.to, "new name"), now));
     case "memory-set":
       return ok(setMemory(st, need(r.as, "name"), need(r.title, "memory name"), r.text ?? "", r.all ?? false, now) ?? { name: r.title ?? "", text: "", updated: now, by: r.as ?? "" });
-    case "prs":
-      return ok({ prs: prRows(st, r.due ?? false), syncedAt: st.s.prsSyncedAt ?? 0, note: st.s.prsSyncNote ?? "", repo });
+    case "prs": {
+      const of = st.project(scopeOf(st, r));
+      if (of == null) {
+        return ok({ prs: prRows(st, r.due ?? false, st.hasProjects() ? null : ""), syncedAt: st.s.prsSyncedAt ?? 0, note: st.s.prsSyncNote ?? "", repo });
+      }
+      const led = ledgerRepo(st, of.repo);
+      const y = syncOf(st, led);
+      const on = of.repo !== "" && followed(st).includes(led);
+      return ok({ prs: on ? prRows(st, r.due ?? false, led) : [], syncedAt: on ? y.at : 0, note: on ? y.note : of.repo === "" ? `${of.name} has no repository` : `${of.name} doesn't follow its pull requests`, repo: of.repo });
+    }
     case "pr-mark":
       try {
-        return ok(markPr(st, need(r.as, "name"), r.id ?? 0, r.text ?? "", now));
+        const of = st.project((r.project ?? "") !== "" ? needProject(st, r.project ?? "").id : st.projectOf(need(r.as, "name")));
+        return ok(markPr(st, need(r.as, "name"), r.id ?? 0, r.text ?? "", now, of != null && of.repo !== "" ? ledgerRepo(st, of.repo) : ""));
       } catch (e) {
         throw new CrewError(404, e.message);
       }
     case "prs-sync":
-      st.s.prsSyncWanted = true;
-      return ok({ ok: true, repo });
+    {
+      const of = st.project(scopeOf(st, r));
+      for (const x of followed(st)) {
+        if (of == null || ledgerRepo(st, of.repo) === x) {
+          wantSync(st, x);
+        }
+      }
+      return ok({ ok: true, repo: of != null ? of.repo : repo });
+    }
     case "probe-usage":
       return ok({ asked: probeUsage(st, orNull(r.on), now) });
     case "session-effort":
@@ -361,9 +458,10 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       if ((r.task ?? 0) > 0) {
         return ok(summary(spawnForTask(st, need(r.as, "name"), r.task ?? 0, orNull(r.on), orNull(r.os), r.dir ?? "", r.mode ?? "", r.model ?? "", r.profile ?? "", r.force ?? false, now)));
       }
-      return ok(summary(spawnSession(st, need(r.as, "name"), orNull(r.on), orNull(r.os), r.dir ?? "", r.text ?? "", r.mode ?? "", r.model ?? "", r.title ?? "", now, r.profile ?? "", r.force ?? false, r.role ?? "", r.tags ?? [], "", r.keep ?? false, fresh(r.effort ?? ""))));
+      return ok(summary(spawnSession(st, need(r.as, "name"), orNull(r.on), orNull(r.os), r.dir ?? "", r.text ?? "", r.mode ?? "", r.model ?? "", r.title ?? "", now, r.profile ?? "", r.force ?? false, r.role ?? "", r.tags ?? [], "", r.keep ?? false, fresh(r.effort ?? ""),
+        st.pickProject(need(r.as, "name"), r.project ?? "", st.projectForDir(r.dir ?? "")))));
     case "coordinator-keep": {
-      const c = st.s.coordinator;
+      const c = setupOf(st, st.pickProject(need(r.as, "name"), r.project ?? ""));
       if (c == null) {
         throw new CrewError(404, "no coordinator was started yet: start one first (crew spawn --coordinator, or the dashboard)");
       }
@@ -371,15 +469,24 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       return ok(c);
     }
     case "cloud-spawn": {
-      const repo = (r.repo ?? "") !== "" ? (r.repo ?? "") : cloudRepo;
-      return ok(spawnCloud(st, need(r.as, "name"), r.text ?? "", r.task ?? 0, r.model ?? "", r.profile ?? "", repo, now, orNull(r.on)));
+      // The task's project, the one asked for, the repository's, or the starter's; and where
+      // nothing else says, the project's repository.
+      const hint = (r.task ?? 0) > 0 ? (st.task(r.task ?? 0).project ?? "") : st.projectForRepo(r.repo ?? "");
+      const of = st.pickProject(need(r.as, "name"), r.project ?? "", hint);
+      const other = st.project(of)?.cloudRepo ?? "";
+      const own = other !== "" ? other : (st.project(of)?.repo ?? "");
+      const repo = (r.repo ?? "") !== "" ? (r.repo ?? "") : own !== "" ? (own.includes("://") ? own : `https://github.com/${own}`) : cloudRepo;
+      return ok(spawnCloud(st, need(r.as, "name"), r.text ?? "", r.task ?? 0, r.model ?? "", r.profile ?? "", repo, now, orNull(r.on), of));
     }
     case "cloud-report":
       return ok(cloudReport(st, need(r.as, "name"), need(r.session, "session"), r.status ?? "", r.cloudSession ?? "", r.error ?? "", now));
     case "cloud-started":
       return ok(cloudStarted(st, need(r.as, "name"), need(r.session, "session"), now));
     case "cloud-starts":
-      return ok((st.s.cloudStarts ?? []).map((x) => cloudBrief2(x)));
+      {
+        const of = scopeOf(st, r);
+        return ok((st.s.cloudStarts ?? []).filter((x) => of === "" || (x.project ?? "") === of).map((x) => cloudBrief2(x)));
+      }
     case "session-model":
       return ok(summary(setSessionModel(st, need(r.as, "name"), need(r.session, "session"), r.model ?? "", now)));
     case "session-remove":
@@ -392,7 +499,8 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       }
     case "sessions": {
       const all = r.all ?? false;
-      return ok(st.sessions.filter((x) => all || !["exited", "failed", "lost"].includes(x.status)).map((x) => summary(x)));
+      const of = scopeOf(st, r);
+      return ok(st.sessions.filter((x) => (all || !["exited", "failed", "lost"].includes(x.status)) && (of === "" || (x.project ?? "") === of)).map((x) => summary(x)));
     }
     case "session": {
       // c<n>: a cloud session crew started, its chat as its own hooks forward it.
@@ -427,10 +535,10 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       return ok(summary(report(st, need(r.as, "runner name"), need(r.session, "session"), r.lines ?? [], r.status ?? "", r.claudeId ?? "", r.cost ?? -1.0, r.exit ?? "", r.dir ?? "", now, r.profile ?? "", r.limitUntil ?? -1, r.usage ?? [], (r.context ?? -1.0) as i64, (r.outTokens ?? 0.0) as i64, (r.spentTokens ?? 0.0) as i64, r.runModel ?? "")));
     case "send": {
       const from = need(r.as, "name");
-      const lead = coordinatorOf(st);
-      const loud = (r.wake ?? false) || from === OPERATOR || (lead != null && lead.agent === from);
-      st.send(from, need(r.to, "recipient"), need(r.text, "text"), now, !loud);
-      return ok({ ok: true });
+      const loud = (r.wake ?? false) || from === OPERATOR || st.isLead(from);
+      const held = st.send(from, need(r.to, "recipient"), need(r.text, "text"), now, !loud, r.project ?? "");
+      // A project that asks first: the message waits as a question to a person.
+      return ok({ ok: true, asked: held != null ? askRelay(st, held, now).id : 0 });
     }
     default:
       throw new CrewError(400, `unknown op ${r.op}`);
@@ -583,7 +691,7 @@ async function saver(store: shared<Mutex<Store>>, path: string, logPath: string)
 }
 
 // The RPCs that only read: they don't make the saver write the state.
-const READS = ["stats", "who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts", "handoffs", "login", "prs", "memory", "memories", "questions", "question", "todo"];
+const READS = ["stats", "who", "tasks", "show", "snapshot", "runners", "profiles", "sessions", "session", "usage", "alerts", "handoffs", "login", "prs", "memory", "memories", "questions", "question", "todo", "projects", "setup-plan"];
 
 // The longest a long poll waits: a client asking for more gets an empty answer after this.
 const MAX_WAIT_S: i64 = 60;
@@ -640,6 +748,7 @@ export async function startHub(port: number, dataPath: string, token: string, gh
   }
   mkdirSync(dirname(dataPath), { recursive: true });
   const initial = new Store(load(dataPath, logPath));
+  initial.hubRepo = repo;
   initial.noAutoHandoff = setting("CREW_AUTO_HANDOFF") === "0";
   // The crew's default model, from ~/.crew/env until someone sets one (crew model default).
   if (initial.s.defaultEffort == null && setting("CREW_DEFAULT_EFFORT") !== "") {
@@ -650,10 +759,7 @@ export async function startHub(port: number, dataPath: string, token: string, gh
   }
   // No repository, no PR ledger: one left from a hub that watched a repo would go on reminding
   // agents of PRs nobody watches any more.
-  if (repo === "" && (initial.s.prs ?? []).length > 0) {
-    initial.s.prs = [];
-    initial.s.prsSyncedAt = 0;
-  }
+  dropUnfollowed(initial);
   if ((initial.s.prsMarkerSince ?? 0) === 0) {
     initial.s.prsMarkerSince = nowMs();
   }
@@ -707,16 +813,22 @@ export async function startHub(port: number, dataPath: string, token: string, gh
       const event = req.headers.get("x-github-event") ?? "";
       const line = describe(event, body);
       const self = setting("CREW_GITHUB_SELF");
+      const about = repoOf(body);
       store.with((s) => {
         const now = nowMs();
+        // For the project whose repository it is; the hub's, when the delivery doesn't match one.
+        const home = s.projectForRepo(s.hubRepo);
+        const named = s.projectForRepo(about);
+        const of = named !== "" ? named : home;
         if (line != null) {
-          s.emit(now, "gh", "github", null, 0, line);
+          s.emit(now, "gh", "github", null, 0, line, of);
         }
         // The PR ledger remembers what the line only mentions; a push that makes a re-review due
-        // is said as well.
-        const due = ledgerEvent(s, event, body, now, self);
+        // is said as well. Numbers repeat across repositories: each project's is its own.
+        const led = named !== "" && named !== home ? ledgerRepo(s, about) : "";
+        const due = led === "" || followed(s).includes(led) ? ledgerEvent(s, event, body, now, self, led) : null;
         if (due != null) {
-          s.emit(now, "gh", "github", null, 0, due);
+          s.emit(now, "gh", "github", null, 0, due, of);
         }
         s.dirty = true;
       });
@@ -913,7 +1025,7 @@ export async function startHub(port: number, dataPath: string, token: string, gh
     return server;
   }
   spawn(watchdog(store.clone(), logPath));
-  spawn(prLoop(store.clone(), repo, logPath));
+  spawn(prLoop(store.clone(), logPath));
   if (tunnel.mode !== "") {
     spawn(runTunnel(tunnel.mode, server.port, tunnel.publicUrl, store.clone(), logPath));
   }
@@ -932,8 +1044,8 @@ function hours(name: string, dflt: f64): i64 {
 
 // Reads the open PRs from GitHub (gh's login on this machine) into the ledger, when the GraphQL
 // rate limit left is at least CREW_PR_SYNC_MIN (default 500): the account shares 5,000 an hour
-// with the sessions. Returns how it went ("" = fine).
-async function syncPrs(store: shared<Mutex<Store>>, repo: string): Promise<string> {
+// with the sessions. `led`: the repository as the ledger writes it. Returns how it went ("" = fine).
+async function syncPrs(store: shared<Mutex<Store>>, repo: string, led: string): Promise<string> {
   const cut = repo.indexOf("/");
   if (cut <= 0) {
     return "no repository (crew hub --repo owner/name)";
@@ -973,7 +1085,11 @@ async function syncPrs(store: shared<Mutex<Store>>, repo: string): Promise<strin
     const complete = cursor === "";
     const got = open.length;
     store.with((s) => {
-      mergeSync(s, open, nowMs(), complete);
+      // Turned off while it was read: nothing comes back.
+      if (led !== "" && !followed(s).includes(led)) {
+        return;
+      }
+      mergeSync(s, open, nowMs(), complete, fresh(led));
       s.dirty = true;
     });
     return complete ? "" : `partial: the first ${got} open PRs (closed ones beyond them stay until a webhook says)`;
@@ -982,45 +1098,65 @@ async function syncPrs(store: shared<Mutex<Store>>, repo: string): Promise<strin
   }
 }
 
-// Every minute: a sync from GitHub when one is due (at start, every CREW_PR_SYNC_HOURS, default 1,
-// or when crew prs --sync asks), and every CREW_PR_REMIND_HOURS (default 2) a DUE line to the
-// maintainers listing what has needed action for CREW_PR_DUE_HOURS (default 1).
-async function prLoop(store: shared<Mutex<Store>>, repo: string, logPath: string): Promise<void> {
+// Every minute, for each repository the ledger follows: a sync from GitHub when one is due (at
+// start, every CREW_PR_SYNC_HOURS, default 1, or when crew prs --sync asks), and every
+// CREW_PR_REMIND_HOURS (default 2) a DUE line to its project's maintainers listing what has needed
+// action for CREW_PR_DUE_HOURS (default 1), unless the project wants no reminders.
+async function prLoop(store: shared<Mutex<Store>>, logPath: string): Promise<void> {
   await delay(5000);
   let started = true;
   while (true) {
     const now = nowMs();
     const syncEvery = hours("CREW_PR_SYNC_HOURS", 1.0);
     // Due by the clock, unless the last try failed less than 15 minutes ago (gh logged out, say):
-    // then the next try waits, instead of a gh call and a log line every minute.
-    const wanted: bool = store.with((s) => (s.s.prsSyncWanted ?? false) || (now - (s.s.prsSyncedAt ?? 0) >= syncEvery && now - (s.s.prsSyncTriedAt ?? 0) >= 900000));
-    if (repo !== "" && (started || wanted)) {
-      const note = await syncPrs(store.clone(), repo);
-      const n: i64 = store.with((s) => {
-        s.s.prsSyncWanted = false;
-        s.s.prsSyncNote = note;
-        s.s.prsSyncTriedAt = nowMs();
-        if (note === "" || note.startsWith("partial")) {
-          s.s.prsSyncedAt = nowMs();
-        }
+    // then the next try waits, instead of a gh call and a log line every minute. Lines of
+    // "<as the ledger writes it> <owner/name>", as one fresh string.
+    const first = started;
+    const due: string = store.with((s) => {
+      if (dropUnfollowed(s) > 0) {
         s.dirty = true;
-        return (s.s.prs ?? []).length as i64;
+      }
+      return fresh(followed(s).filter((x) => {
+        const y = syncOf(s, x);
+        return first || y.wanted || (now - y.at >= syncEvery && now - y.tried >= 900000);
+      }).map((x) => `${x} ${x !== "" ? x : s.hubRepo}`).join("\n"));
+    });
+    for (const line of due.split("\n").filter((x) => x.trim() !== "")) {
+      const led = line.slice(0, line.indexOf(" "));
+      const repo = line.slice(line.indexOf(" ") + 1);
+      const note = await syncPrs(store.clone(), repo, led);
+      const n: i64 = store.with((s) => {
+        const y = syncOf(s, fresh(led));
+        y.wanted = false;
+        y.note = fresh(note);
+        y.tried = nowMs();
+        if (note === "" || note.startsWith("partial")) {
+          y.at = nowMs();
+        }
+        saveSync(s, y);
+        s.dirty = true;
+        return prRows(s, false, led).length as i64;
       });
-      say(logPath, note === "" ? `prs: synced ${repo}, ${n} open` : `prs: ${note}`);
+      say(logPath, note === "" ? `prs: synced ${repo}, ${n} open` : `prs: ${repo}: ${note}`);
     }
     started = false;
     const remindEvery = hours("CREW_PR_REMIND_HOURS", 2.0);
     const dueMs = hours("CREW_PR_DUE_HOURS", 1.0);
     store.with((s) => {
       const t = nowMs();
-      if (t - (s.s.prsRemindedAt ?? 0) < remindEvery) {
-        return;
-      }
-      const text = dueText(s, t, dueMs);
-      if (text !== "") {
-        s.emit(t, "pr.due", "github", null, 0, text);
-        s.s.prsRemindedAt = t;
-        s.dirty = true;
+      for (const x of followed(s)) {
+        const y = syncOf(s, x);
+        const of = ledgerProject(s, x);
+        if (t - y.reminded < remindEvery || (s.project(of)?.follow ?? "") === "quiet") {
+          continue;
+        }
+        const text = dueText(s, t, dueMs, x);
+        if (text !== "") {
+          s.emit(t, "pr.due", "github", null, 0, text, of);
+          y.reminded = t;
+          saveSync(s, y);
+          s.dirty = true;
+        }
       }
     });
     await delay(60000);

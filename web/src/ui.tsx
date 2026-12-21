@@ -1,9 +1,16 @@
 // Small pieces every view uses.
 
-import { ghByRef, ghUrl, now, go, type View } from './store';
+import { st, ui, ghByRef, ghUrl, now, go, hashFor, openProjects, type View } from './store';
 import { heat, ago } from './util';
+import type { Tile as TileInfo, Tone } from './derive';
 
 const PATHS: Record<string, string> = {
+    home: 'M4 11 12 4l8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z',
+    messages: 'M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-9l-5 4v-4H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z',
+    memory: 'M6 3h9l4 4v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM9 11h6M9 15h6',
+    settings: 'M4 7h10M18 7h2M4 17h2M10 17h10M14 7a2 2 0 1 0 4 0 2 2 0 0 0-4 0zM6 17a2 2 0 1 0 4 0 2 2 0 0 0-4 0z',
+    down: 'm6 9 6 6 6-6',
+    lock: 'M7 11h10a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2zM8 11V8a4 4 0 0 1 8 0v3',
     overview: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
     sessions: 'M3 4h18v16H3zM7 9l3 3-3 3M13 15h4',
     tasks: 'M3 4h5v16H3zM10 4h5v11h-5zM17 4h4v7h-4z',
@@ -25,6 +32,38 @@ export const Icon = (name: keyof typeof PATHS | string, size = 18) => (
     <svg class="ic" width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
         <path d={PATHS[name] ?? ''} />
     </svg>
+);
+
+// A project's letter on its colour.
+export const Tile = (t: TileInfo, size = 22) => (
+    <span class="tile-mark" aria-hidden="true" style={`width:${size}px;height:${size}px;border-radius:${Math.max(5, Math.floor(size / 4))}px;background:${t.color};font-size:${Math.round(size * 0.55)}px`}>
+        {t.letter}
+    </span>
+);
+
+export const Chip = (tone: Tone, text: string, title = '') => (
+    <span class={`chip c-${tone}`} title={title || undefined}>
+        {text}
+    </span>
+);
+
+/** A link to a page of the dashboard: opens in place, and in a tab of its own as any link does. */
+export const To = (props: { view: View; arg?: string; project?: string; class?: string; title?: string; current?: boolean; label?: string; style?: string }, body: any) => (
+    <a
+        href={hashFor(props.view, props.arg ?? '', props.project ?? ui.project)}
+        class={props.class}
+        title={props.title}
+        style={props.style}
+        aria-label={props.label}
+        aria-current={props.current ? 'page' : undefined}
+        onClick={(e: MouseEvent) => {
+            if (e.metaKey || e.ctrlKey || e.shiftKey) return;
+            e.preventDefault();
+            go(props.view, props.arg ?? '', props.project ?? ui.project);
+        }}
+    >
+        {body}
+    </a>
 );
 
 // A "#n" with the latest GitHub line about it (PUSH, MERGED, QUEUE FAIL…).
@@ -53,6 +92,22 @@ export const Meter = (label: string, frac: number, title = '', text = '') => {
     );
 };
 
+// Which project a new session or task is for: only while the page shows all of them.
+export const ProjectField = (get: () => string) =>
+    st.projects.length > 0 && !ui.project && (
+        <label class="field">
+            Project
+            <select model={get} required>
+                <option value="">Choose…</option>
+                {openProjects.value.map((p) => (
+                    <option key={p.row.id} value={p.row.id}>
+                        {p.row.name}
+                    </option>
+                ))}
+            </select>
+        </label>
+    );
+
 // A section card: a titled box with an optional link or control on the right.
 export const Card = (props: { title: string; count?: string | number; right?: any; id?: string; class?: string }, body: any) => (
     <section class={`card ${props.class ?? ''}`} aria-labelledby={props.id}>
@@ -68,14 +123,14 @@ export const Card = (props: { title: string; count?: string | number; right?: an
 
 export const Link = (view: View, label: string, arg = '') => (
     <a
-        href={`#/${view}${arg ? `/${encodeURIComponent(arg)}` : ''}`}
+        href={hashFor(view, arg)}
         class="more"
         onClick={(e: Event) => {
             e.preventDefault();
             go(view, arg);
         }}
     >
-        {label} →
+        {label}
     </a>
 );
 
@@ -86,12 +141,25 @@ export const Ago = (ms: number, suffix = '') => (
     </span>
 );
 
-export const Header = (title: string, sub: string, right?: any) => (
+/** A page's title: the project's tile, what the page is, what it is for, its main button. */
+export const Header = (title: string, sub: any, right?: any, tile?: { of: TileInfo; size?: number }) => (
     <header class="page-head">
+        {tile && Tile(tile.of, tile.size ?? 36)}
         <div class="page-title">
             <h1>{title}</h1>
-            <p>{sub}</p>
+            {sub && <p>{sub}</p>}
         </div>
         {right}
     </header>
+);
+
+/** A row of choices of which one is taken. */
+export const Seg = <T extends string>(label: string, options: [T, string][], value: T, pick: (v: T) => void, cls = '') => (
+    <div class={`seg ${cls}`} role="group" aria-label={label}>
+        {options.map(([v, text]) => (
+            <button key={v} type="button" aria-pressed={value === v ? 'true' : 'false'} class={value === v ? 'on' : ''} onClick={() => pick(v)}>
+                {text}
+            </button>
+        ))}
+    </div>
 );

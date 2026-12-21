@@ -27,6 +27,7 @@ export function test_cloud_start_for_a_task() {
   const cmd = takeCommands(st, "pc")[0];
   assertEq(`${cmd.kind} ${cmd.session} ${cmd.model} ${cmd.dir}`, `cloud c1 fable ${REPO}`);
   assert(cmd.text.includes("crew started c1") && cmd.text.includes("the brief") && cmd.text.includes(`crew claim ${t.id}`));
+  assert(!cmd.text.includes("crew project"));
   cloudReport(st, "pc", "c1", "started", "cse_1", "", 3 * MIN);
   st.join("cloud-new", "vm", "linux", ["cloud"], "/x", 4 * MIN);
   cloudStarted(st, "cloud-new", "c1", 4 * MIN);

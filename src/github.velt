@@ -27,6 +27,17 @@ type Payload = {
   workflow_run?: Run;
 };
 
+type Repo = { repository?: { full_name?: string } };
+
+// The repository a delivery is about ("owner/name"), "" when it doesn't say.
+export function repoOf(body: string): string {
+  try {
+    return (JSON.parse<Repo>(body).repository?.full_name ?? "").clone();
+  } catch (e) {
+    return "";
+  }
+}
+
 export function verify(secret: string, body: string, signature: string | null): bool {
   if (secret === "") {
     return true;

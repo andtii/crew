@@ -146,8 +146,8 @@ crew pr unmark 3391
   `CREW_PR_SYNC_HOURS` (1) the hub reads the open PRs and their last 30 comments with one GraphQL
   query per 50 PRs, through `gh` on its machine, unless fewer than `CREW_PR_SYNC_MIN` (500) points
   are left this hour.
-- The dashboard's Pull requests page groups them by status in that order, each group folds away,
-  and the age of a due one turns red past a day.
+- The dashboard's Pull requests page (one per project) lists the due ones, the newest first, then
+  the rest folded away; the age of a due one turns red past a day.
 
 ## Sessions crew starts by itself
 
@@ -351,6 +351,63 @@ crew relieve s4 --now                           # crew hands over for it, from i
 ended. crew then writes the notes from the end of its transcript, what it held and where it
 worked (the successor is told to check git there first), and kills it. A plain `relieve` of such a
 session does the same. The dashboard has Relieve and Hand over now buttons.
+
+### Projects: several repositories on one hub
+
+One hub can serve several projects. Each has its own sessions, tasks, messages, questions,
+memories and coordinator; the machines, the subscriptions and the `owner` memory are shared. A hub
+without projects works as one crew, as before.
+
+```sh
+crew project add velt --name Velt --repo velt-lang/velt --dirs 'C:\Dev\velt,/Users/me/dev/velt'
+crew project add elmhood --name Elmhood --repo me/elmhood --dirs 'C:\Dev\elmhood'
+crew project                          # the projects, and which one you are in
+```
+
+A hub that already has work on it can sort itself: `crew project setup` shows which projects crew
+sees in the repositories, folders and memories, and `--yes` makes them. The dashboard's Setup page
+(No project in the sidebar) shows the same and lets you change it first. No session stops.
+
+- **The first project takes over everything the hub has**: sessions, tasks, memories, the
+  coordinator's setup, messages not read yet. Your own sessions in a folder it doesn't name stay
+  out. A later project takes what works in its folders or repository, but never another project's
+  coordinator. Move the rest by hand: `crew project move s630 elmhood` (with the sessions it
+  started and their tasks), `crew memory move velt/elmhood elmhood/crew`, and
+  `crew coordinator set s630` for a session that leads a project without having the role.
+- **Where a session belongs**: a spawned session works in its starter's project (`--in <id>` from
+  you or your own session); one you start yourself gets the project whose folder it is in, else it
+  is in none and only hears what is sent to it or to everyone until `crew project use <id>`.
+- **Messages stay in their project**: `all`, `tag:`, `machine:` and `coordinator` mean the sender's
+  project; a name in another project is refused. Coordinators reach each other with
+  `crew send elmhood:coordinator "..."`, marked with where it came from. `--between` says whether
+  they may: `coordinators` (the default), `ask` (each message waits for your yes, as a question on
+  the dashboard) or `none`. The stricter of the two projects holds.
+- **Memories** are per project: `crew memory crew` is your own project's, `crew memory velt/crew`
+  another's to read. Sessions write only their own project's; only you change the shared ones.
+  `crew memory copy velt/crew sigx` gives another project a copy to edit down; `crew project add
+  sigx --from velt` starts one with all of them.
+- **GitHub**: webhook events go to the project whose repository they are about. The PR ledger
+  follows the hub's repository (`crew hub --repo`) and every project's; its reminders go to that
+  project's coordinator. `--prs quiet` keeps reading without reminders, `--prs off` stops.
+- **Shares**: `crew project set velt --shares pc=9,mac=1` keeps that many sessions on a machine for
+  a project. Others may borrow what it leaves unused; a project over its share starts nothing new
+  while another needs its own, and asks you for one more. `--profiles a,b` limits the subscriptions its
+  sessions may use.
+- **New sessions** start with the project's `--model` and `--mode` where it has them, else the
+  crew's; its cloud sessions work in `--repo`, or in `--cloud-repo` if that is another. They are
+  told their project and given its `crew` memory, like the ones on your machines.
+- **Done with one?** `crew project set velt --archive on` stops its coordinator and takes it off the
+  sidebar; memories and history stay, and `--archive off` brings it back.
+- `crew who`, `tasks`, `sessions`, `memories` and `cloud` show your project's; `--in <id>` another's,
+  `--in all` everything.
+- **The dashboard**: Home lists what needs you in any project, then how each one is doing. Each
+  project has its own overview, sessions, tasks, pull requests, messages, memory and settings in
+  the sidebar (on a phone: the name at the top switches project). Fleet > Shares shows who uses
+  the machines and subscriptions.
+
+Only you (the dashboard, or your own session on a machine tagged `trusted` or `maintainer`) add,
+change and move projects. An older `crew` on another machine keeps working with a hub that has
+projects; it only lacks the new commands.
 
 ### Tasks for the coordinator
 
@@ -711,7 +768,7 @@ random one.
 `note`, `done`, `fail`, `unclaim`, `cancel`, `assign`, `wait`, `send`, `inbox`, `watch`, `hub`,
 `runner`, `runners`, `spawn`, `sessions`, `log`, `say`, `interrupt`, `stop`, `kill`, `profile`,
 `profiles`, `usage`, `handoff`, `machines`, `alerts`, `relieve`, `handoffs`, `install-hooks`,
-`dist`.
+`dist`, `project`, `memory`, `memories`, `coordinator`.
 
 ## Develop
 
