@@ -1,6 +1,7 @@
 import { emptyState, Store, Session, ProfileInfo, OPERATOR } from "../src/store";
-import { stallCheck, wakeIdle, runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory, plausibleDir, mayControlSession, folderFor, removeSessions } from "../src/fleet";
-import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, writeSystemPrompt, usageRequestFrame, parseUsageAnswer, checkImages } from "../src/claude";
+import { stallCheck, runnerJoin, takeCommands, spawnSession, spawnCloud, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory, plausibleDir, mayControlSession, folderFor, removeSessions, summary, wakeIdle, setDefaultModel, crewModel, setSessionModel, setSessionEffort } from "../src/fleet";
+import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, usageRequestFrame, parseUsageAnswer, checkImages, writeSystemPrompt } from "../src/claude";
+import { relayBatch, relayLine } from "../src/session";
 import { readFileSync } from "velt/fs";
 import { tmpdir, platform } from "velt/os";
 import { goFirst } from "../src/machine";
@@ -1032,6 +1033,175 @@ export function test_stall_and_name_clash() {
   assertEq(st.s.events.filter((e) => e.text.startsWith("two sessions use the crew name")).length, 0);
   st.join("mac-x", "pc", "win32", ["windows"], "/y", 20000);
   assertEq(st.s.events.filter((e) => e.text.startsWith("two sessions use the crew name mac-x")).length, 1);
+}
+
+// Lists and the dashboard tell a Codex session by its engine.
+export function test_summary_keeps_the_engine() {
+  const s = summary({ id: "s1", runner: "r", os: "darwin", dir: "/d", by: "op", title: "t", mode: "auto", model: "", profile: "codex", agent: "r-s1", status: "idle", claudeId: "", cost: 0.0, turns: 1, exit: "", created: 0, updated: 0, lines: [], nextLine: 0, engine: "codex" });
+  assertEq(s.engine ?? "", "codex");
+}
+
+function codexInfo(name: string): ProfileInfo {
+  return { name, note: "", account: "", loggedIn: true, limitedUntil: 0, limit: "", engine: "codex" };
+}
+
+// --engine codex (or a Codex model) takes a Codex profile, with --profile any too; its start
+// command says so; a Claude profile asked for with --engine codex is refused, and so is an
+// effort Codex doesn't have.
+export function test_codex_spawn_picks_a_codex_profile() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("default", true), codexInfo("codex")]);
+  const a = spawnSession(st, "lead", null, null, "", "one", "", "", "", 0, "any", false, "", [], "", false, "", "", "codex");
+  assertEq(a.engine ?? "", "codex");
+  assertEq(a.profile ?? "", "codex");
+  const cmds = takeCommands(st, "mac");
+  assertEq(cmds[cmds.length - 1].engine ?? "", "codex");
+  const b = spawnSession(st, "lead", null, null, "", "two", "", "gpt-5-codex", "", 0);
+  assertEq(b.engine ?? "", "codex");
+  assertEq(b.profile ?? "", "codex");
+  const c = spawnSession(st, "lead", null, null, "", "three", "", "", "", 0, "any");
+  assertEq(c.engine ?? "claude", "claude");
+  assertEq(c.profile ?? "", "default");
+  let refused = false;
+  try {
+    spawnSession(st, "lead", null, null, "", "x", "", "", "", 0, "default", false, "", [], "", false, "", "", "codex");
+  } catch (e) {
+    refused = e.status === 400 || e.status === 409;
+  }
+  assert(refused);
+  refused = false;
+  try {
+    spawnSession(st, "lead", null, null, "", "x", "", "", "", 0, "codex", false, "", [], "", false, "ultra-mega", "", "codex");
+  } catch (e) {
+    refused = e.status === 400;
+  }
+  assert(refused);
+  // Codex's own levels are fine.
+  const d = spawnSession(st, "lead", null, null, "", "four", "", "", "", 0, "codex", false, "", [], "", false, "minimal", "", "codex");
+  assertEq(d.effort ?? "", "minimal");
+}
+
+// A Codex session hears its messages from its runner, so the hub doesn't wake it with a say;
+// a Claude Code session still is.
+export function test_codex_session_is_not_woken_by_the_hub() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("default", true), codexInfo("codex")]);
+  const cx = spawnSession(st, "lead", null, null, "", "one", "", "", "", 0, "codex");
+  const cl = spawnSession(st, "lead", null, null, "", "two", "", "", "", 0, "default");
+  takeCommands(st, "mac");
+  report(st, "mac", cx.id, [], "idle", "", -1.0, "", "/x", 10);
+  report(st, "mac", cl.id, [], "idle", "", -1.0, "", "/x", 10);
+  const since = st.s.events[st.s.events.length - 1].seq;
+  st.emit(20, "msg", "lead", cx.agent, 0, "hi codex");
+  st.emit(20, "msg", "lead", cl.agent, 0, "hi claude");
+  assertEq(wakeIdle(st, since, 30), 1);
+  const said = takeCommands(st, "mac").filter((c) => c.kind === "say");
+  assertEq(said.length, 1);
+  assertEq(said[0].session, cl.id);
+}
+
+// The crew's default model is per engine: a Codex model is the Codex sessions' default and no
+// Claude session's, and a Codex session refuses a Claude model.
+export function test_codex_default_model_and_switch() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("default", true), codexInfo("codex")]);
+  setDefaultModel(st, OPERATOR, "gpt-5-codex", 0);
+  setDefaultModel(st, OPERATOR, "opus", 0);
+  assertEq(st.s.defaultCodexModel ?? "", "gpt-5-codex");
+  assertEq(st.s.defaultModel ?? "", "opus");
+  assertEq(crewModel(st, "", "", "codex"), "gpt-5-codex");
+  assertEq(crewModel(st, "", "", "claude"), "opus");
+  const cx = spawnSession(st, "lead", null, null, "", "one", "", "", "", 0, "codex");
+  assertEq(cx.model, "gpt-5-codex");
+  let refused = false;
+  try {
+    setSessionModel(st, "lead", cx.id, "sonnet", 10);
+  } catch (e) {
+    refused = e.status === 400;
+  }
+  assert(refused);
+  setDefaultModel(st, OPERATOR, "none", 0, "codex");
+  assertEq(st.s.defaultCodexModel ?? "", "");
+  assertEq(st.s.defaultModel ?? "", "opus");
+}
+
+// A Codex session handing over gets a Codex successor.
+export function test_codex_handoff_keeps_the_engine() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("default", true), codexInfo("codex"), codexInfo("codex-two")]);
+  const cx = spawnSession(st, "lead", null, null, "", "one", "", "", "", 0, "codex");
+  takeCommands(st, "mac");
+  report(st, "mac", cx.id, [], "working", "", -1.0, "", "/x", 10);
+  const h = handoff(st, cx.agent, "carry on", null, null, "", "", "", "", false, 20);
+  assertEq(h.successor.engine ?? "", "codex");
+  assert((h.successor.profile ?? "").startsWith("codex"));
+}
+
+// A Codex login lists its models and the efforts each takes: crew refuses what it doesn't list,
+// and a model switch drops an effort the new model doesn't take.
+export function test_codex_models_and_efforts_per_model() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [codexInfo("codex")]);
+  applyUsage(st, "mac", "codex", [], 0, "plus", "no windows", true, [
+    { id: "gpt-a", label: "GPT-A", efforts: ["low", "medium", "max", "ultra"], isDefault: true, effort: "medium" },
+    { id: "gpt-b", label: "GPT-B", efforts: ["low", "medium"], isDefault: false, effort: "low" },
+  ]);
+  assertEq(profileRows(st, 0)[0].models.length, 2);
+  // The list outlives the runner's next poll.
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 5, [], [codexInfo("codex")]);
+  assertEq(profileRows(st, 5)[0].models.length, 2);
+  let refused = "";
+  try {
+    spawnSession(st, "lead", null, null, "", "x", "", "", "", 10, "codex", false, "", [], "", false, "minimal", "", "codex");
+  } catch (e) {
+    refused = e.message;
+  }
+  assert(refused.includes("doesn't take effort minimal"));
+  refused = "";
+  try {
+    spawnSession(st, "lead", null, null, "", "x", "", "gpt-zzz", "", 10, "codex");
+  } catch (e) {
+    refused = e.message;
+  }
+  assert(refused.includes("has no model gpt-zzz"));
+  const s = spawnSession(st, "lead", null, null, "", "x", "", "", "", 10, "codex", false, "", [], "", false, "ultra", "", "codex");
+  assertEq(s.effort ?? "", "ultra");
+  refused = "";
+  try {
+    setSessionEffort(st, "lead", s.id, "minimal", 20);
+  } catch (e) {
+    refused = e.message;
+  }
+  assert(refused.includes("doesn't take effort minimal"));
+  setSessionModel(st, "lead", s.id, "gpt-b", 30);
+  assertEq(s.model, "gpt-b");
+  assertEq(s.effort ?? "", "");
+}
+
+// A Codex login with more usage left doesn't draw work nobody asked Codex for: not a spawn with
+// --profile any, not a handover from a person's own Claude window, not a cloud session.
+export function test_an_idle_codex_login_draws_no_claude_work() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("default", true), codexInfo("codex")]);
+  applyUsage(st, "mac", "default", [{ window: "seven_day", utilization: 0.6, resetsAt: 9000000, status: "" }], 0);
+  applyUsage(st, "mac", "codex", [{ window: "seven_day", utilization: 0.1, resetsAt: 9000000, status: "" }], 0);
+  const a = spawnSession(st, "lead", null, null, "", "one", "", "", "", 0, "any");
+  assertEq(a.profile ?? "", "default");
+  const h = handoff(st, "someone", "go on", null, null, "any", "", "", "", false, 0);
+  assertEq(h.successor.profile ?? "", "default");
+  const c = spawnCloud(st, OPERATOR, "do it", 0, "", "", "https://github.com/a/b", 0);
+  assertEq(c.profile, "default");
+  // Named, Codex still runs.
+  assertEq(spawnSession(st, "lead", null, null, "", "two", "", "", "", 0, "any", false, "", [], "", false, "", "", "codex").profile ?? "", "codex");
+}
+
+// What a relay hands Codex at once stays under Windows' command line limit.
+export function test_relay_batches() {
+  assertEq(relayBatch(["a", "b"]), 2);
+  assertEq(relayBatch(["x".repeat(15000), "y".repeat(15000)]), 1);
+  assertEq(relayBatch(["x".repeat(25000)]), 1);
+  assert(relayLine("x".repeat(50000)).length < 20200);
+  assertEq(relayLine("short"), "short");
 }
 
 // Windows: the process goes before the builds; elsewhere nothing is done.

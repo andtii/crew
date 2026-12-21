@@ -1,0 +1,169 @@
+import { parseCodex, CodexTrack, threadFrame, turnFrame, steerFrame, interruptFrame, initFrames, snapshotWindows, windowFor, codexModel, validCodexEffort, codexSandbox, loginFrame, crewHooksToTrust, trustFrame, hooksListFrame, parseModels, effortsOf, modelsFrame } from "../src/codex";
+import { readFileSync } from "velt/fs";
+
+// A real turn of Codex CLI 0.179 (account, limits, a thread, a shell command and the answer),
+// read line by line as the runner reads it.
+export function test_a_real_turn() {
+  const t = new CodexTrack();
+  const lines: string[] = [];
+  let thread = "";
+  let turn = "";
+  let ended = false;
+  let account = "";
+  let plan = "";
+  let context = -1.0;
+  let windows = 0;
+  for (const l of readFileSync("tests/fixtures/codex-turn.jsonl").split("\n")) {
+    const f = parseCodex(l, t);
+    for (const o of f.lines) {
+      lines.push(`${o.kind}: ${o.text}`);
+    }
+    if (f.threadId !== "") thread = f.threadId;
+    if (f.turnId !== "") turn = f.turnId;
+    if (f.turnEnded) ended = true;
+    if (f.account !== "") account = f.account;
+    if (f.plan !== "") plan = f.plan;
+    if (f.context >= 0.0) context = f.context;
+    if (f.usage.length > 0) windows = f.usage.length;
+    assertEq(f.reply, "");
+  }
+  assertEq(thread, "01a299a4-60bb-7e00-96d8-73ab2f02cda9");
+  assertEq(turn, "01a299a4-6c76-7021-b7ca-71d53c23cf27");
+  assert(ended);
+  assertEq(account, "someone@example.com");
+  assertEq(plan, "prolite");
+  assertEq(context, 12124.0);
+  assertEq(windows, 1);
+  assertEq(lines.join("\n"), "assistant: I’ll run the command now.\ntool: Bash: echo hi > x.txt && ls\ntool-result: probe.py\nturn.log\nx.txt\nassistant: done\nresult: turn done, 5 s");
+}
+
+// The weekly window comes out as Claude's seven_day, the five-hour one as five_hour.
+export function test_rate_limit_windows() {
+  assertEq(windowFor(300.0), "five_hour");
+  assertEq(windowFor(10080.0), "seven_day");
+  assertEq(windowFor(1440.0), "1_day");
+  const snap = JsonValue.parse(`{"primary":{"usedPercent":42,"windowDurationMins":300,"resetsAt":1798000000},"secondary":{"usedPercent":100,"windowDurationMins":10080,"resetsAt":1798469822},"rateLimitReachedType":"weekly"}`);
+  const ws = snapshotWindows(snap);
+  assertEq(ws.length, 2);
+  assertEq(ws[0].window, "five_hour");
+  assertEq(ws[0].utilization, 0.42);
+  assertEq(ws[0].resetsAt, 1798000000000);
+  assertEq(ws[0].status, "allowed");
+  assertEq(ws[1].status, "rejected");
+  // A limit hit in a session's stream: the profile is out until the window resets.
+  const f = parseCodex(`{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":1798000000},"secondary":null,"planType":"plus","rateLimitReachedType":"primary"}}}`, new CodexTrack());
+  assertEq(f.limitUntil, 1798000000.0);
+  assertEq(f.lines[0].kind, "limit");
+}
+
+// Nobody answers an approval in a headless session: it is declined, and said so.
+export function test_server_requests_are_answered() {
+  const t = new CodexTrack();
+  const a = parseCodex(`{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"x","turnId":"y","itemId":"z","command":"rm -rf /"}}`, t);
+  assertEq(a.reply, `{"id":7,"result":{"decision":"decline"}}\n`);
+  assert(a.lines[0].text.includes("rm -rf /"));
+  const q = parseCodex(`{"id":"q1","method":"item/tool/requestUserInput","params":{"threadId":"x","turnId":"y","itemId":"z","questions":[]}}`, t);
+  assertEq(q.reply, `{"id":"q1","result":{"answers":{}}}\n`);
+  const other = parseCodex(`{"id":9,"method":"something/new","params":{}}`, t);
+  assert(other.reply.includes(`"error"`));
+}
+
+// A sub-agent's lines nest under the call that spawned it; its turn's end isn't the session's.
+export function test_sub_agents() {
+  const t = new CodexTrack();
+  t.thread = "main";
+  const spawn = parseCodex(`{"method":"item/started","params":{"threadId":"main","turnId":"t","item":{"type":"collabAgentToolCall","id":"call1","tool":"spawnAgent","status":"inProgress","senderThreadId":"main","receiverThreadIds":["child"],"prompt":"Look at the tests\\nand more","agentsStates":{}}}}`, t);
+  assertEq(spawn.lines[0].kind, "agent");
+  assertEq(spawn.lines[0].text, "Look at the tests");
+  assertEq(spawn.lines[0].ref ?? "", "call1");
+  const said = parseCodex(`{"method":"item/completed","params":{"threadId":"child","turnId":"c","item":{"type":"agentMessage","id":"m","text":"found two"}}}`, t);
+  assertEq(said.lines[0].sub ?? "", "call1");
+  const done = parseCodex(`{"method":"turn/completed","params":{"threadId":"child","turn":{"id":"c","status":"completed","error":null}}}`, t);
+  assert(!done.turnEnded);
+  const mine = parseCodex(`{"method":"turn/completed","params":{"threadId":"main","turn":{"id":"t","status":"interrupted","error":null}}}`, t);
+  assert(mine.turnEnded);
+  assertEq(mine.lines[0].text, "turn interrupted");
+}
+
+// A failed turn on the subscription's limit marks the profile.
+export function test_usage_limit_error() {
+  const t = new CodexTrack();
+  t.thread = "main";
+  const f = parseCodex(`{"method":"turn/completed","params":{"threadId":"main","turn":{"id":"t","status":"failed","error":{"message":"You've hit your usage limit.","codexErrorInfo":"usageLimitExceeded"}}}}`, t);
+  assert(f.turnEnded);
+  assert(f.failed);
+  assertEq(f.limitUntil, 0.0);
+  assertEq(f.lines.map((l) => l.kind).join(","), "error,limit");
+}
+
+export function test_requests() {
+  const start = JsonValue.parse(threadFrame("thread", "/w", "bypassPermissions", "gpt-6.3-astra", "be brief", "").trim());
+  assertEq(start.get("method")?.asString() ?? "", "thread/start");
+  assertEq(start.get("params")?.get("sandbox")?.asString() ?? "", "danger-full-access");
+  assertEq(start.get("params")?.get("developerInstructions")?.asString() ?? "", "be brief");
+  const resume = JsonValue.parse(threadFrame("thread", "/w", "auto", "", "", "abc").trim());
+  assertEq(resume.get("method")?.asString() ?? "", "thread/resume");
+  assertEq(resume.get("params")?.get("threadId")?.asString() ?? "", "abc");
+  assert(resume.get("params")?.get("model") == null);
+  const turn = JsonValue.parse(turnFrame("turn-1", "abc", "hi \"there\"", [{ mediaType: "image/png", data: "AAAA" }], "", "high", "auto", ["/h/.crew"]).trim());
+  const input = turn.get("params")?.get("input");
+  assertEq(input?.len() ?? 0, 2);
+  assertEq(input?.at(0)?.get("url")?.asString() ?? "", "data:image/png;base64,AAAA");
+  assertEq(input?.at(1)?.get("text")?.asString() ?? "", "hi \"there\"");
+  assertEq(turn.get("params")?.get("effort")?.asString() ?? "", "high");
+  const sp = turn.get("params")?.get("sandboxPolicy");
+  assertEq(sp?.get("type")?.asString() ?? "", "workspaceWrite");
+  assertEq(sp?.get("networkAccess")?.asBool() ?? false, true);
+  assertEq(sp?.get("writableRoots")?.at(0)?.asString() ?? "", "/h/.crew");
+  assert(steerFrame("s1", "abc", "t", "more", []).includes(`"expectedTurnId":"t"`));
+  assert(interruptFrame("i1", "abc", "t").includes(`"turn/interrupt"`));
+  assertEq(initFrames().split("\n").length, 3);
+  assert(loginFrame("login").includes("chatgptDeviceCode"));
+  assertEq(codexSandbox("plan"), "read-only");
+}
+
+export function test_models_and_efforts() {
+  assert(codexModel("gpt-6.3-astra"));
+  assert(codexModel("o4-mini"));
+  assert(codexModel("gpt-5-codex"));
+  assert(!codexModel("opus"));
+  assert(!codexModel("claude-opus-5-5"));
+  assert(validCodexEffort("ultra"));
+  assert(!validCodexEffort("huge"));
+}
+
+// install-hooks trusts crew's own hooks in Codex, and only those not trusted at their hash yet.
+export function test_trust_crew_hooks() {
+  const listed = `{"id":"hooks","result":{"data":[{"cwd":"/h","hooks":[`
+    + `{"key":"/h/hooks.json:session_start:0:0","command":"\\"/bin/crew\\" session-start --engine codex","currentHash":"sha256:aa","trustStatus":"untrusted"},`
+    + `{"key":"/h/hooks.json:session_end:0:0","command":"\\"/bin/crew\\" session-end --engine codex","currentHash":"sha256:bb","trustStatus":"trusted"},`
+    + `{"key":"/h/hooks.json:pre_tool_use:0:0","command":"someone else","currentHash":"sha256:cc","trustStatus":"untrusted"}]}]}}`;
+  const todo = crewHooksToTrust(listed);
+  assertEq(todo.size, 1);
+  assertEq(todo.get("/h/hooks.json:session_start:0:0") ?? "", "sha256:aa");
+  const f = JsonValue.parse(trustFrame("trust", todo));
+  assertEq(f.get("method")?.asString() ?? "", "config/batchWrite");
+  const edit = f.get("params")?.get("edits")?.at(0);
+  assertEq(edit?.get("keyPath")?.asString() ?? "", "hooks.state");
+  assertEq(edit?.get("mergeStrategy")?.asString() ?? "", "upsert");
+  assertEq(edit?.get("value")?.get("/h/hooks.json:session_start:0:0")?.get("trusted_hash")?.asString() ?? "", "sha256:aa");
+  assertEq(crewHooksToTrust(`{"id":"hooks","error":{"message":"no"}}`).size, 0);
+  assert(hooksListFrame("hooks", "/h").includes(`"cwds":["/h"]`));
+}
+
+// model/list: the models a person picks from, each with its own efforts; the hidden ones aren't.
+export function test_model_list() {
+  const answer = `{"id":"models","result":{"data":[`
+    + `{"id":"gpt-a","model":"gpt-a","displayName":"GPT-A","isDefault":true,"hidden":false,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"low","description":"x"},{"reasoningEffort":"max","description":"y"}]},`
+    + `{"id":"gpt-b","model":"gpt-b","displayName":"GPT-B","isDefault":false,"hidden":false,"defaultReasoningEffort":"low","supportedReasoningEfforts":[{"reasoningEffort":"low","description":"x"}]},`
+    + `{"id":"gpt-h","model":"gpt-h","displayName":"H","isDefault":false,"hidden":true,"defaultReasoningEffort":"low","supportedReasoningEfforts":[]}],"nextCursor":null}}`;
+  const ms = parseModels(answer);
+  assertEq(ms.map((m) => m.id).join(","), "gpt-a,gpt-b");
+  assertEq(ms[0].label, "GPT-A");
+  assert(ms[0].isDefault);
+  assertEq(effortsOf(ms, "").join(","), "low,max");
+  assertEq(effortsOf(ms, "gpt-b").join(","), "low");
+  assertEq(effortsOf(ms, "gpt-x").length, 0);
+  assertEq(parseModels(`{"id":"models","error":{"message":"no"}}`).length, 0);
+  assert(modelsFrame("models").includes(`"method":"model/list"`));
+}

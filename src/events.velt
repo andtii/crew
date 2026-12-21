@@ -1,0 +1,80 @@
+// What `crew watch` prints for an event, one line each; a Codex session gets the same lines from
+// its runner (runner.velt).
+
+import { Event } from "./store";
+
+export function eventLine(e: Event): string {
+  const task = e.task > 0 ? ` #${e.task}` : "";
+  switch (e.kind) {
+    case "msg":
+      return `MSG from ${e.from}${e.to == null ? " (to all)" : (e.to ?? "").startsWith("tag:") || (e.to ?? "").startsWith("machine:") ? ` (to ${e.to ?? ""})` : ""}: ${e.text}`;
+    case "cloud":
+      return `CLOUD${task} ${e.text}`;
+    case "task.new":
+      return `NEW TASK${task} from ${e.from}: ${e.text}  (crew show ${e.task}; crew claim ${e.task})`;
+    case "task.claimed":
+      return `CLAIMED${task} by ${e.from}: ${e.text}`;
+    case "task.note":
+      return `NOTE${task} from ${e.from}: ${e.text}`;
+    case "task.done":
+      return `DONE${task} by ${e.from} (crew show ${e.task}): ${firstLine(e.text)}`;
+    case "task.failed":
+      return `FAILED${task} by ${e.from} (crew show ${e.task}): ${firstLine(e.text)}`;
+    case "task.cancelled":
+      return `CANCELLED${task} by ${e.from}: ${e.text}`;
+    case "task.released":
+      return `RELEASED${task} by ${e.from}: ${e.text}`;
+    case "join":
+      return `JOIN ${e.text}`;
+    case "gh":
+      return e.text;
+    case "session.new":
+      return `SESSION NEW by ${e.from}: ${e.text}`;
+    case "session.started":
+      return `SESSION STARTED ${e.text}`;
+    case "session.idle":
+      return `SESSION IDLE ${e.text}`;
+    case "session.exited":
+      return `SESSION ENDED ${e.text}`;
+    case "session.limit":
+      return `SESSION LIMIT ${e.text}`;
+    case "session.stalled":
+      return `SESSION STALLED ${e.text}`;
+    case "alert":
+      return `ALERT ${e.text}`;
+    case "alert.resolved":
+      return `ALERT ${e.text}`;
+    case "usage.low":
+      return `USAGE LOW ${e.text}`;
+    case "handoff":
+      return `HANDOFF ${e.text}`;
+    case "runner":
+      return `RUNNER ${e.text}`;
+    case "pr.due":
+      return e.text;
+    case "question":
+      return `QUESTION ${e.text}  (crew questions; crew answer <id> <n|text>)`;
+    case "remind":
+      return `REMIND ${e.text}`;
+    case "answer":
+      return `ANSWER ${e.text}`;
+    case "login.open":
+    case "login.done":
+    case "login.failed":
+      return `LOGIN ${e.text}`;
+    case "preview":
+      return `PREVIEW ${e.text}`;
+    default:
+      return `${e.kind}${task} ${e.from}: ${e.text}`;
+  }
+}
+
+function firstLine(s: string): string {
+  const l = s.split("\n")[0];
+  return l.length > 160 ? `${l.slice(0, 157)}...` : l;
+}
+
+// What a Codex session is told of events (one message, as a [crew] line or a list of them).
+export function crewText(lines: string[]): string {
+  return `[crew] ${lines.length === 1 ? lines[0] : `\n${lines.join("\n")}`}`;
+}

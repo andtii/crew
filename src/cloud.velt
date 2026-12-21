@@ -118,8 +118,9 @@ fi
 type HookCmd = { type: string; command: string; timeout: i64 };
 
 // Adds crew's SessionStart/SessionEnd/Stop hooks to a settings.json text, keeping every other hook and
-// setting and replacing an older crew hook. Returns the new text.
-export function withHooks(text: string, exe: string): string {
+// setting and replacing an older crew hook. Returns the new text. A Codex home's hooks.json has
+// the same form; there crew has no Stop hook (a relay brings the crew's events, not a watch).
+export function withHooks(text: string, exe: string, engine: string = "claude"): string {
   let v = JsonValue.object();
   if (text.trim() !== "") {
     v = JsonValue.parse(text);
@@ -127,6 +128,7 @@ export function withHooks(text: string, exe: string): string {
   // get() hands out a copy: the hooks are changed here and set back at the end.
   const found = v.get("hooks");
   const hooks = found != null && found.isObject() ? found : JsonValue.object();
+  const codex = engine === "codex";
   const pairs: string[][] = [["SessionStart", "session-start", "10"], ["SessionEnd", "session-end", "5"], ["Stop", "session-stop", "5"]];
   for (const pr of pairs) {
     const ev = pr[0];
@@ -155,13 +157,17 @@ export function withHooks(text: string, exe: string): string {
         }
       }
     }
-    const cmd: HookCmd = { type: "command", command: `"${exe}" ${sub}`, timeout: parseInt(pr[2], 10) as i64 };
-    const entry = JsonValue.object();
-    const list = JsonValue.array();
-    list.push(JsonValue.from(cmd));
-    entry.set("hooks", list);
-    keep.push(entry);
-    hooks.set(ev, keep);
+    if (!(codex && ev === "Stop")) {
+      const cmd: HookCmd = { type: "command", command: `"${exe}" ${sub}${codex ? " --engine codex" : ""}`, timeout: parseInt(pr[2], 10) as i64 };
+      const entry = JsonValue.object();
+      const list = JsonValue.array();
+      list.push(JsonValue.from(cmd));
+      entry.set("hooks", list);
+      keep.push(entry);
+    }
+    if (keep.len() > 0 || was != null) {
+      hooks.set(ev, keep);
+    }
   }
   v.set("hooks", hooks);
   return `${v.stringify()}\n`;
@@ -169,16 +175,16 @@ export function withHooks(text: string, exe: string): string {
 
 // `crew install-hooks [--project]`: the hooks in every Claude Code config directory of this user
 // (~/.claude, ~/.claude-*, $CLAUDE_CONFIG_DIR), or with --project in ./.claude/settings.json.
-export function installHooks(dirs: string[], exe: string): string[] {
+export function installHooks(dirs: string[], exe: string, engine: string = "claude"): string[] {
   const done: string[] = [];
   for (const d of dirs) {
     mkdirSync(d, { recursive: true });
-    const path = `${d}/settings.json`;
+    const path = engine === "codex" ? `${d}/hooks.json` : `${d}/settings.json`;
     const before = existsSync(path) ? readFileSync(path) : "";
     if (before !== "" && !existsSync(`${path}.bak`)) {
       writeFileSync(`${path}.bak`, before);
     }
-    writeFileSync(path, withHooks(before, exe));
+    writeFileSync(path, withHooks(before, exe, engine));
     done.push(path);
   }
   return done;

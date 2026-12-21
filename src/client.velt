@@ -173,12 +173,18 @@ export function sessionName(sid: string): string {
   // Every cloud container is called "vm": a cloud session is cloud-<id>.
   const h = cloudSessionId() !== "" ? "cloud" : slug(hostname().split(".")[0]);
   const base = h === "" ? "agent" : h;
-  return sid !== "" ? `${base}-${slug(sid).slice(0, 4)}` : base;
+  // A Codex thread id is a UUIDv7, which starts with the time: its random end tells sessions apart.
+  const id = slug(sid);
+  const v7 = id.length === 36 && id[14] === "7";
+  return sid !== "" ? `${base}-${v7 ? id.slice(32) : id.slice(0, 4)}` : base;
 }
 
 // The Claude Code profile this session runs under: "default" for ~/.claude, <name> for
 // ~/.claude-<name>, else the config directory's own name.
 export function profileName(): string {
+  if (isCodex()) {
+    return codexProfileName(process.env.CODEX_HOME ?? "");
+  }
   const dir = (process.env.CLAUDE_CONFIG_DIR ?? "").replace(/[\\/]+$/, "");
   if (dir === "") {
     return "default";
@@ -187,8 +193,42 @@ export function profileName(): string {
   return base === ".claude" ? "default" : base.startsWith(".claude-") ? base.slice(8) : base;
 }
 
+// Codex sets CODEX_THREAD_ID for every command it runs, so it wins: Codex runs them from its
+// app-server daemon, whose environment is whatever started it first (a Claude Code terminal's,
+// with CLAUDE_CODE_SESSION_ID, as likely as any).
 export function sessionId(): string {
-  return process.env.CLAUDE_CODE_SESSION_ID ?? "";
+  const codex = process.env.CODEX_THREAD_ID ?? "";
+  return codex !== "" ? codex : (process.env.CLAUDE_CODE_SESSION_ID ?? "");
+}
+
+// A Codex session crew didn't start runs its commands and hooks from Codex's daemon, whose
+// environment came from whatever terminal started it: a CREW_AS or CREW_NAME there is another
+// session's, so its thread names it instead. (crew's runner sets CREW_SESSION for its own.)
+export function inheritedIdentity(): bool {
+  return (process.env.CODEX_THREAD_ID ?? "") !== "" && (process.env.CREW_SESSION ?? "") === "";
+}
+
+// Run by Codex (it sets CODEX_THREAD_ID; crew's runner sets CREW_ENGINE), not by Claude Code.
+export function isCodex(): bool {
+  if ((process.env.CODEX_THREAD_ID ?? "") !== "") {
+    return true;
+  }
+  return (process.env.CLAUDE_CODE_SESSION_ID ?? "") === "" && (process.env.CREW_ENGINE ?? "") === "codex";
+}
+
+// The Codex profile of a CODEX_HOME, named as the runner names it: "codex" for ~/.codex (or none
+// set), codex-<name> for ~/.codex-<name>, else the directory's own name.
+export function codexProfileName(dir0: string): string {
+  let dir = dir0;
+  while (dir.endsWith("/") || dir.endsWith("\\")) {
+    dir = dir.slice(0, dir.length - 1);
+  }
+  if (dir === "") {
+    return "codex";
+  }
+  const cut = Math.max(dir.lastIndexOf("/"), dir.lastIndexOf("\\"));
+  const base = dir.slice(cut + 1);
+  return base === ".codex" ? "codex" : base.startsWith(".codex-") ? `codex-${base.slice(7)}` : base;
 }
 
 // True when the name came from the session id, so the caller registers it on first use.
@@ -242,11 +282,12 @@ export function whoAmI(flag: string | null): string {
   if (flag != null && flag !== "") {
     return flag;
   }
+  const stray = inheritedIdentity();
   const env = process.env.CREW_AS;
-  if (env != null && env !== "") {
+  if (env != null && env !== "" && !stray) {
     return env;
   }
-  const named = setting("CREW_NAME");
+  const named = stray ? "" : setting("CREW_NAME");
   if (named !== "") {
     return named;
   }

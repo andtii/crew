@@ -8,7 +8,7 @@ import { existsSync, readFileSync, writeFile, rename, renameSync, mkdirSync, rem
 import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe, repoOf } from "./github";
-import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow, MachineStats, Session } from "./store";
+import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow, ModelInfo, MachineStats, Session } from "./store";
 import { LineIn, closedText, runner, forgetRunner, profileRows, applyUsage, setSessionEffort, setDefaultEffort, stallCheck, setDefaultModel, cloudOf, cloudAsSession, cloudBrief2, cloudSay, cloudStop, cloudLines, cloudNote, removeClouds, wakeIdle, clearLimit, setUsagePolicy, policyText, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, readMemory, setMemory, moveMemory, setupOf, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask, spawnCloud, cloudReport, cloudStarted } from "./fleet";
 import { say } from "./log";
 import { goFirst } from "./machine";
@@ -62,6 +62,8 @@ export type Rpc = {
   mode?: string;
   model?: string;
   effort?: string;
+  engine?: string; // spawn: claude | codex; model-default: whose default
+  code?: string; // login-report: the code to type at the link (a device sign-in)
   roots?: string[];
   bypass?: bool;
   ids?: string[];
@@ -74,6 +76,7 @@ export type Rpc = {
   profileInfo?: ProfileInfo[];
   limitUntil?: i64;
   usage?: UsageWindow[];
+  models?: ModelInfo[];
   plan?: string;
   keep?: bool;
   machine?: MachineStats;
@@ -298,6 +301,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
         handoffs: (st.s.handoffs ?? []).slice((st.s.handoffs ?? []).length > 20 ? (st.s.handoffs ?? []).length - 20 : 0),
         coordinatorSetup: st.s.coordinator ?? null,
         defaultModel: st.s.defaultModel ?? "",
+        defaultCodexModel: st.s.defaultCodexModel ?? "",
         defaultEffort: st.s.defaultEffort ?? "",
         cloudStarts: (st.s.cloudStarts ?? []).map((x) => cloudBrief2(x)),
         coordinatorTodos: coordinatorOf(st) != null ? todosFor(st, (coordinatorOf(st) as Session).agent, now) : [],
@@ -376,7 +380,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
     case "login":
       return ok(getLogin(st, need(r.session, "sign-in")));
     case "login-report":
-      return ok(loginReport(st, need(r.as, "runner name"), need(r.session, "sign-in"), r.status ?? "", r.url ?? "", r.text ?? "", now));
+      return ok(loginReport(st, need(r.as, "runner name"), need(r.session, "sign-in"), r.status ?? "", r.url ?? "", r.text ?? "", now, fresh(r.code ?? "")));
     case "preview-open":
       return ok(openPreview(st, need(r.as, "name"), r.on ?? "", r.session ?? "", r.port ?? 0, r.hours ?? 0, now));
     case "preview-close":
@@ -445,7 +449,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
     case "default-effort":
       return ok({ effort: setDefaultEffort(st, need(r.as, "name"), fresh(r.effort ?? ""), now) });
     case "default-model":
-      return ok({ model: setDefaultModel(st, need(r.as, "name"), fresh(r.model ?? ""), now) });
+      return ok({ model: setDefaultModel(st, need(r.as, "name"), fresh(r.model ?? ""), now, fresh(r.engine ?? "")) });
     case "usage-policy": {
       const p = setUsagePolicy(st, need(r.as, "name"), fresh(r.text ?? ""), fresh(r.profile ?? ""), now);
       return ok({ text: policyText(p) });
@@ -455,7 +459,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
     case "stats":
       return ok(statsOf(st, now));
     case "profile-usage": {
-      applyUsage(st, need(r.as, "runner name"), need(r.profile, "profile"), r.usage ?? [], now, r.plan ?? "", r.text ?? "", true);
+      applyUsage(st, need(r.as, "runner name"), need(r.profile, "profile"), r.usage ?? [], now, r.plan ?? "", r.text ?? "", true, r.models ?? []);
       return ok({ ok: true });
     }
     case "runner-join": {
@@ -488,10 +492,10 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       return ok({ ok: true });
     case "spawn":
       if ((r.task ?? 0) > 0) {
-        return ok(summary(spawnForTask(st, need(r.as, "name"), r.task ?? 0, orNull(r.on), orNull(r.os), r.dir ?? "", r.mode ?? "", r.model ?? "", r.profile ?? "", r.force ?? false, now)));
+        return ok(summary(spawnForTask(st, need(r.as, "name"), r.task ?? 0, orNull(r.on), orNull(r.os), r.dir ?? "", r.mode ?? "", r.model ?? "", r.profile ?? "", r.force ?? false, now, fresh(r.engine ?? ""))));
       }
       return ok(summary(spawnSession(st, need(r.as, "name"), orNull(r.on), orNull(r.os), r.dir ?? "", r.text ?? "", r.mode ?? "", r.model ?? "", r.title ?? "", now, r.profile ?? "", r.force ?? false, r.role ?? "", r.tags ?? [], "", r.keep ?? false, fresh(r.effort ?? ""),
-        st.pickProject(need(r.as, "name"), r.project ?? "", st.projectForDir(r.dir ?? "")))));
+        st.pickProject(need(r.as, "name"), r.project ?? "", st.projectForDir(r.dir ?? "")), fresh(r.engine ?? ""))));
     case "coordinator-keep": {
       const c = setupOf(st, st.pickProject(need(r.as, "name"), r.project ?? ""));
       if (c == null) {

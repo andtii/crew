@@ -133,6 +133,9 @@ if ($RunRunner) {
     # The native claude.exe by path; an npm install (claude.ps1/claude.cmd) the runner finds
     # through PATH itself, and runs its .cmd shim under cmd.exe.
     if ($claudeCmd.Source -like "*.exe") { Set-CrewSetting "CREW_CLAUDE" ($claudeCmd.Source -replace "\\", "/") }
+    # Codex is optional: a runner offers ~/.codex* profiles only where it is installed.
+    $codexCmd = Get-Command codex -ErrorAction SilentlyContinue
+    if ($codexCmd -and $codexCmd.Source -like "*.exe") { Set-CrewSetting "CREW_CODEX" ($codexCmd.Source -replace "\\", "/") }
 }
 [IO.File]::WriteAllText($envFile, (($lines -join "`n") + "`n"))
 
@@ -258,6 +261,11 @@ foreach ($claude in ($dirs | Sort-Object -Unique)) {
     if ((Test-Path $settingsPath) -and -not (Test-Path "$settingsPath.bak")) { Copy-Item $settingsPath "$settingsPath.bak" }
     [IO.File]::WriteAllText($settingsPath, ($settings | ConvertTo-Json -Depth 20))  # UTF-8, no BOM
     Write-Host "hooks added to $settingsPath"
+}
+
+# Every Codex home (~/.codex, ~/.codex-*): crew's hooks in its hooks.json, trusted there.
+if (Get-ChildItem -Directory -Force $HOME | Where-Object { $_.Name -eq ".codex" -or $_.Name -like ".codex-*" }) {
+    & (Join-Path $bin "crew.exe") install-hooks --engine codex
 }
 
 Write-Host ""

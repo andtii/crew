@@ -1,4 +1,5 @@
-import { stopReason } from "../src/session";
+import { stopReason, codexTuis, etimeSecs, relayRuns } from "../src/session";
+import { sessionName, codexProfileName } from "../src/client";
 
 // The Stop hook sends Claude back only when this session's watch has stopped, and only once.
 export function test_stop_hook_only_for_a_stopped_watch() {
@@ -13,4 +14,48 @@ export function test_stop_hook_only_for_a_stopped_watch() {
   assert(stopReason({ running: true, at: now - 300000 }, now, false).includes("5 min ago"));
   // Already sent back once this stop: let it stop, never a loop.
   assertEq(stopReason({ running: false, at: now - 1000 }, now, true), "");
+}
+
+// The relay watches Codex's TUI: `ps` lists it as codex, newest first; its servers and
+// one-shot commands aren't it.
+export function test_codex_tuis() {
+  assertEq(etimeSecs("05:07"), 307);
+  assertEq(etimeSecs("01:00:01"), 3601);
+  assertEq(etimeSecs("2-00:00:10"), 172810);
+  const ps = [
+    "  100   41:32 codex --dangerously-bypass-approvals-and-sandbox",
+    "  200   00:12 /opt/bin/codex resume 01a2",
+    "  300   00:05 /h/.codex/packages/bin/codex app-server --listen unix://",
+    "  400   00:03 codex queue --thread x --message y",
+    "  500   00:01 vim codex.txt",
+    "  600 1-00:00:00 codex",
+  ].join("\n");
+  const t = codexTuis(ps);
+  assertEq(t.length, 3);
+  assertEq(t[0], 200);
+  assertEq(t[1], 100);
+  assertEq(t[2], 600);
+}
+
+// One relay per session: a fresh beat for the same thread means one runs.
+export function test_relay_runs() {
+  const now: i64 = 1000000;
+  assert(relayRuns({ token: "a", thread: "t", at: now - 1000, pid: 0 }, "t", now));
+  assert(!relayRuns({ token: "a", thread: "t", at: now - 100000, pid: 0 }, "t", now));
+  assert(!relayRuns({ token: "a", thread: "u", at: now - 1000, pid: 0 }, "t", now));
+  assert(!relayRuns(null, "t", now));
+}
+
+// A Codex thread id (UUIDv7) starts with the time, so its name takes the random end; a Claude
+// Code session id keeps its start. CODEX_HOME names the profile as the runner does.
+export function test_codex_names() {
+  const a = sessionName("01a299f5-7eee-7b42-9a6a-9e8d526db057");
+  const b = sessionName("01a299f8-c670-75d1-936f-bfdabfadbf90");
+  assert(a.endsWith("-b057"));
+  assert(b.endsWith("-bf90"));
+  assert(sessionName("2b30d612-04a1-4bc6-852f-51a6c99af996").endsWith("-2b30"));
+  assertEq(codexProfileName(""), "codex");
+  assertEq(codexProfileName("/Users/x/.codex/"), "codex");
+  assertEq(codexProfileName("/Users/x/.codex-work"), "codex-work");
+  assertEq(codexProfileName("/srv/codexhome"), "codexhome");
 }

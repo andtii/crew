@@ -146,7 +146,12 @@ export type ProfileInfo = {
   usageAt?: i64; // when (ms); 0 = never
   plan?: string; // the subscription type Claude Code reports (pro, max, team, ...)
   usageNote?: string; // why there are no numbers (an API key, not signed in), when so
+  engine?: string; // "codex": a Codex login (CODEX_HOME); missing = Claude Code
+  models?: ModelInfo[]; // Codex: the models this login may use (model/list), with their efforts
 };
+
+// A model a Codex login may use, as Codex lists it: its reasoning efforts differ by model.
+export type ModelInfo = { id: string; label: string; efforts: string[]; isDefault: bool; effort: string };
 
 // A machine that runs Claude Code sessions for the crew (`crew runner`): the hub hands it
 // commands, it reports what the sessions say.
@@ -188,6 +193,7 @@ export type Command = {
   resume: string; // Claude's session id, to resume
   effort?: string; // a start: --effort (low | medium | high | xhigh | max; "" = Claude Code's default)
   profile?: string; // the Claude Code profile to run under ("" = the runner's default)
+  engine?: string; // a start: "codex" runs Codex (its profile's engine); missing = Claude Code
   agent: string; // the crew name the session joins as
   by: string; // who spawned it
   images?: ImageIn[]; // pasted into the message (say, or a start that resumes)
@@ -227,7 +233,7 @@ export type Question = {
 export type Memory = { name: string; text: string; updated: i64; by: string; project?: string };
 
 // How the last coordinator was started, so the dashboard starts the next one the same way.
-export type CoordinatorSetup = { runner: string; dir: string; profile: string; prompt: string; tags: string[]; keep?: bool; model?: string };
+export type CoordinatorSetup = { runner: string; dir: string; profile: string; prompt: string; tags: string[]; keep?: bool; model?: string; engine?: string };
 
 // A Claude Code session a runner started for the crew.
 export type Session = {
@@ -264,6 +270,7 @@ export type Session = {
   tags?: string[]; // given to it when it joins (a coordinator: maintainer, github)
   relievedAt?: i64; // when it was asked to wind down and hand over
   project?: string; // the project it works in: its starter's, unless told otherwise
+  engine?: string; // "codex": a Codex session (claudeId is its thread); missing = Claude Code
 };
 
 // A handoff: who passed what to whom, with the notes (crew handoffs).
@@ -292,6 +299,7 @@ export type LoginRecord = {
   by: string; // who asked: hears LOGIN lines
   status: string; // starting | open (link ready, waiting for the code) | code (sent) | done | failed
   url: string;
+  code?: string; // a Codex sign-in: the code to type at the link (nothing comes back)
   note: string; // why it failed, or what the runner said
   at: i64;
   updated: i64;
@@ -396,6 +404,7 @@ export type State = {
   statDays?: DayStat[]; // per day, the last 30 (stats.velt)
   usagePolicy?: UsagePolicy; // crew usage policy
   defaultEffort?: string; // crew effort default: the reasoning effort sessions start with ("" = Claude Code's)
+  defaultCodexModel?: string; // crew model default <a Codex model>: the same for Codex sessions
   defaultModel?: string; // crew model default: what a spawn, handover, cloud start or resume runs without a model of its own ("" = the subscription's)
   memories?: Memory[];
   projects?: Project[]; // projects.velt; none = the hub works as one

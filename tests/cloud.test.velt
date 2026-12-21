@@ -69,3 +69,19 @@ export function test_hub_list() {
   assertEq(hubList("192.168.1.5:4747, https://crew.example.com").join(" "), "http://192.168.1.5:4747 https://crew.example.com");
   assertEq(hubList("").length, 0);
 }
+
+// A Codex home gets the same hooks in hooks.json, with --engine codex and no Stop hook (its
+// relay brings the crew's events); a Stop hook crew wrote there before goes.
+export function test_codex_hooks() {
+  const before = `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"\\"/old/crew\\" session-stop"}]}],"PreToolUse":[{"hooks":[{"type":"command","command":"mine"}]}]}}`;
+  const after = withHooks(before, "/usr/local/bin/crew", "codex");
+  const v = JsonValue.parse(after);
+  assert(after.includes(`\\"/usr/local/bin/crew\\" session-start --engine codex`));
+  assert(after.includes(`\\"/usr/local/bin/crew\\" session-end --engine codex`));
+  assert(!after.includes("session-stop"));
+  assertEq(v.get("hooks")?.get("Stop")?.len() ?? -1, 0);
+  assert(after.includes("mine"));
+  const fresh = JsonValue.parse(withHooks("", "crew", "codex"));
+  assert(fresh.get("hooks")?.get("Stop") == null);
+  assertEq(JsonValue.parse(withHooks(after, "/usr/local/bin/crew", "codex")).get("hooks")?.get("SessionStart")?.len() ?? 0, 1);
+}

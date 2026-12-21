@@ -2,7 +2,7 @@
 // changed, plus what the operator is looking at and typing. Every view reads from here.
 
 import { signal, computed } from 'sigx';
-import { MODEL_CHOICES, EFFORT_CHOICES, modelLabel,
+import { MODEL_CHOICES, EFFORT_CHOICES, CODEX_EFFORT_CHOICES, codexModel, sessionEngine, profileEngine, type Engine, type ModelInfo, modelLabel,
     rpc,
     OPERATOR,
     ended,
@@ -56,6 +56,7 @@ export const st = signal({
     publicUrl: '',
     previews: [] as Preview[],
     defaultModel: '', // the crew's default model ('' = each subscription's)
+    defaultCodexModel: '', // the same for Codex sessions
     defaultEffort: '', // the crew's default reasoning effort ('' = Claude Code's)
     hub: null as HubInfo | null,
     pageBuild: null as string | null, // the hub build this page was loaded from (a new one: reload for its dashboard)
@@ -65,14 +66,54 @@ export const st = signal({
 // The session page's tabs (Chat is where it opens).
 export type SessTab = 'chat' | 'preview' | 'details' | 'workers' | 'handoffs';
 
-// The effort menus: "default" first, the crew's when one is set, else Claude Code's own.
-export function effortChoices(): [string, string][] {
+// The effort menus: "default" first, the crew's when one is set, else Claude Code's own (Codex:
+// its own levels; the crew's default applies when Codex has it).
+export function effortChoices(engine: Engine = 'claude', model = '', rows: ProfileRow[] = []): [string, string][] {
     const d = st.defaultEffort;
-    return [['', d ? `Crew default (${EFFORT_CHOICES.find(([v]) => v === d)?.[1] ?? d})` : 'Default effort'], ...EFFORT_CHOICES];
+    const levels = engine === 'codex' ? codexEfforts(model, rows) : EFFORT_CHOICES;
+    const crew = d && levels.some(([v]) => v === d);
+    return [['', crew ? `Crew default (${levels.find(([v]) => v === d)?.[1] ?? d})` : 'Default effort'], ...levels];
+}
+
+// The models Codex logins list (their model/list), each once: `rows` or every Codex profile.
+function codexCatalog(rows: ProfileRow[]): ModelInfo[] {
+    const out: ModelInfo[] = [];
+    for (const p of rows.length ? rows : st.profiles) {
+        if (profileEngine(p) !== 'codex') continue;
+        for (const m of p.models ?? []) if (!out.some((x) => x.id === m.id)) out.push(m);
+    }
+    return out;
+}
+
+// The efforts a Codex model takes, as its login lists them ('' = the default model); Codex's
+// whole list when no login has said.
+function codexEfforts(model: string, rows: ProfileRow[]): [string, string][] {
+    const cat = codexCatalog(rows);
+    const m = cat.find((x) => (model ? x.id === model : x.isDefault));
+    if (!m || m.efforts.length === 0) return CODEX_EFFORT_CHOICES;
+    return m.efforts.map((e): [string, string] => [e, CODEX_EFFORT_CHOICES.find(([v]) => v === e)?.[1] ?? e]);
 }
 
 // The model menus: "default" says what it means here, the crew's default model when one is set.
-export function modelChoices(): [string, string][] {
+// Codex models differ by account: the menu has what its logins list (and what sessions ran).
+export function modelChoices(engine: Engine = 'claude', rows: ProfileRow[] = []): [string, string][] {
+    if (engine === 'codex') {
+        const d = st.defaultCodexModel;
+        const cat = codexCatalog(rows);
+        if (cat.length) {
+            const own = cat.find((m) => m.isDefault);
+            const list: [string, string][] = cat.map((m) => [m.id, m.label]);
+            if (d && !cat.some((m) => m.id === d)) list.push([d, modelLabel(d)]);
+            return [['', d ? `Crew default (${modelLabel(d)})` : own ? `Default (${own.label})` : 'Default for the subscription'], ...list];
+        }
+        const seen = new Set<string>();
+        for (const s of st.sessions) {
+            if (sessionEngine(s) !== 'codex') continue;
+            for (const m of [s.runModel ?? '', s.model]) if (m && codexModel(m)) seen.add(m);
+        }
+        if (d) seen.add(d);
+        return [['', d ? `Crew default (${modelLabel(d)})` : 'Default for the subscription'], ...[...seen].sort().map((m): [string, string] => [m, modelLabel(m)])];
+    }
     const d = st.defaultModel;
     return MODEL_CHOICES.map(([v, l]) => [v, v === '' && d ? `Crew default (${modelLabel(d)})` : l]);
 }
@@ -116,7 +157,7 @@ export const ui = signal({
 });
 
 export const tr = signal({ id: '', lines: [] as Line[], last: 0 });
-export const sp = signal({ on: '', dir: '', mode: '', model: '', effort: '', profile: '', prompt: '', repo: '', project: '' });
+export const sp = signal({ on: '', dir: '', mode: '', model: '', effort: '', profile: '', prompt: '', repo: '', project: '', engine: 'claude' as Engine });
 // The message box: its text, and images pasted or dropped into it (sent with the next message).
 export type Pasted = { mediaType: string; data: string; preview: string };
 export const talk = signal({ text: '', images: [] as Pasted[], busy: false, error: '' });
@@ -202,7 +243,7 @@ export const msg = signal({ to: 'all', text: '' });
 export const pmsg = signal({ to: 'coordinator', text: '', busy: false });
 // Signing a profile in again from here: the runner gets a link without opening a browser,
 // you open it (any device), sign in, and paste the code claude.ai shows.
-export const lg = signal({ key: '', id: '', url: '', status: '', note: '', code: '' });
+export const lg = signal({ key: '', id: '', url: '', status: '', note: '', code: '', deviceCode: '' });
 
 const clock = signal({ now: Date.now() });
 export const now = computed(() => clock.now + st.skew);
@@ -382,6 +423,7 @@ export async function refresh() {
     st.publicUrl = s.publicUrl ?? '';
     st.previews = s.previews ?? [];
     st.defaultModel = s.defaultModel ?? '';
+    st.defaultCodexModel = s.defaultCodexModel ?? '';
     st.defaultEffort = s.defaultEffort ?? '';
     st.hub = s.hub ?? null;
     if (st.pageBuild === null && s.hub) st.pageBuild = s.hub.build;
@@ -985,7 +1027,7 @@ export async function spawnSession(ev: Event) {
         }
         return;
     }
-    const s = await spawnAsking({ on: sp.on, dir: sp.dir, mode: sp.mode, model: sp.model, effort: sp.effort, profile: sp.profile, text: sp.prompt, project: ui.project || sp.project });
+    const s = await spawnAsking({ on: sp.on, dir: sp.dir, mode: sp.mode, model: sp.model, effort: sp.effort, profile: sp.profile, text: sp.prompt, project: ui.project || sp.project, engine: sp.engine });
     if (!s) return;
     sp.prompt = '';
     await refresh();
@@ -1019,6 +1061,7 @@ async function pollLogin(id: string, from: string, secs: number) {
         lg.status = l.status;
         lg.url = l.url;
         lg.note = l.note;
+        lg.deviceCode = l.code ?? '';
         if (l.status !== from) return;
         await new Promise((r) => setTimeout(r, 1000));
     }
@@ -1027,8 +1070,13 @@ async function pollLogin(id: string, from: string, secs: number) {
 export async function signIn(p: ProfileRow) {
     try {
         const l = await rpc<LoginRecord>('profile-login', { on: p.runner, profile: p.name });
-        lg.$set({ key: `${p.runner}/${p.name}`, id: l.id, url: '', status: l.status, note: '', code: '' });
+        lg.$set({ key: `${p.runner}/${p.name}`, id: l.id, url: '', status: l.status, note: '', code: '', deviceCode: '' });
         await pollLogin(l.id, 'starting', 60);
+        // Codex: nothing to send back; the runner sees the sign-in finish.
+        if (lg.deviceCode) {
+            await pollLogin(l.id, 'open', 900);
+            await refresh();
+        }
         st.error = '';
     } catch (e) {
         st.error = (e as Error).message;

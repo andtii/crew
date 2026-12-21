@@ -63,6 +63,9 @@ if [ -n "$run_runner" ]; then
   claude_bin=$(command -v claude || true)
   [ -z "$claude_bin" ] && { echo "--run-runner: claude is not on your PATH" >&2; exit 2; }
   set_env CREW_CLAUDE "$claude_bin"
+  # Codex is optional: a runner offers ~/.codex* profiles only where it is installed.
+  codex_bin=$(command -v codex || true)
+  [ -n "$codex_bin" ] && set_env CREW_CODEX "$codex_bin"
 fi
 
 # Every Claude Code config directory: ~/.claude, ~/.claude-* (CLAUDE_CONFIG_DIR profiles) and
@@ -90,6 +93,13 @@ for d in sorted(dirs):
   json.dump(settings, open(path, "w"), indent=2)
   print(f"hooks added to {path} (backup: settings.json.bak)")
 PY
+
+# Every Codex home (~/.codex, ~/.codex-*): crew's hooks in its hooks.json, trusted there.
+for d in "$HOME"/.codex "$HOME"/.codex-*; do
+  [ -d "$d" ] || continue
+  "$HOME/.crew/bin/crew" install-hooks --engine codex || true
+  break
+done
 
 # Where the release builds are (the cloud setup script and `crew dist pull` use it).
 origin=$(git -C "$repo" remote get-url origin 2>/dev/null | sed -E 's#^(https://github.com/|git@github.com:)##; s#\.git$##' || true)

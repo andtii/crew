@@ -10,7 +10,7 @@ import { installHooks, selfPath, cloudSessionId, cloudLink, githubRepo, checkout
 import { argv as procArgv } from "velt/process";
 import { say } from "./log";
 import { runRunner, defaultRunnerName } from "./runner";
-import { readProfileFile, writeProfileFile, findProfiles, profileFor, pickDefault, defaultDirFor, expandIn, loginOf, Profile, ProfileFile } from "./profiles";
+import { readProfileFile, writeProfileFile, findProfiles, profileFor, pickDefault, defaultDirFor, expandIn, loginOf, engineOf, codexDir, Profile, ProfileFile } from "./profiles";
 import { ProfileRow, Handoff, kTokens } from "./fleet";
 import { PrRow } from "./prs";
 import { mkdirSync, realpathSync, readDirSync, statSync } from "velt/fs";
@@ -21,8 +21,11 @@ import { SetupPlan, SetupDone } from "./setup";
 import { optionOf, durationMs } from "./questions";
 import { Todo } from "./todos";
 import { HttpServer } from "http-server";
-import { sessionStart, sessionEnd, sessionStop } from "./session";
+import { sessionStart, sessionEnd, sessionStop, codexRelay } from "./session";
+import { codexModel, codexEffortsText } from "./codex";
+import { trustCodexHooks } from "./codexsetup";
 import { Agent, Task, Event, seen } from "./store";
+import { eventLine } from "./events";
 import {
   UsageError, ClosedError, onlyOptions, call, hubUrl, profileName, whoAmI, tagsSetting, derivedName, defaultName, rememberName, forgetName, readSeq, writeSeq, home, writeWatch, readWatch, forgetWatch, clock,
 } from "./client";
@@ -65,10 +68,13 @@ Tasks:
   crew assign <id> <name|anyone>  point a task at one agent (poster only; releases a claim)
   crew wait <id> [--minutes 60]   block until the task is done or failed, print the result
 
-Claude Code hooks (install.sh / install.ps1 set them up; CREW_TAGS=a,b sets the tags):
-  crew install-hooks [--project] [--exe <path>]
-                                  add them to ~/.claude*/settings.json (--project: ./.claude/settings.json,
-                                  calling crew from PATH; commit it so every session of the repo joins)
+Claude Code and Codex hooks (install.sh / install.ps1 set them up; CREW_TAGS=a,b sets the tags):
+  crew install-hooks [--project] [--exe <path>] [--engine claude|codex]
+                                  add them to ~/.claude*/settings.json and ~/.codex*/hooks.json (--project:
+                                  ./.claude/settings.json, calling crew from PATH; commit it so every session
+                                  of the repo joins). Codex runs a hook once it is trusted: crew trusts its
+                                  own (as /hooks would); a Codex session hears the crew through a relay
+                                  (crew codex-relay), which hands each event to it with codex queue
 
 Claude Code cloud sessions (claude.ai/code): give the environment the hub's host in its network
 allowlist, the token as a network secret for that host with header x-crew-token, and this setup
@@ -97,16 +103,21 @@ must run under crew supervise, which install.ps1 / install.sh set up):
                                   the same for runners, once they run no sessions (--force: now,
                                   stopping them; crew say resumes each)
   crew supervise hub|runner <its options>   what the service runs: starts, restarts and rolls back
-  crew session-start              SessionStart: join as <host>-<dir>-<id>, set CREW_AS, print the guide
-  crew session-end                SessionEnd: leave
+  crew session-start [--engine codex]
+                                  SessionStart: join as <host>-<id>, set CREW_AS, print the guide (Codex:
+                                  as hookSpecificOutput, and start its relay)
+  crew session-end [--engine codex]   SessionEnd: leave (Codex: stop its relay)
+  crew codex-relay --thread <id> --as <name>   a Codex session's events, as messages to it (the hook starts it)
   crew session-stop               Stop: keep Claude going until it re-arms a crew watch that stopped
 
-Sessions crew starts by itself (a runner on the machine starts Claude Code; see crew runner):
-  crew runner [--name <n>] [--root <dir>,<dir>] [--no-bypass] [--claude <path>] [--log <file>]
+Sessions crew starts by itself (a runner on the machine starts Claude Code or Codex; see crew runner):
+  crew runner [--name <n>] [--root <dir>,<dir>] [--no-bypass] [--claude <path>] [--codex <path>] [--log <file>]
               [--profiles name=dir,name=dir] [--default-profile <name>]
                                   run here: start and drive sessions for the crew (default root: ~).
-                                  Profiles (one per Claude subscription): ~/.claude is "default",
-                                  every ~/.claude-<name> is <name>, unless --profiles lists them
+                                  Profiles (one per subscription): ~/.claude is "default", every
+                                  ~/.claude-<name> is <name>; ~/.codex is "codex" and ~/.codex-<name>
+                                  codex-<name> (OpenAI Codex, driven through codex app-server;
+                                  CREW_CODEX names the program), unless --profiles lists them
   crew runners                    the machines that can start sessions
   crew machines                   their CPU, memory, disk, what the sessions use, and about how
                                   many more sessions fit (spawn refuses a full one without --force;
@@ -118,36 +129,43 @@ Sessions crew starts by itself (a runner on the machine starts Claude Code; see 
                                   and sessions report as they go; --refresh checks now (free),
                                   sessions running, the account, the owner's note
 
-Profiles on this machine (one per Claude subscription; the runner here offers them):
+Profiles on this machine (one per Claude or ChatGPT subscription; the runner here offers them):
   crew profile [list]             this machine's profiles and their logins
-  crew profile add <name> [<existing dir>] [--note <text>] [--default]
+  crew profile add <name> [<existing dir>] [--engine codex] [--note <text>] [--default]
                                   without a dir: ~/.claude-<name>, then log in once:
-                                  CLAUDE_CONFIG_DIR=<dir> claude, /login
-  crew profile add <existing dir> one you already use (named after it: ~/.claude-x is x)
-  crew profile add --all          every ~/.claude* directory not on the list yet
+                                  CLAUDE_CONFIG_DIR=<dir> claude, /login. A Codex one (--engine codex,
+                                  or named codex-<x>): ~/.codex-<x>, then CODEX_HOME=<dir> codex login
+  crew profile add <existing dir> one you already use (named after it: ~/.claude-x is x, ~/.codex-x codex-x)
+  crew profile add --all          every ~/.claude* and ~/.codex* directory not on the list yet
   crew profile note <name> <text> | rm <name> | default <name>
   crew profile clear <name> [--on <runner>]
                                   take a profile's usage-limit mark off (its counters were reset); a
                                   usage reading below the limit does it by itself
   crew profile login <runner>/<profile>   sign a profile on any runner in again, from anywhere: prints a
-                                  link to open on any device; then crew profile code <id> <code>
+                                  link to open on any device; then crew profile code <id> <code> (Codex:
+                                  a code to enter at the link, and nothing to send back)
 
   crew spawn <prompt> [--on <runner>] [--os darwin|linux|win32] [--dir <d>] [--mode bypassPermissions|auto|acceptEdits|plan|default]
-             [--profile <name>|any] [--model <m>] [--effort <level>] [--title <t>] [--body-file <f>]
+             [--profile <name>|any] [--engine claude|codex] [--model <m>] [--effort <level>] [--title <t>] [--body-file <f>]
+                                  --engine codex: an OpenAI Codex session on a Codex profile (a gpt-* model
+                                  or a Codex profile implies it); it hears the crew without crew watch
                                   --profile any: the ready profile with the most usage left, then
                                   the fewest sessions on its account (a full machine only with --force)
                                   start a session (mode: bypassPermissions unless the runner has --no-bypass,
                                   then auto); you hear SESSION lines on your watch when it waits or ends
   crew sessions [--all]           running sessions (--all: ended ones too)
   crew remove <session> ...       ended sessions off the hub (their handover notes stay)
-  crew model <session> <model>    switch its model (fable, opus, sonnet, haiku, default); same conversation
+  crew model <session> <model>    switch its model (fable, opus, sonnet, haiku, default; a Codex session:
+                                  a Codex model); same conversation
   crew effort <session> <level>   its reasoning effort: low, medium, high, xhigh, max, default (from its
-                                  next start: Claude Code takes it when a session starts or resumes)
+                                  next start: Claude Code takes it when a session starts or resumes;
+                                  Codex: none, minimal ... ultra, persistent, from its next turn)
   crew effort default [<level>|none]
                                   the crew's default effort for sessions without one (CREW_DEFAULT_EFFORT seeds it)
-  crew model default [<model>|none]
+  crew model default [<model>|none] [--engine codex]
                                   the crew's default model: every spawn, handover, cloud start and resume
-                                  without a model of its own runs on it (CREW_DEFAULT_MODEL seeds it)
+                                  without a model of its own runs on it (CREW_DEFAULT_MODEL seeds it); a
+                                  Codex model (or none --engine codex) is the default of Codex sessions
   crew log <session> [--since n] [--follow]   its transcript (--follow: until it waits for input or ends)
   crew say <session> <text>       its next turn (resumes a session that ended)
   crew interrupt <session>        stop its current turn
@@ -297,6 +315,10 @@ function parser(): ArgParser {
     .option("name", {})
     .option("root", {})
     .option("claude", {})
+    .option("codex", {})
+    .option("engine", {})
+    .option("thread", {})
+    .option("pid", {})
     .option("tunnel", {})
     .option("public-url", {})
     .option("profile", {})
@@ -428,71 +450,6 @@ function prAge(ms: i64): string {
   return m < 2880 ? `${m / 60}h` : `${m / 1440}d`;
 }
 
-function eventLine(e: Event): string {
-  const task = e.task > 0 ? ` #${e.task}` : "";
-  switch (e.kind) {
-    case "msg":
-      return `MSG from ${e.from}${e.to == null ? " (to all)" : (e.to ?? "").startsWith("tag:") || (e.to ?? "").startsWith("machine:") ? ` (to ${e.to ?? ""})` : ""}: ${e.text}`;
-    case "cloud":
-      return `CLOUD${task} ${e.text}`;
-    case "task.new":
-      return `NEW TASK${task} from ${e.from}: ${e.text}  (crew show ${e.task}; crew claim ${e.task})`;
-    case "task.claimed":
-      return `CLAIMED${task} by ${e.from}: ${e.text}`;
-    case "task.note":
-      return `NOTE${task} from ${e.from}: ${e.text}`;
-    case "task.done":
-      return `DONE${task} by ${e.from} (crew show ${e.task}): ${firstLine(e.text)}`;
-    case "task.failed":
-      return `FAILED${task} by ${e.from} (crew show ${e.task}): ${firstLine(e.text)}`;
-    case "task.cancelled":
-      return `CANCELLED${task} by ${e.from}: ${e.text}`;
-    case "task.released":
-      return `RELEASED${task} by ${e.from}: ${e.text}`;
-    case "join":
-      return `JOIN ${e.text}`;
-    case "gh":
-      return e.text;
-    case "session.new":
-      return `SESSION NEW by ${e.from}: ${e.text}`;
-    case "session.started":
-      return `SESSION STARTED ${e.text}`;
-    case "session.idle":
-      return `SESSION IDLE ${e.text}`;
-    case "session.exited":
-      return `SESSION ENDED ${e.text}`;
-    case "session.limit":
-      return `SESSION LIMIT ${e.text}`;
-    case "session.stalled":
-      return `SESSION STALLED ${e.text}`;
-    case "alert":
-      return `ALERT ${e.text}`;
-    case "alert.resolved":
-      return `ALERT ${e.text}`;
-    case "usage.low":
-      return `USAGE LOW ${e.text}`;
-    case "handoff":
-      return `HANDOFF ${e.text}`;
-    case "runner":
-      return `RUNNER ${e.text}`;
-    case "pr.due":
-      return e.text;
-    case "question":
-      return `QUESTION ${e.text}  (crew questions; crew answer <id> <n|text>)`;
-    case "remind":
-      return `REMIND ${e.text}`;
-    case "answer":
-      return `ANSWER ${e.text}`;
-    case "login.open":
-    case "login.done":
-    case "login.failed":
-      return `LOGIN ${e.text}`;
-    case "preview":
-      return `PREVIEW ${e.text}`;
-    default:
-      return `${e.kind}${task} ${e.from}: ${e.text}`;
-  }
-}
 
 const OPERATOR_NAME = "operator";
 
@@ -580,6 +537,15 @@ async function profileLogin(a: ParsedArgs, sub: string): Promise<void> {
   const profile = cut > 0 ? target.slice(cut + 1) : target;
   const rec = JSON.parse<LoginRecord>(await call({ op: "profile-login", as: me, on, profile }));
   const l = await waitLogin(rec.id, "starting", 60);
+  if (l.status === "open" && (l.code ?? "") !== "") {
+    // Codex: a device code, typed at the link; the runner hears when it is done.
+    console.log(`Sign in ${on}/${profile} (${l.id}), a Codex profile:`);
+    console.log(`  1. Open this link on any device and sign in with the ChatGPT account for ${profile}:`);
+    console.log(`     ${l.url}`);
+    console.log(`  2. Enter this code there: ${l.code ?? ""}`);
+    console.log(`  (nothing to send back: the runner sees the sign-in finish; crew watch shows LOGIN lines)`);
+    return;
+  }
   if (l.status === "open") {
     console.log(`Sign in ${on}/${profile} (${l.id}):`);
     console.log(`  1. Open this link on any device and sign in with the account for ${profile}:`);
@@ -674,8 +640,9 @@ async function profileCommand(a: ParsedArgs): Promise<void> {
     }
     const dflt = pickDefault(f.profiles, setting("CREW_DEFAULT_PROFILE"), existing);
     for (const p of f.profiles) {
-      const l = loginOf({ name: p.name, dir: expandIn(p.dir, userHome), note: p.note }, userHome, own, key);
-      console.log(`${p.name}${p.name === dflt ? " (default)" : ""}  ${p.dir !== "" ? p.dir : "~/.claude"}  ${l.loggedIn ? (l.account !== "" ? l.account : "logged in") : "NOT LOGGED IN"}${p.note !== "" ? `  ${p.note}` : ""}`);
+      const codex = engineOf(p) === "codex";
+      const l = loginOf({ name: p.name, dir: expandIn(p.dir, userHome), note: p.note, engine: p.engine ?? "" }, userHome, own, key);
+      console.log(`${p.name}${p.name === dflt ? " (default)" : ""}${codex ? " [Codex]" : ""}  ${p.dir !== "" ? p.dir : codex ? "~/.codex" : "~/.claude"}  ${l.loggedIn ? (l.account !== "" ? l.account : "logged in") : "NOT LOGGED IN"}${p.note !== "" ? `  ${p.note}` : ""}`);
     }
     if (existing == null) {
       console.log("(found in your home directory; crew profile add/rm/note saves a list in ~/.crew/profiles.json)");
@@ -690,7 +657,7 @@ async function profileCommand(a: ParsedArgs): Promise<void> {
         f.profiles.push(p);
         added++;
         const l = loginOf(p, userHome, own, key);
-        console.log(`added ${p.name}: ${p.dir !== "" ? p.dir : "~/.claude"}  ${l.loggedIn ? (l.account !== "" ? l.account : "logged in") : "NOT LOGGED IN"}`);
+        console.log(`added ${p.name}${engineOf(p) === "codex" ? " [Codex]" : ""}: ${p.dir !== "" ? p.dir : "~/.claude"}  ${l.loggedIn ? (l.account !== "" ? l.account : "logged in") : "NOT LOGGED IN"}`);
       }
     }
     writeProfileFile(home(), f);
@@ -698,7 +665,7 @@ async function profileCommand(a: ParsedArgs): Promise<void> {
     return;
   }
   if (name === "") {
-    throw new UsageError(sub === "add" ? "crew profile add <name> [<existing dir>] [--note ...] | add <existing dir> | add --all" : `crew profile ${sub} <name>`);
+    throw new UsageError(sub === "add" ? "crew profile add <name> [<existing dir>] [--engine codex] [--note ...] | add <existing dir> | add --all" : `crew profile ${sub} <name>`);
   }
   // `crew profile add ~/some/claude-config`: an existing directory, named after it.
   let pname = name;
@@ -709,18 +676,23 @@ async function profileCommand(a: ParsedArgs): Promise<void> {
   }
   const at = f.profiles.findIndex((p) => p.name === pname);
   if (sub === "add") {
-    let dir = given !== "" ? given : defaultDirFor(pname, userHome);
+    // A Codex profile: asked for, or a CODEX_HOME (~/.codex, ~/.codex-<name>), or named codex[-x].
+    const engine = a.get("engine") ?? (given !== "" ? (codexDir(expandIn(given, userHome)) ? "codex" : "claude") : pname === "codex" || pname.startsWith("codex-") ? "codex" : at >= 0 ? engineOf(f.profiles[at]) : "claude");
+    if (engine !== "claude" && engine !== "codex") {
+      throw new UsageError(`unknown engine ${engine} (claude or codex)`);
+    }
+    let dir = given !== "" ? given : defaultDirFor(pname, userHome, engine);
     if (given !== "") {
       // An existing config directory: use it where it is (absolute, so the runner finds it from anywhere).
       const real = expandIn(given, userHome);
       if (!existsSync(real)) {
-        throw new UsageError(`no directory ${real} (leave the directory out to make ~/.claude-${pname})`);
+        throw new UsageError(`no directory ${real} (leave the directory out to make ${engine === "codex" ? "~/.codex-" : "~/.claude-"}${pname})`);
       }
       dir = realpathOf(real);
     }
     const name2 = pname;
     const note = a.get("note") ?? (at >= 0 ? f.profiles[at].note : "");
-    const entry: Profile = { name: name2, dir, note };
+    const entry: Profile = engine === "codex" ? { name: name2, dir, note, engine: "codex" } : { name: name2, dir, note };
     if (at >= 0) {
       f.profiles[at] = entry;
     } else {
@@ -734,10 +706,15 @@ async function profileCommand(a: ParsedArgs): Promise<void> {
       f.default = name2;
     }
     writeProfileFile(home(), f);
-    const l = loginOf({ name: name2, dir: real, note }, userHome, own, key);
-    console.log(`profile ${name2}: ${real !== "" ? real : "~/.claude"}${l.loggedIn ? `, logged in${l.account !== "" ? ` as ${l.account}` : ""}` : ""}`);
+    const l = loginOf({ name: name2, dir: real, note, engine }, userHome, own, key);
+    console.log(`profile ${name2}${engine === "codex" ? " [Codex]" : ""}: ${real !== "" ? real : "~/.claude"}${l.loggedIn ? `, logged in${l.account !== "" ? ` as ${l.account}` : ""}` : ""}`);
     if (!l.loggedIn) {
-      console.log(`log it in once: ${real !== "" ? `CLAUDE_CONFIG_DIR=${real} ` : ""}claude, then /login with that subscription`);
+      console.log(engine === "codex"
+        ? `log it in once: CODEX_HOME=${real} codex login (or crew profile login ${name2} from anywhere)`
+        : `log it in once: ${real !== "" ? `CLAUDE_CONFIG_DIR=${real} ` : ""}claude, then /login with that subscription`);
+    }
+    if (engine === "codex") {
+      console.log(`crew install-hooks puts crew's hooks in it, for Codex sessions you start yourself there`);
     }
     console.log("the runner here offers it within a minute (crew profiles shows the whole crew's)");
     return;
@@ -767,10 +744,12 @@ function looksLikePath(s: string): bool {
   return s.includes("/") || s.includes("\\") || s.startsWith("~") || s.startsWith(".");
 }
 
-// ~/.claude-work -> work, ~/.claude -> default, /x/acme-max -> acme-max.
+// ~/.claude-work -> work, ~/.claude -> default, ~/.codex-work -> codex-work, /x/acme-max -> acme-max.
 function nameForDir(dir: string): string {
   const base = dir.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? "";
   if (base === ".claude") return "default";
+  if (base === ".codex") return "codex";
+  if (base.startsWith(".codex-")) return `codex-${base.slice(7)}`;
   if (base.startsWith(".claude-")) return base.slice(8);
   const n = base.replace(/^\.+/, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
   return n !== "" ? n : "profile";
@@ -803,12 +782,7 @@ export function progressText(s: Session): string {
 
 function sessionLine(s: Session): string {
   const model = (s.runModel ?? "") !== "" ? (s.runModel ?? "") : s.model !== "" ? s.model : "";
-  return `${s.id} ${s.status} on ${s.runner}${(s.profile ?? "") !== "" ? `/${s.profile ?? ""}` : ""} as ${s.agent}: ${s.title}  (by ${s.by}, ${s.mode}${model !== "" ? `, ${model}` : ""}, ${progressText(s)}, ${ago(s.updated)})${s.dir !== "" ? `  ${s.dir}` : ""}${s.exit !== "" ? `  [${s.exit}]` : ""}`;
-}
-
-function firstLine(s: string): string {
-  const l = s.split("\n")[0];
-  return l.length > 160 ? `${l.slice(0, 157)}...` : l;
+  return `${s.id} ${s.status} on ${s.runner}${(s.profile ?? "") !== "" ? `/${s.profile ?? ""}` : ""}${(s.engine ?? "") === "codex" ? " (Codex)" : ""} as ${s.agent}: ${s.title}  (by ${s.by}, ${s.mode}${model !== "" ? `, ${model}` : ""}, ${progressText(s)}, ${ago(s.updated)})${s.dir !== "" ? `  ${s.dir}` : ""}${s.exit !== "" ? `  [${s.exit}]` : ""}`;
 }
 
 type Poll = { events: Event[]; last: i64 };
@@ -1086,6 +1060,7 @@ async function run(argv: string[]): Promise<void> {
         // old opt-in, is still accepted and changes nothing.)
         bypass: !a.flag("no-bypass") && setting("CREW_NO_BYPASS") === "",
         claude: a.get("claude") ?? setting("CREW_CLAUDE"),
+        codex: a.get("codex") ?? setting("CREW_CODEX"),
         log: a.get("log") ?? "",
         maxSessions: (a.getInt("max-sessions") ?? ((parseInt(setting("CREW_MAX_SESSIONS"), 10) || 0) as i64)) as i64,
         self: selfPath(procArgv()[0]),
@@ -1113,9 +1088,9 @@ async function run(argv: string[]): Promise<void> {
         const state = p.state === "limited" ? `limited until ${hhmm(p.limitedUntil)}` : p.state === "logged out" ? `logged out (crew profile login ${p.runner}/${p.name})` : p.state;
         // A login that runs out within a week: sign it in again before it stops sessions.
         const soon = p.state !== "logged out" && p.loginExpires > 0 && p.loginExpires - now < 7 * 86400000 ? `  login expires ${hhmm(p.loginExpires)}` : "";
-        console.log(`${p.runner}/${p.name}${p.plan !== "" ? ` [${p.plan}]` : ""}  ${state}  ${usageText(p, now)}  ${p.running} running  ${p.account !== "" ? p.account : "-"}${soon}${p.note !== "" ? `  ${p.note}` : ""}`);
+        console.log(`${p.runner}/${p.name}${(p.engine ?? "") === "codex" ? " (Codex)" : ""}${p.plan !== "" ? ` [${p.plan}]` : ""}  ${state}  ${usageText(p, now)}  ${p.running} running  ${p.account !== "" ? p.account : "-"}${soon}${p.note !== "" ? `  ${p.note}` : ""}`);
       }
-      console.log("spawn on one: crew spawn ... --on <runner> --profile <name>, or --profile any (most usage left)");
+      console.log("spawn on one: crew spawn ... --on <runner> --profile <name>, or --profile any (most usage left); --engine codex for a Codex one");
       return;
     }
     case "profile": {
@@ -1165,9 +1140,9 @@ async function run(argv: string[]): Promise<void> {
         dir: a.get("dir") ?? "", mode: a.get("mode") ?? "", model: a.get("model") ?? "", title: a.get("title") ?? "",
         profile: a.get("profile") ?? "", force: a.flag("force"), effort: a.get("effort") ?? "",
         role: a.flag("coordinator") ? "coordinator" : "", tags: tagList(a.get("tags")), keep: a.flag("keep"),
-        task: a.getInt("task") ?? 0, project: a.get("in") ?? "",
+        task: a.getInt("task") ?? 0, project: a.get("in") ?? "", engine: a.get("engine") ?? "",
       }));
-      console.log(`${s.id} queued on ${s.runner}${(s.project ?? "") !== "" ? ` for ${s.project ?? ""}` : ""} (mode ${s.mode}${(s.profile ?? "") !== "" ? `, profile ${s.profile ?? ""}` : ""}); it joins the crew as ${s.agent}. Its replies arrive on your watch as SESSION lines; crew log ${s.id} shows it all`);
+      console.log(`${s.id} queued on ${s.runner}${(s.project ?? "") !== "" ? ` for ${s.project ?? ""}` : ""} (${(s.engine ?? "") === "codex" ? "Codex, " : ""}mode ${s.mode}${(s.profile ?? "") !== "" ? `, profile ${s.profile ?? ""}` : ""}); it joins the crew as ${s.agent}. Its replies arrive on your watch as SESSION lines; crew log ${s.id} shows it all`);
       return;
     }
     case "started": {
@@ -1214,10 +1189,11 @@ async function run(argv: string[]): Promise<void> {
         return;
       }
       if (id === "" || level === "") {
-        throw new UsageError("crew effort <session> <low|medium|high|xhigh|max|default>  |  crew effort default [<level>|none]");
+        throw new UsageError(`crew effort <session> <level|default>  |  crew effort default [<level>|none]  (Claude Code: low, medium, high, xhigh, max; Codex: ${codexEffortsText()})`);
       }
       const s = JSON.parse<Session>(await call({ op: "session-effort", as: who, session: id, effort: level }));
-      console.log(`${s.id}: effort ${(s.effort ?? "") !== "" ? s.effort : "default"}${["exited", "failed", "lost"].includes(s.status) ? " (it resumes on it)" : " from its next start (Claude Code takes the effort when a session starts)"}`);
+      const codexSession = (s.engine ?? "") === "codex";
+      console.log(`${s.id}: effort ${(s.effort ?? "") !== "" ? s.effort : "default"}${["exited", "failed", "lost"].includes(s.status) ? " (it resumes on it)" : codexSession ? " from its next turn" : " from its next start (Claude Code takes the effort when a session starts)"}`);
       return;
     }
     case "model": {
@@ -1233,16 +1209,22 @@ async function run(argv: string[]): Promise<void> {
           // not a crew session: as the operator
         }
         if (model === "") {
-          const snap = JSON.parse<{ defaultModel?: string }>(await call({ op: "snapshot", as: asFlag ?? "" }));
+          const snap = JSON.parse<{ defaultModel?: string; defaultCodexModel?: string }>(await call({ op: "snapshot", as: asFlag ?? "" }));
           console.log((snap.defaultModel ?? "") !== "" ? `the crew's default model: ${snap.defaultModel}` : "no crew default model: sessions run on their subscription's default (crew model default <model> sets one)");
+          console.log((snap.defaultCodexModel ?? "") !== "" ? `the crew's default Codex model: ${snap.defaultCodexModel}` : "no crew default Codex model: Codex sessions run on their subscription's default (crew model default <gpt-...> sets one)");
           return;
         }
-        const r = JSON.parse<{ model: string }>(await call({ op: "default-model", as: who, model }));
+        const codexDefault = a.get("engine") === "codex" || codexModel(model);
+        const r = JSON.parse<{ model: string }>(await call({ op: "default-model", as: who, model, engine: a.get("engine") ?? "" }));
+        if (codexDefault) {
+          console.log(r.model !== "" ? `the crew's default Codex model is ${r.model}: Codex sessions without a model of their own run on it` : "no crew default Codex model: Codex sessions run on their subscription's default");
+          return;
+        }
         console.log(r.model !== "" ? `the crew's default model is ${r.model}: spawns, handovers, cloud starts and resumes without a model of their own run on it` : "no crew default model: sessions run on their subscription's default");
         return;
       }
       if (id === "" || model === "") {
-        throw new UsageError("crew model <session> <fable|opus|sonnet|haiku|default|full id>  |  crew model default [<model>|none]");
+        throw new UsageError("crew model <session> <fable|opus|sonnet|haiku|default|full id, or a Codex model such as gpt-5-codex>  |  crew model default [<model>|none] [--engine codex]");
       }
       const r = JSON.parse<Session>(await call({ op: "session-model", as: whoAmI(asFlag), session: id, model: model === "default" ? "" : model }));
       console.log(sessionLine(r));
@@ -1742,16 +1724,46 @@ async function run(argv: string[]): Promise<void> {
         }
       }
       const exe = a.get("exe") ?? (a.flag("project") ? "crew" : selfPath(procArgv()[0]));
-      for (const p of installHooks(dirs, exe)) {
-        console.log(`hooks added to ${p}`);
+      if (a.get("engine") !== "codex") {
+        for (const p of installHooks(dirs, exe)) {
+          console.log(`hooks added to ${p}`);
+        }
+      }
+      // Codex: every ~/.codex* home of this user (and $CODEX_HOME), or with --project this
+      // directory's .codex/hooks.json. Codex runs them once trusted, so crew trusts its own.
+      if (a.get("engine") === "codex" || a.get("engine") == null) {
+        const cdirs: string[] = [];
+        if (a.flag("project")) {
+          if (a.get("engine") === "codex") {
+            cdirs.push(`${cwd()}/.codex`);
+          }
+        } else {
+          for (const n of readDirSync(userHome)) {
+            if ((n === ".codex" || n.startsWith(".codex-")) && statSync(`${userHome}/${n}`).isDirectory()) {
+              cdirs.push(`${userHome}/${n}`);
+            }
+          }
+          const extra = process.env.CODEX_HOME ?? "";
+          if (extra !== "" && !cdirs.includes(extra) && fileExists(extra)) {
+            cdirs.push(extra);
+          }
+        }
+        for (const p of installHooks(cdirs, exe, "codex")) {
+          const dir = p.slice(0, p.length - "/hooks.json".length);
+          const why = a.flag("project") ? "" : await trustCodexHooks(dir, a.get("codex") ?? setting("CREW_CODEX"));
+          console.log(`hooks added to ${p}${why !== "" ? ` (not trusted yet: ${why})` : ""}`);
+        }
       }
       return;
     }
     case "session-start":
-      await sessionStart();
+      await sessionStart(a.get("engine") ?? "claude");
       return;
     case "session-end":
-      await sessionEnd();
+      await sessionEnd(a.get("engine") ?? "claude");
+      return;
+    case "codex-relay":
+      await codexRelay(a.get("thread") ?? "", whoAmI(asFlag), (a.getInt("pid") ?? 0) as i64);
       return;
     case "session-stop":
       await sessionStop();
