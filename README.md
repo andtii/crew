@@ -438,6 +438,10 @@ dashboard's New session and coordinator forms, `crew spawn --model fable|opus|so
 Each session shows the model it actually runs. Switch a running one from its page (**Model**) or with
 `crew model <session> <model>`: the same conversation carries on, and its next request runs on the new model.
 
+`fable`, `opus`, `sonnet` and `haiku` mean the newest of each: Claude Code picks the version for sessions on
+your machines, and a cloud start runs the newest one the hub has seen them run. So after a Claude Code update
+the first session on `opus` (or on a default that is an Opus) moves cloud starts on too. A full id stays as it is.
+
 Some models have a weekly limit of their own on top of the subscription's (Fable's week). When that runs out
 crew doesn't move the work to another subscription: the session carries on with the next model on the same
 one (Fable, then Opus, then Sonnet), a new session asking for it starts on the next one, and both go back

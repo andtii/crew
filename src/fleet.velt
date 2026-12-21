@@ -3,7 +3,7 @@
 // and synchronous like the rest of the Store, so tests drive it directly.
 
 import { countCost, countTurn, countStarted, countHandoff } from "./stats";
-import { modelFor, modelOutUntil, familyOf, scopedFamily, modelLabel, plainModel, windowName } from "./models";
+import { modelFor, modelOutUntil, familyOf, scopedFamily, modelLabel, plainModel, windowName, withSeen, newestId } from "./models";
 import { cloudBrief, sessionUrl } from "./cloudstart";
 import { ImageIn, checkImages, validEffort, effortsText } from "./claude";
 import { validCodexEffort, codexEffortsText, codexModel, effortsOf } from "./codex";
@@ -1509,6 +1509,7 @@ export function report(st: Store, runnerName: string, id: string, lines: LineIn[
   }
   if (runModel !== "") {
     s.runModel = ownCopy(runModel);
+    st.s.seenModels = withSeen(st.s.seenModels ?? [], s.model, runModel).map((x) => ownCopy(x));
   }
   s.tokensOut = (s.tokensOut ?? 0) + outTokens;
   s.tokensSpent = (s.tokensSpent ?? 0) + spentTokens;
@@ -2160,10 +2161,12 @@ export function spawnCloud(st: Store, by: string, text: string, task: i64, model
     list.splice(over >= 0 ? over : 0, 1);
   }
   st.s.cloudStarts = list;
+  // The routine needs a full id; the hub picks it, so a runner from before the model still starts it.
+  const runs = newestId(st.s.seenModels ?? [], m);
   const c = st.s.nextCommand ?? 1;
   st.s.nextCommand = c + 1;
-  st.commands.push({ n: c, runner: runnerName, session: id, kind: "cloud", text: cloudBrief(id, by, task, body, getMemory(st, "owner")?.text ?? "", (getMemory(st, "delegate", project) ?? getMemory(st, "delegate"))?.text ?? "", cloudProjectText(st, project)), dir: ownCopy(repo), mode: "", model: ownCopy(m), resume: "", profile: prof, agent: "", by });
-  st.emit(now, "cloud", by, null, task, `${id} queued: a cloud session on ${runnerName}/${prof}${m !== "" ? ` (${modelLabel(m)})` : ""}: ${title}`, project);
+  st.commands.push({ n: c, runner: runnerName, session: id, kind: "cloud", text: cloudBrief(id, by, task, body, getMemory(st, "owner")?.text ?? "", (getMemory(st, "delegate", project) ?? getMemory(st, "delegate"))?.text ?? "", cloudProjectText(st, project)), dir: ownCopy(repo), mode: "", model: ownCopy(runs), resume: "", profile: prof, agent: "", by });
+  st.emit(now, "cloud", by, null, task, `${id} queued: a cloud session on ${runnerName}/${prof}${runs !== "" ? ` (${modelLabel(runs)})` : ""}: ${title}`, project);
   return cs;
 }
 

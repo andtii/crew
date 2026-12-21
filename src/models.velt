@@ -110,8 +110,77 @@ export function modelLabel(model: string): string {
   return parts.length > 0 ? `${name} ${parts.join(".")}` : name;
 }
 
-// The id a routine takes for a model ("" = the subscription's default). Aliases map to the current
-// model of that family; anything else is passed on as it is.
+function numberOf(s: string): i64 {
+  let n: i64 = 0;
+  for (const ch of s.split("")) {
+    const d = "0123456789".indexOf(ch);
+    if (d < 0) {
+      return -1;
+    }
+    n = n * 10 + (d as i64);
+  }
+  return s === "" ? -1 : n;
+}
+
+// A released model's id without a date or [1m]: "claude-opus-5-6[1m]" -> "claude-opus-5-6". "" for
+// an alias, another provider's id or any other suffix: those say nothing about the newest version.
+export function plainId(model: string): string {
+  const m = model.trim().toLowerCase().split("[")[0];
+  const fam = familyOf(m);
+  if (fam === "" || !m.startsWith(`claude-${fam}-`)) {
+    return "";
+  }
+  const parts = m.slice(8 + fam.length).split("-");
+  if (parts.length > 1 && parts[parts.length - 1].length === 8 && numberOf(parts[parts.length - 1]) >= 0) {
+    parts.pop();
+  }
+  if (parts.length > 2 || parts.some((p) => p.length > 2 || numberOf(p) < 0)) {
+    return "";
+  }
+  return `claude-${fam}-${parts.join("-")}`;
+}
+
+// Its version as a number to compare: claude-opus-5-6 -> 506, claude-opus-6 -> 600 (0 = no plain id).
+function versionOf(model: string): i64 {
+  const id = plainId(model);
+  if (id === "") {
+    return 0;
+  }
+  const parts = id.slice(8 + familyOf(id).length).split("-");
+  return numberOf(parts[0]) * 100 + (parts.length > 1 ? numberOf(parts[1]) : 0);
+}
+
+// The newest model seen per family, with `ran` added: what Claude Code ran for a session that
+// asked for `asked`. Only an alias or the default counts: a version somebody named is their choice.
+export function withSeen(seen: string[], asked: string, ran: string): string[] {
+  const id = plainId(ran);
+  const a = asked.toLowerCase().split("[")[0];
+  if (id === "" || (a !== "" && !models().includes(a))) {
+    return seen;
+  }
+  const fam = familyOf(id);
+  const had = seen.find((x) => familyOf(x) === fam) ?? "";
+  if (versionOf(id) <= versionOf(had)) {
+    return seen;
+  }
+  const out = seen.filter((x) => familyOf(x) !== fam);
+  out.push(id);
+  return out;
+}
+
+// The id a cloud start runs: for an alias the newest of its family that crew has seen run or knows.
+export function newestId(seen: string[], model: string): string {
+  const known = modelId(model);
+  const m = model.trim().toLowerCase();
+  if (!models().includes(m)) {
+    return known;
+  }
+  const had = seen.find((x) => familyOf(x) === m) ?? "";
+  return versionOf(had) > versionOf(known) ? had : known;
+}
+
+// The id a routine takes for a model ("" = the subscription's default). Aliases map to the model of
+// that family current when this was built (newestId knows later ones); anything else is passed on.
 export function modelId(model: string): string {
   const m = model.trim().toLowerCase();
   if (m === "" || m === "default") {

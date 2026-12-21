@@ -406,6 +406,7 @@ export type State = {
   defaultEffort?: string; // crew effort default: the reasoning effort sessions start with ("" = Claude Code's)
   defaultCodexModel?: string; // crew model default <a Codex model>: the same for Codex sessions
   defaultModel?: string; // crew model default: what a spawn, handover, cloud start or resume runs without a model of its own ("" = the subscription's)
+  seenModels?: string[]; // the newest model id Claude Code has run per family: what a cloud start's alias means (models.velt)
   memories?: Memory[];
   projects?: Project[]; // projects.velt; none = the hub works as one
   placed?: Placed[];
