@@ -26,7 +26,7 @@ export function test_cloud_start_for_a_task() {
   const cs = spawnCloud(st, OPERATOR, "", t.id, "", "claude2", REPO, 2 * MIN);
   assertEq(`${cs.id} ${cs.runner}/${cs.profile} ${cs.model} ${cs.status}`, "c1 pc/claude2 fable queued");
   const cmd = takeCommands(st, "pc")[0];
-  assertEq(`${cmd.kind} ${cmd.session} ${cmd.model} ${cmd.dir}`, `cloud c1 fable ${REPO}`);
+  assertEq(`${cmd.kind} ${cmd.session} ${cmd.model} ${cmd.dir}`, `cloud c1 claude-fable-5-2 ${REPO}`);
   assert(cmd.text.includes("crew started c1") && cmd.text.includes("the brief") && cmd.text.includes(`crew claim ${t.id}`));
   assert(!cmd.text.includes("crew project"));
   cloudReport(st, "pc", "c1", "started", "cse_1", "", 3 * MIN);

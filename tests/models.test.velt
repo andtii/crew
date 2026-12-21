@@ -1,6 +1,6 @@
 import { emptyState, Store, OPERATOR, ProfileInfo } from "../src/store";
-import { runnerJoin, spawnSession, report, takeCommands, setSessionModel, followModels, profileRows } from "../src/fleet";
-import { familyOf, modelLabel, windowName, modelFor, modelId } from "../src/models";
+import { runnerJoin, spawnSession, report, takeCommands, setSessionModel, followModels, profileRows, spawnCloud } from "../src/fleet";
+import { familyOf, modelLabel, windowName, modelFor, modelId, plainId, withSeen, newestId } from "../src/models";
 
 const MIN: i64 = 60000;
 const DAY: i64 = 86400000;
@@ -32,6 +32,37 @@ export function test_ids_for_cloud_starts() {
   assertEq(modelId("haiku"), "claude-haiku-5-5");
   assertEq(modelId("claude-opus-5-5"), "claude-opus-5-5");
   assertEq(modelId("default"), "");
+}
+
+export function test_newest_model_seen() {
+  assertEq(plainId("claude-opus-5-7[1m]"), "claude-opus-5-7");
+  assertEq(plainId("claude-haiku-5-6-20270101"), "claude-haiku-5-6");
+  assertEq(plainId("claude-opus-6"), "claude-opus-6");
+  assertEq(`${plainId("opus")}${plainId("us.anthropic.claude-opus-5-7")}${plainId("claude-opus-5-7-preview")}${plainId("gpt-5-codex")}`, "");
+  let seen = withSeen([], "opus", "claude-opus-5-9");
+  seen = withSeen(seen, "", "claude-opus-5-10[1m]");
+  seen = withSeen(seen, "opus[1m]", "claude-opus-5-7");
+  seen = withSeen(seen, "claude-opus-7", "claude-opus-7");
+  seen = withSeen(seen, "sonnet", "claude-sonnet-5-5");
+  assertEq(seen.join(","), "claude-opus-5-10,claude-sonnet-5-5");
+  assertEq(newestId(seen, "opus"), "claude-opus-5-10");
+  assertEq(newestId(seen, "sonnet"), "claude-sonnet-5-6");
+  assertEq(newestId(seen, "claude-opus-5-5"), "claude-opus-5-5");
+  assertEq(newestId(seen, ""), "");
+}
+
+// A runner's session on "opus" turns out to run a newer Opus: the next cloud start runs that one.
+export function test_cloud_starts_follow_what_sessions_run() {
+  const st = setUp();
+  const repo = "https://github.com/x/y";
+  spawnCloud(st, OPERATOR, "a", 0, "opus", "andy", repo, 0);
+  assertEq(takeCommands(st, "mac").map((c) => c.model).join(","), "claude-opus-5-6");
+  const s = spawnSession(st, "lead", "mac", null, "", "go", "", "opus", "", 0, "andy");
+  takeCommands(st, "mac");
+  report(st, "mac", s.id, [], "working", "", -1.0, "", "", 1 * MIN, "andy", -1, [], -1, 0, 0, "claude-opus-5-7");
+  const cs = spawnCloud(st, OPERATOR, "b", 0, "opus", "andy", repo, 2 * MIN);
+  assertEq(cs.model, "opus");
+  assertEq(takeCommands(st, "mac").map((c) => c.model).join(","), "claude-opus-5-7");
 }
 
 // The Fable week runs out mid-session: the session goes on with Opus on the same profile (the
