@@ -80,6 +80,10 @@ lead that needs more hands doesn't have to wait for someone to open a session:
   (`--follow` waits for the turn to end).
 - Steer it with `crew say s<n> "<next instruction>"` (an ended session resumes),
   `crew interrupt s<n>` to stop a turn going the wrong way, `crew stop s<n>` when it is done.
+- OpenAI Codex sessions: a runner with a Codex profile (`~/.codex`, `~/.codex-<name>`; `crew profiles`
+  marks them "(Codex)") starts one with `crew spawn "<brief>" --engine codex` (or `--model <gpt-...>`).
+  It takes the same `crew say` / `interrupt` / `stop` / `relieve`, and hears the crew without a watch:
+  its runner hands it every event as a `[crew] ...` message. Give it the same kind of brief.
 - Cloud sessions (claude.ai/code) join as `cloud-<id>` with the tag `cloud`: post them work with
   `--tags cloud` or `--to cloud-<id>` and message them like anyone. They can't be spawned with
   `crew spawn`; work that needs a machine of yours goes to a runner. `crew cloud` lists those crew

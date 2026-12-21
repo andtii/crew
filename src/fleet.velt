@@ -6,8 +6,9 @@ import { countCost, countTurn, countStarted, countHandoff } from "./stats";
 import { modelFor, modelOutUntil, familyOf, scopedFamily, modelLabel, plainModel, windowName } from "./models";
 import { cloudBrief, sessionUrl } from "./cloudstart";
 import { ImageIn, checkImages, validEffort, effortsText } from "./claude";
+import { validCodexEffort, codexEffortsText, codexModel, effortsOf } from "./codex";
 import { shareRefusal, useGrant, askShare, askBack } from "./shares";
-import { CloudStart, ClosedCloud, Store, Runner, Session, Command, Line, CrewError, OPERATOR, COORDINATOR, UsagePolicy, ProfileInfo, UsageWindow, Task, Agent, LoginRecord, Memory, CoordinatorSetup } from "./store";
+import { CloudStart, ClosedCloud, Store, Runner, Session, Command, Line, CrewError, OPERATOR, COORDINATOR, UsagePolicy, ProfileInfo, UsageWindow, ModelInfo, Task, Agent, LoginRecord, Memory, CoordinatorSetup } from "./store";
 
 // Claude Code's permission modes a session can run in. bypassPermissions (the default) only on
 // a runner that allows it: every runner does unless started with --no-bypass.
@@ -29,6 +30,41 @@ export function endedStatus(status: string): bool {
 
 export function ended(s: Session): bool {
   return endedStatus(s.status);
+}
+
+// "claude" or "codex": what a session runs.
+export function engineOfSession(s: Session): string {
+  return (s.engine ?? "") === "codex" ? "codex" : "claude";
+}
+
+function engineOfInfo(p: ProfileInfo | null): string {
+  return p != null && (p.engine ?? "") === "codex" ? "codex" : "claude";
+}
+
+// The engine a model belongs to: "codex" for OpenAI's, "claude" for Claude's, "" when it could be
+// either (a name crew doesn't know).
+export function engineOfModel(m: string): string {
+  if (m.trim() === "") {
+    return "";
+  }
+  if (codexModel(m)) {
+    return "codex";
+  }
+  return familyOf(m) !== "" || m.trim().toLowerCase().startsWith("claude") ? "claude" : "";
+}
+
+export function validEffortFor(engine: string, e: string): bool {
+  return engine === "codex" ? validCodexEffort(e) : validEffort(e);
+}
+
+export function effortsFor(engine: string): string {
+  return engine === "codex" ? codexEffortsText() : effortsText();
+}
+
+// What a session is told about its crew watch: Claude Code runs it as a Monitor; a Codex session
+// has none, its runner brings it the events.
+export function watchHint(engine: string): string {
+  return engine === "codex" ? "The crew's events reach you as [crew] messages (crew inbox shows what is new)" : "start `crew watch` with the Monitor tool";
 }
 
 export function runner(st: Store, name: string): Runner | null {
@@ -102,6 +138,14 @@ function queue(st: Store, s: Session, kind: string, text: string, resume: string
     resume, profile: s.profile ?? "", agent: s.agent, by: s.by, images, tags,
     system: kind === "start" ? systemFor(st, s.role ?? "", s.project ?? "") : "",
   });
+  if (engineOfSession(s) === "codex") {
+    st.commands[st.commands.length - 1].engine = "codex";
+    // The crew's default effort is Claude's; a Codex session takes it only when Codex has it too.
+    const e = st.commands[st.commands.length - 1].effort ?? "";
+    if (e !== "" && !validCodexEffort(e)) {
+      st.commands[st.commands.length - 1].effort = "";
+    }
+  }
 }
 
 function addLine(s: Session, now: i64, kind: string, text: string, sub: string = "", ref: string = ""): void {
@@ -241,7 +285,11 @@ export function runnerJoin(st: Store, name: string, host: string, os: string, ro
       limitedUntil: was != null ? was.limitedUntil : 0, limit: was != null ? was.limit : "",
       usage: was != null ? (was.usage ?? []) : [], usageAt: was != null ? (was.usageAt ?? 0) : 0,
       plan: was != null ? (was.plan ?? "") : "", usageNote: was != null ? (was.usageNote ?? "") : "",
+      models: was != null ? (was.models ?? []) : [],
     });
+    if ((p.engine ?? "") === "codex") {
+      merged[merged.length - 1].engine = "codex";
+    }
   }
   // A runner from before profile info: its names, taken as ready.
   for (const n of profiles) {
@@ -306,7 +354,7 @@ export function runnerJoin(st: Store, name: string, host: string, os: string, ro
           break;
         }
       }
-      text = `${resumedNote("its runner restarted")}${text}`;
+      text = `${resumedNote("its runner restarted", engineOfSession(s))}${text}`;
     }
     queue(st, s, "start", text, s.claudeId);
   }
@@ -348,6 +396,8 @@ export type ProfileRow = {
   usageNote: string; // why there are no numbers, when so
   room: i64; // about how many more sessions its machine fits (-1 unknown)
   loginExpires: i64; // ms, when its login runs out; 0 = unknown
+  engine: string; // claude | codex
+  models: ModelInfo[]; // Codex: the models it may use, with their efforts ([] = not known)
 };
 
 // How many more sessions runner `r`'s machine fits, from a sample under two minutes old; -1 unknown.
@@ -373,8 +423,12 @@ export function usedOf(usage: UsageWindow[], now: i64): f64 {
 
 // Records what Claude Code said about a profile's usage. A window it refused takes the profile
 // out until that window resets.
-export function applyUsage(st: Store, runnerName: string, profile: string, usage: UsageWindow[], now: i64, plan: string = "", note: string = "", full: bool = false): void {
+export function applyUsage(st: Store, runnerName: string, profile: string, usage: UsageWindow[], now: i64, plan: string = "", note: string = "", full: bool = false, models: ModelInfo[] = []): void {
   const r = runner(st, runnerName);
+  const pi0 = r != null ? ((r.profileInfo ?? []).find((p) => p.name === profile) ?? null) : null;
+  if (pi0 != null && models.length > 0) {
+    pi0.models = models;
+  }
   if (r == null || (usage.length === 0 && note === "")) {
     return;
   }
@@ -463,17 +517,56 @@ export function crewEffort(st: Store, asked: string): string {
 
 // `crew effort <session> <level|default>`: Claude Code takes the effort when it starts, so a live
 // session runs on it from its next start (a resume); an ended one resumes on it.
+// The profile a session runs under, as its runner reported it.
+function sessionProfile(st: Store, s: Session): ProfileInfo | null {
+  const r = runner(st, s.runner);
+  return r != null ? ((r.profileInfo ?? []).find((p) => p.name === (s.profile ?? "")) ?? null) : null;
+}
+
+// Whether a Codex login takes `effort` on `model` ("" = its default model): its model list says
+// (an older runner sends none: then yes).
+function codexTakes(pi: ProfileInfo | null, model: string, effort: string): bool {
+  const models = pi != null ? (pi.models ?? []) : [];
+  if (models.length === 0 || effort === "") {
+    return true;
+  }
+  const ok = effortsOf(models, model);
+  return ok.length === 0 || ok.includes(effort);
+}
+
+// Refuses a model the Codex login doesn't list, or an effort that model doesn't take.
+function checkCodexModel(pi: ProfileInfo | null, profile: string, model: string, effort: string): void {
+  const models = pi != null ? (pi.models ?? []) : [];
+  if (models.length === 0) {
+    return;
+  }
+  if (model !== "" && models.find((x) => x.id === model) == null) {
+    throw new CrewError(400, `${profile} has no model ${model} (it has ${models.map((x) => x.id).join(", ")})`);
+  }
+  if (!codexTakes(pi, model, effort)) {
+    throw new CrewError(400, `${model !== "" ? model : `${profile}'s default model`} doesn't take effort ${effort} (it takes ${effortsOf(models, model).join(", ")})`);
+  }
+}
+
 export function setSessionEffort(st: Store, who: string, id: string, effort: string, now: i64): Session {
   const s = session(st, id);
   if (!mayControlSession(st, s, who)) {
     throw new CrewError(403, `only ${s.by} (who started it), the coordinator, a trusted member or the operator changes ${s.id}'s effort`);
   }
   const e = effort === "default" ? "" : effort.trim();
-  if (e !== "" && !validEffort(e)) {
-    throw new CrewError(400, `unknown effort ${e} (${effortsText()}, or default)`);
+  const eng = engineOfSession(s);
+  if (e !== "" && !validEffortFor(eng, e)) {
+    throw new CrewError(400, `unknown effort ${e} for ${eng === "codex" ? "Codex" : "Claude Code"} (${effortsFor(eng)}, or default)`);
+  }
+  if (eng === "codex") {
+    checkCodexModel(sessionProfile(st, s), s.profile ?? "", s.model, e);
   }
   s.effort = ownCopy(e);
-  addLine(s, now, "system", `effort: ${e !== "" ? e : "the default"} (by ${who}${ended(s) ? "; it resumes on it" : "; from its next start: Claude Code takes it when a session starts"})`);
+  // Codex takes an effort with every turn: a live session runs its next turn on it.
+  if (eng === "codex" && !ended(s) && e !== "") {
+    queue(st, s, "effort", e, "");
+  }
+  addLine(s, now, "system", `effort: ${e !== "" ? e : "the default"} (by ${who}${ended(s) ? "; it resumes on it" : eng === "codex" ? (e !== "" ? "; from its next turn" : "; from its next start") : "; from its next start: Claude Code takes it when a session starts"})`);
   s.updated = now;
   return s;
 }
@@ -495,13 +588,26 @@ export function setDefaultEffort(st: Store, who: string, effort: string, now: i6
 
 // The model to run when none was asked for: the crew's default (crew#48 B10).
 // A project's own default comes first.
-export function crewModel(st: Store, asked: string, project: string = ""): string {
+// The model to run without one asked for: the project's, else the crew's default, for the
+// session's engine (a Claude model is no default for a Codex session, nor the other way round).
+export function crewModel(st: Store, asked: string, project: string = "", engine: string = "claude"): string {
+  if (asked !== "") {
+    return asked;
+  }
   const own = st.project(project)?.model ?? "";
-  return asked !== "" ? asked : ownCopy(own !== "" ? own : (st.s.defaultModel ?? ""));
+  if (modelFits(own, engine)) {
+    return ownCopy(own);
+  }
+  const dflt = engine === "codex" ? (st.s.defaultCodexModel ?? "") : (st.s.defaultModel ?? "");
+  return modelFits(dflt, engine) ? ownCopy(dflt) : "";
+}
+
+function modelFits(m: string, engine: string): bool {
+  return m !== "" && (engineOfModel(m) === "" || engineOfModel(m) === engine);
 }
 
 // `crew model default <model|none>`: the operator, the coordinator or a maintainer.
-export function setDefaultModel(st: Store, who: string, model: string, now: i64): string {
+export function setDefaultModel(st: Store, who: string, model: string, now: i64, engine: string = ""): string {
   const a = st.agent(who);
   if (who !== OPERATOR && !st.isLead(who) && !(a != null && a.tags.includes("maintainer"))) {
     throw new CrewError(403, "only the operator, the coordinator or a maintainer sets the crew's default model");
@@ -509,6 +615,12 @@ export function setDefaultModel(st: Store, who: string, model: string, now: i64)
   const m = model === "none" || model === "default" ? "" : model.trim();
   if (m !== "" && !plainModel(m)) {
     throw new CrewError(400, `not a model name: ${m} (fable, opus, sonnet, haiku or a full id)`);
+  }
+  // A Codex model is the default of Codex sessions; anything else of Claude's.
+  if (engineOfModel(m) === "codex" || (m === "" && engine === "codex")) {
+    st.s.defaultCodexModel = ownCopy(m);
+    st.emit(now, "session.model", who, COORDINATOR, 0, m !== "" ? `the crew's default Codex model is ${m} (set by ${who}): Codex sessions without a model of their own run on it` : `no crew default Codex model any more (set by ${who}): Codex sessions run on their subscription's default`);
+    return m;
   }
   st.s.defaultModel = ownCopy(m);
   st.emit(now, "session.model", who, COORDINATOR, 0, m !== "" ? `the crew's default model is ${modelLabel(m)} (set by ${who}): spawns, handovers, cloud starts and resumes without a model of their own run on it` : `no crew default model any more (set by ${who}): sessions run on their subscription's default`);
@@ -673,7 +785,7 @@ export function profileRows(st: Store, now: i64): ProfileRow[] {
         account: p.account, state: stateOf(r, p, now), limitedUntil: p.limitedUntil, limit: p.limit,
         running: runningOn(st, r.name, p.name), usage: p.usage ?? [], usageAt: p.usageAt ?? 0,
         used: usedOf(p.usage ?? [], now), plan: p.plan ?? "", usageNote: p.usageNote ?? "",
-        room: roomOf(r, now), loginExpires: p.loginExpires ?? 0,
+        room: roomOf(r, now), loginExpires: p.loginExpires ?? 0, engine: engineOfInfo(p), models: p.models ?? [],
       });
     }
   }
@@ -710,9 +822,10 @@ function load(p: ProfileRow, rows: ProfileRow[]): f64 {
 // with room comes first; a profile that is limited or logged out is never picked.
 // `roomy`: only a profile below NEARLY_FULL (throws when there is none). `project`: only the
 // subscriptions it may use, and with `shares` a machine where its share leaves room comes first.
-export function pickAny(st: Store, on: string | null, os: string | null, now: i64, avoid: string = "", force: bool = false, roomy: bool = false, project: string = "", shares: bool = false): ProfileRow {
+// `engine`: only its profiles ("" = Claude Code's and Codex's alike).
+export function pickAny(st: Store, on: string | null, os: string | null, now: i64, avoid: string = "", force: bool = false, roomy: bool = false, project: string = "", shares: bool = false, engine: string = ""): ProfileRow {
   const all = profileRows(st, now);
-  const rows = all.filter((p) => (on == null || p.runner === on) && (os == null || p.os === os) && `${p.runner}/${p.name}` !== avoid && allowedProfile(st, p.name, project));
+  const rows = all.filter((p) => (on == null || p.runner === on) && (os == null || p.os === os) && `${p.runner}/${p.name}` !== avoid && allowedProfile(st, p.name, project) && (engine === "" || p.engine === engine));
   // Ready, on a machine with room (or not known to be full); with force, full ones too.
   let ready = rows.filter((p) => p.state === "ready" && p.room !== 0);
   if (ready.length === 0 && force) {
@@ -737,7 +850,7 @@ export function pickAny(st: Store, on: string | null, os: string | null, now: i6
     throw new CrewError(409, "no profile below 90% used");
   }
   if (ready.length === 0) {
-    const why = rows.length === 0 ? "no runner offers a profile" : rows.map((p) => `${p.runner}/${p.name} ${p.state === "ready" && p.room === 0 ? "ready, machine full (--force uses it)" : p.state}${p.state === "limited" ? ` until ${untilText(p.limitedUntil)}` : ""}`).join(", ");
+    const why = rows.length === 0 ? `no runner offers a${engine === "codex" ? " Codex" : engine === "claude" ? " Claude Code" : ""} profile` : rows.map((p) => `${p.runner}/${p.name} ${p.state === "ready" && p.room === 0 ? "ready, machine full (--force uses it)" : p.state}${p.state === "limited" ? ` until ${untilText(p.limitedUntil)}` : ""}`).join(", ");
     throw new CrewError(409, `no profile is ready (${why})`);
   }
   let best = ready[0];
@@ -795,9 +908,15 @@ export function saveSetup(st: Store, project: string, setup: CoordinatorSetup): 
 }
 
 // `project`: the one it works in (Store.pickProject says which; "" = none).
-export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64, asked: string = "", force: bool = false, role: string = "", tags: string[] = [], replacing: string = "", keep: bool = false, effort: string = "", project: string = ""): Session {
-  if (effort !== "" && !validEffort(effort)) {
-    throw new CrewError(400, `unknown effort ${effort} (${effortsText()})`);
+// `engine`: claude | codex | "" (the profile's, else the model's, else either).
+export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64, asked: string = "", force: bool = false, role: string = "", tags: string[] = [], replacing: string = "", keep: bool = false, effort: string = "", project: string = "", engineAsked: string = ""): Session {
+  if (engineAsked !== "" && engineAsked !== "claude" && engineAsked !== "codex") {
+    throw new CrewError(400, `unknown engine ${engineAsked} (claude, codex)`);
+  }
+  // What pins the engine before a profile is chosen: asked for, or the model's.
+  let engine = engineAsked !== "" ? engineAsked : engineOfModel(model);
+  if (engineAsked !== "" && engineOfModel(model) !== "" && engineOfModel(model) !== engineAsked) {
+    throw new CrewError(400, `${model} is not a ${engineAsked === "codex" ? "Codex" : "Claude"} model`);
   }
   if (role !== "" && role !== "coordinator") {
     throw new CrewError(400, `unknown role ${role} (coordinator)`);
@@ -817,7 +936,14 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
   let target = on;
   // A project with its own list of subscriptions doesn't run on whatever the runner's default is.
   if (asked === "any" || (asked === "" && (own?.profiles ?? []).length > 0)) {
-    const pick = pickAny(st, on, os, now, "", force, false, project, shares);
+    const pick = pickAny(st, on, os, now, "", force, false, project, shares, engine);
+    profile = pick.name;
+    target = pick.runner;
+  }
+  // Codex asked for without a profile: the runner's Codex profile (a default is Claude Code's,
+  // unless it was made a Codex one); with no runner named, the readiest one anywhere.
+  if (profile === "" && engine === "codex") {
+    const pick = pickAny(st, target, os, now, "", true, false, project, false, "codex");
     profile = pick.name;
     target = pick.runner;
   }
@@ -841,6 +967,14 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
     throw new CrewError(404, `runner ${r.name} has no profile ${profile} (it has ${offered.length > 0 ? offered.join(", ") : "only its default"})`);
   }
   const pi = profile !== "" ? infoOf(r, profile) : null;
+  const runs = engineOfInfo(pi);
+  if (engine !== "" && runs !== engine) {
+    throw new CrewError(400, `profile ${profile !== "" ? profile : "default"} on ${r.name} is a ${runs === "codex" ? "Codex" : "Claude Code"} login: ${engine === "codex" ? "a Codex profile (crew profiles lists them) runs Codex" : `${model !== "" ? model : "Claude"} needs a Claude Code profile`}`);
+  }
+  engine = runs;
+  if (effort !== "" && !validEffortFor(engine, effort)) {
+    throw new CrewError(400, `unknown effort ${effort} for ${engine === "codex" ? "Codex" : "Claude Code"} (${effortsFor(engine)})`);
+  }
   if (profile !== "" && allowedProfile(st, profile) && !allowedProfile(st, profile, project) && !force) {
     throw new CrewError(409, `${st.projectName(project)}'s sessions run on ${(own?.profiles ?? []).join(", ")}, not on ${profile} (its settings on the dashboard, or crew project set ${project} --profiles ...); --force to start it anyway`);
   }
@@ -848,7 +982,7 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
     throw new CrewError(409, `profile ${profile} is not one crew may use (crew usage policy: ${policyText(st.s.usagePolicy ?? {})}); --force to start it anyway`);
   }
   if (pi != null && !pi.loggedIn) {
-    throw new CrewError(409, `profile ${profile} on ${r.name} is not logged in (on that machine: CLAUDE_CONFIG_DIR=<its dir> claude, then /login)`);
+    throw new CrewError(409, `profile ${profile} on ${r.name} is not logged in (crew profile login ${r.name}/${profile}; or on that machine: ${engine === "codex" ? "CODEX_HOME=<its dir> codex login" : "CLAUDE_CONFIG_DIR=<its dir> claude, then /login"})`);
   }
   // --force starts it anyway: the mark can be older than a reset of the counters (crew#48).
   if (pi != null && pi.limitedUntil > now && !force) {
@@ -866,22 +1000,29 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
     throw new CrewError(403, `runner ${r.name} doesn't allow bypassPermissions (it was started with --no-bypass)`);
   }
   // No model asked: the crew's default (crew model default), else the subscription's.
-  model = crewModel(st, model, project);
-  const runs = modelFor(pi, model, now);
+  model = crewModel(st, model, project, engine);
+  if (engine === "codex") {
+    checkCodexModel(pi, profile, model, effort);
+  }
+  const onModel = engine === "codex" ? model : modelFor(pi, model, now);
   const n = st.s.nextSession ?? 1;
   st.s.nextSession = n + 1;
   const id = `s${n}`;
   const s: Session = {
     id, runner: r.name, os: r.os, dir: ownCopy(folderFor(dir, r.os)), by, title: title !== "" ? title : titleFrom(prompt, 80),
-    mode: m, model: ownCopy(runs), profile, agent: `${r.name}-${id}`, status: "queued", claudeId: "", cost: 0.0, turns: 0,
+    mode: m, model: ownCopy(onModel), profile, agent: `${r.name}-${id}`, status: "queued", claudeId: "", cost: 0.0, turns: 0,
     exit: "", created: now, updated: now, lines: [], nextLine: 1,
   };
-  if (effort !== "" || (st.s.defaultEffort ?? "") !== "") {
+  if (engine === "codex") {
+    s.engine = "codex";
+  }
+  const crewDefault = st.s.defaultEffort ?? "";
+  if (effort !== "" || (crewDefault !== "" && validEffortFor(engine, crewDefault) && (engine !== "codex" || codexTakes(pi, model, crewDefault)))) {
     s.effort = crewEffort(st, effort);
   }
-  if (runs !== model) {
+  if (onModel !== model) {
     s.wantModel = ownCopy(model);
-    addLine(s, now, "system", `runs on ${modelLabel(runs)}: the ${modelLabel(model)} week on ${profile} is used up (back to ${modelLabel(model)} when it resets)`);
+    addLine(s, now, "system", `runs on ${modelLabel(onModel)}: the ${modelLabel(model)} week on ${profile} is used up (back to ${modelLabel(model)} when it resets)`);
   }
   if (role !== "") {
     s.role = role;
@@ -895,7 +1036,7 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
     s.tags = joinTags;
   }
   if (role === "coordinator" && replacing === "") {
-    saveSetup(st, project, { runner: r.name, dir: ownCopy(dir), profile: asked, prompt: ownCopy(prompt), tags: joinTags, keep, model: ownCopy(model) });
+    saveSetup(st, project, { runner: r.name, dir: ownCopy(dir), profile: asked, prompt: ownCopy(prompt), tags: joinTags, keep, model: ownCopy(model), engine: engineAsked !== "" ? ownCopy(engineAsked) : (engine === "codex" ? "codex" : "") });
   }
   if (prompt.trim() !== "") {
     addLine(s, now, "user", prompt);
@@ -975,7 +1116,8 @@ export function wakeIdle(st: Store, since: i64, now: i64): i64 {
       continue;
     }
     const to = e.to === COORDINATOR ? (coordinatorOf(st, e.project ?? "")?.agent ?? "") : (e.to ?? "");
-    const s = st.sessions.find((x) => x.agent === to && x.status === "idle") ?? null;
+    // A Codex session's runner brings it every event itself.
+    const s = st.sessions.find((x) => x.agent === to && x.status === "idle" && engineOfSession(x) !== "codex") ?? null;
     if (s == null || e.from === to) {
       continue;
     }
@@ -994,7 +1136,10 @@ export function wakeIdle(st: Store, since: i64, now: i64): i64 {
 
 // What a resumed session hears first: its process ended, and with it everything it ran in the
 // background. It would otherwise carry on as if its crew watch were still there (crew#48).
-export function resumedNote(why: string): string {
+export function resumedNote(why: string, engine: string = "claude"): string {
+  if (engine === "codex") {
+    return `[crew] Your session ended${why !== "" ? ` (${why})` : ""} and crew resumed it: the background processes you had are gone; start again what you still need. The crew's events keep reaching you as [crew] messages.\n\n`;
+  }
   return `[crew] Your session ended${why !== "" ? ` (${why})` : ""} and crew resumed it: the background jobs and monitors you had, crew watch included, are gone. Start crew watch with the Monitor tool again, and anything else you still need.\n\n`;
 }
 
@@ -1015,13 +1160,13 @@ export function say(st: Store, who: string, id: string, text: string, now: i64, 
     }
     const why = s.exit;
     s.relievedAt = 0;
-    if (s.model === "" && crewModel(st, "", s.project ?? "") !== "") {
-      s.model = crewModel(st, "", s.project ?? "");
+    if (s.model === "" && crewModel(st, "", s.project ?? "", engineOfSession(s)) !== "") {
+      s.model = crewModel(st, "", s.project ?? "", engineOfSession(s));
       addLine(s, now, "system", `resumes on ${modelLabel(s.model)}, the crew's default`);
     }
     s.status = "queued";
     s.exit = "";
-    queue(st, s, "start", `${resumedNote(why)}${text}`, s.claudeId, images);
+    queue(st, s, "start", `${resumedNote(why, engineOfSession(s))}${text}`, s.claudeId, images);
   } else {
     queue(st, s, "say", text, "", images);
     // Told something new by a person or its coordinator: whatever wind-down it was asked for is
@@ -1140,6 +1285,8 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
   }
   let target = on;
   let profile = asked === "" ? "any" : asked;
+  // The successor runs what this session ran, unless a model of the other engine was asked for.
+  const engine = engineOfModel(model) !== "" ? engineOfModel(model) : me != null ? engineOfSession(me) : "";
   if (profile === "any") {
     // A successor replaces the session handing over (it stops after), so it needs no free room;
     // with --keep both run, and the room counts. Its work in progress (worktrees, builds) is on
@@ -1172,13 +1319,13 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
     for (const t of tries) {
       if (pick != null) break;
       try {
-        pick = pickAny(st, t.on, t.os, now, t.avoid, !keep, t.roomy, st.projectOf(who));
+        pick = pickAny(st, t.on, t.os, now, t.avoid, !keep, t.roomy, st.projectOf(who), false, engine);
       } catch (e) {
         // the next
       }
     }
     if (pick == null) {
-      pick = pickAny(st, on, os, now, avoid, !keep, false, st.projectOf(who));
+      pick = pickAny(st, on, os, now, avoid, !keep, false, st.projectOf(who), false, engine);
     }
     profile = pick.name;
     target = pick.runner;
@@ -1202,14 +1349,14 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
   const role = me != null ? (me.title.startsWith("continues ") ? me.title : `continues ${me.id}: ${me.title}`) : `continues ${who}`;
   const header = `[crew handoff] You continue the work of ${who}${me != null ? ` (${me.id})` : ""}, which handed over${auto !== "" ? ` (${auto})` : " because its subscription is running low"}. ${by} started that work and hears from you now; end each turn with a short report for them. ` +
     `What you inherit (crew tasks, crew sessions, crew log <id>):\n${lines.length > 0 ? lines.join("\n") : "- no tasks or sessions"}\n\n` +
-    `${elsewhere}First: start \`crew watch\` with the Monitor tool; then read the notes below and check the branch and working tree before you change anything. When your own profile runs low (USAGE LOW on your watch, or crew usage), wind down and hand over the same way. The notes:\n\n`;
+    `${elsewhere}First: ${watchHint(engine)}; then read the notes below and check the branch and working tree before you change anything. When your own profile runs low (USAGE LOW on your watch, or crew usage), wind down and hand over the same way. The notes:\n\n`;
   // The successor's folder: the one asked for, else the session's, if it looks like a path at
   // all (a damaged one would keep it from starting: the runner's first root instead), and only on
   // the same machine: another machine starts in its own first root.
   const inherited = dir !== "" ? dir : (me != null && !moved ? plausibleDir(me.dir) : "");
   const next = spawnSession(st, by, target, os, inherited, `${header}${brief}`,
-    mode !== "" ? mode : (me != null ? me.mode : ""), model !== "" ? model : (me != null ? me.model : ""), role, now, profile,
-    !keep, me != null ? (me.role ?? "") : "", me != null ? (me.tags ?? []) : [], me != null ? me.id : "", false, me != null ? (me.effort ?? "") : "", st.projectOf(who));
+    mode !== "" ? mode : (me != null ? me.mode : ""), model !== "" ? model : (me != null && engineOfSession(me) === engine ? me.model : ""), role, now, profile,
+    !keep, me != null ? (me.role ?? "") : "", me != null ? (me.tags ?? []) : [], me != null ? me.id : "", false, me != null && engineOfSession(me) === engine ? (me.effort ?? "") : "", st.projectOf(who), engine);
   next.continues = me != null ? me.id : who;
   for (const x of mine) {
     x.by = next.agent;
@@ -1296,6 +1443,10 @@ export function report(st: Store, runnerName: string, id: string, lines: LineIn[
   }
   if (profile !== "") {
     s.profile = profile;
+    const rr0 = runner(st, runnerName);
+    if (rr0 != null && engineOfInfo(infoOf(rr0, profile)) === "codex") {
+      s.engine = "codex";
+    }
   }
   if (usage.length > 0 && (s.profile ?? "") !== "") {
     applyUsage(st, runnerName, s.profile ?? "", usage, now);
@@ -1401,7 +1552,7 @@ export function summary(s: Session): Session {
     id: s.id, runner: s.runner, os: s.os, dir: s.dir, by: s.by, title: s.title, mode: s.mode,
     model: s.model, profile: s.profile, agent: s.agent, status: s.status, claudeId: s.claudeId, cost: s.cost,
     turns: s.turns, steps: s.steps ?? 0, context: s.context ?? 0, tokensOut: s.tokensOut ?? 0, tokensSpent: s.tokensSpent ?? 0, runModel: s.runModel ?? "", wantModel: s.wantModel ?? "", exit: s.exit, created: s.created, updated: s.updated, lines: [], nextLine: s.nextLine,
-    continues: s.continues ?? "", relievedAt: s.relievedAt ?? 0, role: s.role ?? "", tags: s.tags ?? [], effort: s.effort ?? "", project: s.project ?? "",
+    continues: s.continues ?? "", relievedAt: s.relievedAt ?? 0, role: s.role ?? "", tags: s.tags ?? [], effort: s.effort ?? "", project: s.project ?? "", engine: s.engine ?? "",
   };
 }
 
@@ -1496,6 +1647,9 @@ export function loginCode(st: Store, id: string, code: string, now: i64): LoginR
   if (l.status !== "open") {
     throw new CrewError(409, `sign-in ${id} is ${l.status}${l.status === "starting" ? " (no link yet: wait a moment)" : ""}`);
   }
+  if ((l.code ?? "") !== "") {
+    throw new CrewError(409, `sign-in ${id} is Codex's: enter the code ${l.code ?? ""} at ${l.url}, nothing goes back to the runner`);
+  }
   const c = code.trim();
   if (c === "") {
     throw new CrewError(400, "which code? (the one claude.ai shows after you sign in)");
@@ -1507,7 +1661,8 @@ export function loginCode(st: Store, id: string, code: string, now: i64): LoginR
 }
 
 // What the runner says about a sign-in: the link (open), or how it ended (done, failed).
-export function loginReport(st: Store, runnerName: string, id: string, status: string, url: string, note: string, now: i64): LoginRecord {
+// `code`: a Codex sign-in's code, typed at the link (nothing comes back to the runner).
+export function loginReport(st: Store, runnerName: string, id: string, status: string, url: string, note: string, now: i64, code: string = ""): LoginRecord {
   const l = getLogin(st, id);
   if (l.runner !== runnerName) {
     throw new CrewError(403, `sign-in ${id} is not ${runnerName}'s`);
@@ -1516,7 +1671,12 @@ export function loginReport(st: Store, runnerName: string, id: string, status: s
     return l;
   }
   const what = `${l.runner}/${l.profile}`;
-  if (status === "open" && url !== "") {
+  if (status === "open" && url !== "" && code !== "") {
+    l.url = url;
+    l.code = code;
+    l.status = "open";
+    st.emit(now, "login.open", runnerName, l.by, 0, `${id} ${what}: open ${url} on any device, sign in and enter the code ${code}; the runner sees the sign-in by itself`);
+  } else if (status === "open" && url !== "") {
     l.url = url;
     l.status = "open";
     st.emit(now, "login.open", runnerName, l.by, 0, `${id} ${what}: open ${url} on any device, sign in, then: crew profile code ${id} <the code it shows>`);
@@ -1795,6 +1955,21 @@ export function setSessionModel(st: Store, who: string, id: string, model: strin
   if (m !== "" && !plainModel(m)) {
     throw new CrewError(400, `not a model name: ${m} (fable, opus, sonnet, haiku or a full id)`);
   }
+  if (m !== "" && engineOfModel(m) !== "" && engineOfModel(m) !== engineOfSession(s)) {
+    throw new CrewError(400, `${s.id} runs ${engineOfSession(s) === "codex" ? "Codex" : "Claude Code"}: ${m} is not one of its models`);
+  }
+  if (engineOfSession(s) === "codex") {
+    // Its effort has to suit the new model too: one it doesn't take goes back to the model's own.
+    const pi = sessionProfile(st, s);
+    checkCodexModel(pi, s.profile ?? "", m, "");
+    if ((s.effort ?? "") !== "" && !codexTakes(pi, m, s.effort ?? "")) {
+      addLine(s, now, "system", `effort: ${m !== "" ? m : "the default model"} doesn't take ${s.effort ?? ""}, so it runs on the model's own`);
+      s.effort = "";
+      if (!ended(s)) {
+        queue(st, s, "effort", "", "");
+      }
+    }
+  }
   s.wantModel = undefined;
   switchModel(st, s, m, `by ${who}`, now);
   return s;
@@ -1812,6 +1987,9 @@ function switchModel(st: Store, s: Session, model: string, why: string, now: i64
 
 // Moves a session off a model whose own week is used up, and back once it has reset. Whether it did.
 function followModel(st: Store, s: Session, now: i64): bool {
+  if (engineOfSession(s) === "codex") {
+    return false;
+  }
   const r = runner(st, s.runner);
   const pi = r != null ? infoOf(r, s.profile ?? "") : null;
   if (pi == null) {
@@ -1853,7 +2031,7 @@ export function followModels(st: Store, now: i64): i64 {
 
 // Starts a session to do task #id: its brief is the task, it runs the task's model (unless one is
 // given), and the task is assigned to it. For the coordinator handing on a task, or the operator.
-export function spawnForTask(st: Store, by: string, id: i64, on: string | null, os: string | null, dir: string, mode: string, model: string, profile: string, force: bool, now: i64): Session {
+export function spawnForTask(st: Store, by: string, id: i64, on: string | null, os: string | null, dir: string, mode: string, model: string, profile: string, force: bool, now: i64, engine: string = ""): Session {
   const t = st.task(id);
   if (t.status !== "open") {
     throw new CrewError(409, `task #${id} is ${t.status}${t.claimedBy != null ? ` (by ${t.claimedBy})` : ""}`);
@@ -1863,7 +2041,7 @@ export function spawnForTask(st: Store, by: string, id: i64, on: string | null, 
     throw new CrewError(403, `only ${t.from}, the coordinator or the operator starts a session for #${id}`);
   }
   const brief = `${t.title}\n\n${t.body}\n\nThis is crew task #${t.id} (crew show ${t.id}): crew claim ${t.id} first, post progress with crew note ${t.id} "...", and finish with crew done ${t.id} "<result, PR link>" (or crew fail ${t.id} "<why>").`;
-  const s = spawnSession(st, by, on, os ?? t.os, dir, brief, mode, model !== "" ? model : (t.model ?? ""), `#${t.id} ${t.title}`, now, profile, force, "", [], "", false, "", t.project ?? "");
+  const s = spawnSession(st, by, on, os ?? t.os, dir, brief, mode, model !== "" ? model : (t.model ?? ""), `#${t.id} ${t.title}`, now, profile, force, "", [], "", false, "", t.project ?? "", engine);
   st.assign(by === t.from || by === OPERATOR ? by : lead, t.id, s.agent, now);
   return s;
 }

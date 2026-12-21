@@ -185,7 +185,15 @@ export type ProfileRow = {
     plan: string;
     usageNote: string;
     loginExpires?: number; // ms, when its login runs out; 0 = unknown
+    engine?: Engine; // claude (Claude Code) or codex (OpenAI Codex)
+    models?: ModelInfo[]; // Codex: the models it may use, with the efforts each takes
 };
+
+/** A model a Codex login may use (Codex's model/list): its reasoning efforts differ by model. */
+export type ModelInfo = { id: string; label: string; efforts: string[]; isDefault: boolean; effort: string };
+
+/** The program a profile or session runs: Claude Code or OpenAI Codex. */
+export type Engine = 'claude' | 'codex';
 
 // A remote sign-in (crew profile login): the runner's link, then the code from claude.ai.
 export type LoginRecord = {
@@ -195,6 +203,7 @@ export type LoginRecord = {
     by: string;
     status: 'starting' | 'open' | 'code' | 'done' | 'failed';
     url: string;
+    code?: string; // a Codex sign-in: the code to enter at the link (nothing comes back)
     note: string;
     at: number;
     updated: number;
@@ -220,6 +229,7 @@ export type Session = {
     profile?: string;
     agent: string;
     status: 'queued' | 'starting' | 'working' | 'idle' | 'stopping' | 'exited' | 'failed' | 'lost' | 'cloud';
+    engine?: Engine; // missing: claude
     effort?: string; // its reasoning effort ('' = the default) // cloud: a cloud session crew started, on the crew
     claudeId: string;
     cost: number;
@@ -280,6 +290,7 @@ export function ended(s: Session): boolean {
 export type Snapshot = {
     defaultEffort?: string; // the crew's default reasoning effort (crew effort default)
     defaultModel?: string; // the crew's default model (crew model default)
+    defaultCodexModel?: string; // the same for Codex sessions
     agents: Agent[];
     tasks: Task[];
     events: CrewEvent[];
@@ -401,6 +412,35 @@ export const EFFORT_CHOICES: [string, string][] = [
     ['max', 'Max'],
 ];
 
+// Codex's reasoning effort levels (what codex app-server takes with a turn).
+export const CODEX_EFFORT_CHOICES: [string, string][] = [
+    ['none', 'None'],
+    ['minimal', 'Minimal'],
+    ['low', 'Low'],
+    ['medium', 'Medium'],
+    ['high', 'High'],
+    ['xhigh', 'Extra high'],
+    ['max', 'Max'],
+    ['ultra', 'Ultra'],
+    ['persistent', 'Persistent'],
+];
+
+/** A Codex model (gpt-*, codex-*, *-codex, o3 ...), as crew tells them from Claude's. */
+export function codexModel(model: string): boolean {
+    const m = model.toLowerCase();
+    return m.startsWith('gpt') || m.startsWith('codex') || m.endsWith('-codex') || /^o\d/.test(m);
+}
+
+export function sessionEngine(s: Session): Engine {
+    return s.engine === 'codex' ? 'codex' : 'claude';
+}
+
+export function profileEngine(p: ProfileRow): Engine {
+    return p.engine === 'codex' ? 'codex' : 'claude';
+}
+
+export const ENGINE_LABEL: Record<Engine, string> = { claude: 'Claude Code', codex: 'Codex' };
+
 const FAMILIES = ['fable', 'opus', 'sonnet', 'haiku'];
 
 /** fable, opus, sonnet or haiku for an id or alias, else ''. */
@@ -411,6 +451,7 @@ export function modelFamily(model: string): string {
 
 /** What a person reads: claude-fable-5-2 -> Fable 5.2, opus -> Opus. */
 export function modelLabel(model: string): string {
+    if (model.toLowerCase().startsWith('gpt-')) return `GPT-${model.slice(4).split('-').map((w) => (w ? w[0].toUpperCase() + w.slice(1) : w)).join('-')}`;
     const f = modelFamily(model);
     if (!f) return model;
     const name = f.charAt(0).toUpperCase() + f.slice(1);

@@ -1,4 +1,5 @@
-// Claude Code profiles: one config directory per login, so one per subscription. A machine sets
+// Profiles: one config directory per login, so one per subscription: Claude Code's
+// (CLAUDE_CONFIG_DIR) or Codex's (CODEX_HOME, engine "codex"). A machine sets
 // its profiles up once (`crew profile add work --note "Max plan"`, kept in ~/.crew/profiles.json),
 // its runner offers them to the crew, and a coordinator lists them all with `crew profiles`.
 
@@ -6,7 +7,25 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync, readDirSync, statSy
 import { ProfileInfo } from "./store";
 
 // dir "" = the runner's own environment (~/.claude, or the CLAUDE_CONFIG_DIR it was started with).
-export type Profile = { name: string; dir: string; note: string };
+// engine: "codex" for a Codex home (~/.codex, ~/.codex-<name>); missing or "" = Claude Code.
+export type Profile = { name: string; dir: string; note: string; engine?: string };
+
+// "claude" or "codex".
+export function engineOf(p: Profile): string {
+  return (p.engine ?? "") === "codex" ? "codex" : "claude";
+}
+
+// A directory that is a Codex home by its name: .codex, .codex-<name>, codex-<name>.
+export function codexDir(dir: string): bool {
+  // No regex: this runs on the runner's every poll, beside its sessions' tasks.
+  let d = dir;
+  while (d.endsWith("/") || d.endsWith("\\")) {
+    d = d.slice(0, d.length - 1);
+  }
+  const cut = Math.max(d.lastIndexOf("/"), d.lastIndexOf("\\"));
+  const base = (cut >= 0 ? d.slice(cut + 1) : d).toLowerCase();
+  return base === ".codex" || base.startsWith(".codex-") || base === "codex" || base.startsWith("codex-");
+}
 
 // ~/.crew/profiles.json
 export type ProfileFile = { default?: string; profiles: Profile[] };
@@ -33,7 +52,10 @@ export function expandIn(p: string, home: string): string {
 }
 
 // Where `crew profile add <name>` puts a profile when no --dir is given.
-export function defaultDirFor(name: string, home: string): string {
+export function defaultDirFor(name: string, home: string, engine: string = "claude"): string {
+  if (engine === "codex") {
+    return name === "codex" ? `${home}/.codex` : `${home}/.codex-${name.startsWith("codex-") ? name.slice(6) : name}`;
+  }
   return name === "default" ? "" : `${home}/.claude-${name}`;
 }
 
@@ -43,7 +65,8 @@ export function defaultDirFor(name: string, home: string): string {
 //   else ~/.crew/profiles.json, exactly as set up with `crew profile add`;
 //   else every Claude Code config directory in the home directory: ~/.claude as "default",
 //   each ~/.claude-<name> as <name> (not the ~/.claude-<name>.lock directories Claude Code
-//   makes while it writes a login).
+//   makes while it writes a login); and every Codex home: ~/.codex as "codex", each
+//   ~/.codex-<name> as codex-<name>.
 export function findProfiles(spec: string, home: string, file: ProfileFile | null = null): Profile[] {
   if (spec.trim() !== "") {
     const listed: Profile[] = [];
@@ -54,13 +77,19 @@ export function findProfiles(spec: string, home: string, file: ProfileFile | nul
       }
       const name = part.slice(0, eq).trim();
       const dir = expandIn(part.slice(eq + 1).trim(), home);
-      listed.push({ name, dir, note: "" });
+      listed.push(codexDir(dir) ? { name, dir, note: "", engine: "codex" } : { name, dir, note: "" });
     }
     return listed;
   }
   const out: Profile[] = [{ name: "default", dir: "", note: "" }];
   if (file != null) {
-    return file.profiles.map((p) => ({ name: p.name, dir: expandIn(p.dir, home), note: p.note }));
+    return file.profiles.map((p) => {
+      const out: Profile = { name: p.name, dir: expandIn(p.dir, home), note: p.note };
+      if (engineOf(p) === "codex") {
+        out.engine = "codex";
+      }
+      return out;
+    });
   }
   let names: string[] = [];
   try {
@@ -69,7 +98,18 @@ export function findProfiles(spec: string, home: string, file: ProfileFile | nul
     return out;
   }
   names.sort();
+  const codex: Profile[] = [];
   for (const n of names) {
+    if ((n === ".codex" || (n.startsWith(".codex-") && n.length > 7)) && !n.endsWith(".lock")) {
+      try {
+        if (statSync(`${home}/${n}`).isDirectory()) {
+          codex.push({ name: n === ".codex" ? "codex" : `codex-${n.slice(7)}`, dir: `${home}/${n}`, note: "", engine: "codex" });
+        }
+      } catch (e) {
+        // gone meanwhile
+      }
+      continue;
+    }
     if (!n.startsWith(".claude-") || n.length <= 8 || n.endsWith(".lock")) {
       continue;
     }
@@ -81,6 +121,9 @@ export function findProfiles(spec: string, home: string, file: ProfileFile | nul
     } catch (e) {
       // gone meanwhile
     }
+  }
+  for (const c of codex) {
+    out.push(c);
   }
   return out;
 }
@@ -116,6 +159,9 @@ function str(v: JsonValue | null, key: string): string {
 // config directory, or the home directory for the default one) and the credentials in
 // .credentials.json (Linux, Windows) or the macOS keychain.
 export function loginOf(p: Profile, home: string, ownConfigDir: string, apiKey: bool): Login {
+  if (engineOf(p) === "codex") {
+    return codexLoginOf(p, home);
+  }
   const dir = p.dir !== "" ? p.dir : ownConfigDir;
   const json = dir !== "" ? `${dir}/.claude.json` : `${home}/.claude.json`;
   const creds = dir !== "" ? `${dir}/.credentials.json` : `${home}/.claude/.credentials.json`;
@@ -144,11 +190,35 @@ export function loginOf(p: Profile, home: string, ownConfigDir: string, apiKey: 
   return { loggedIn: oauth, account };
 }
 
+// A Codex home is signed in when it has auth.json with tokens or an API key (Codex itself says
+// who it is: the runner asks it, see withAuth).
+function codexLoginOf(p: Profile, home: string): Login {
+  const dir = p.dir !== "" ? p.dir : `${home}/.codex`;
+  const file = `${dir}/auth.json`;
+  try {
+    if (!existsSync(file)) {
+      return { loggedIn: false, account: "" };
+    }
+    const v = JsonValue.parse(readFileSync(file));
+    const key = str(v, "OPENAI_API_KEY");
+    const tokens = v.get("tokens");
+    if (tokens != null && tokens.isObject()) {
+      return { loggedIn: true, account: "" };
+    }
+    return key !== "" ? { loggedIn: true, account: "API key" } : { loggedIn: false, account: "" };
+  } catch (e) {
+    return { loggedIn: false, account: "" };
+  }
+}
+
 // What the runner tells the hub about its profiles (the hub adds what it learns: usage limits).
 export function describe(profiles: Profile[], home: string, ownConfigDir: string, apiKey: bool): ProfileInfo[] {
   return profiles.map((p) => {
     const l = loginOf(p, home, ownConfigDir, apiKey);
     const info: ProfileInfo = { name: p.name, note: p.note, account: l.account, loggedIn: l.loggedIn, limitedUntil: 0, limit: "" };
+    if (engineOf(p) === "codex") {
+      info.engine = "codex";
+    }
     return info;
   });
 }
@@ -190,6 +260,9 @@ export function withAuth(info: ProfileInfo[], auth: Map<string, AuthStatus>): Pr
       return p;
     }
     const out: ProfileInfo = { name: p.name, note: p.note, account: a.account !== "" ? a.account : p.account, loggedIn: a.loggedIn, limitedUntil: p.limitedUntil, limit: p.limit, loginExpires: a.loggedIn ? a.expires : 0 };
+    if ((p.engine ?? "") !== "") {
+      out.engine = p.engine;
+    }
     return out;
   });
 }

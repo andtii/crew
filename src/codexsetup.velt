@@ -1,0 +1,94 @@
+// Setting up a Codex home for the crew: its hooks (hooks.json, as cloud.velt writes them) run only
+// once Codex trusts them, so `crew install-hooks` asks a short-lived `codex app-server` under that
+// home for their hashes and records crew's own as trusted, as /hooks in Codex would after a
+// review. Other hooks are left as they are.
+
+import { spawn as spawnChild, ChildProcess } from "velt/process/child";
+import { timeout } from "velt/task";
+import { resolveExe, splitLines } from "./claude";
+import { initFrames, hooksListFrame, crewHooksToTrust, trustFrame } from "./codex";
+
+class Lines {
+  rest: string = "";
+  ready: string[] = [];
+}
+
+// Reads Codex's output until the answer to `id`: that line, or "" when Codex ends first.
+async function answerTo(child: ChildProcess, id: string, got: Lines): Promise<string> {
+  while (true) {
+    while (got.ready.length > 0) {
+      const line = got.ready.shift() ?? "";
+      if (line.includes(`"id":"${id}"`)) {
+        return line;
+      }
+    }
+    const chunk = await child.readStdout();
+    if (chunk === "") {
+      return "";
+    }
+    const sp = splitLines(got.rest + chunk);
+    got.rest = sp.rest;
+    for (const l of sp.lines) {
+      got.ready.push(l);
+    }
+  }
+}
+
+async function trustIn(child: ChildProcess, dir: string): Promise<string> {
+  const buf = new Lines();
+  await child.write(`${initFrames()}${hooksListFrame("hooks", dir)}`);
+  const listed = await answerTo(child, "hooks", buf);
+  if (listed === "") {
+    return "Codex ended before it listed its hooks";
+  }
+  const todo = crewHooksToTrust(listed);
+  if (todo.size === 0) {
+    return "";
+  }
+  await child.write(trustFrame("trust", todo));
+  const done = await answerTo(child, "trust", buf);
+  if (done === "" || done.includes(`"error"`)) {
+    return `Codex did not record the trust: ${done !== "" ? done.slice(0, 300) : "it ended"}`;
+  }
+  return "";
+}
+
+// Trusts crew's hooks in the Codex home `dir`: "" when done (or nothing to do), else why not.
+export async function trustCodexHooks(dir: string, codexSetting: string): Promise<string> {
+  const exe = resolveExe(codexSetting, "codex");
+  const args: string[] = [];
+  for (const a of exe.pre) {
+    args.push(a);
+  }
+  args.push("app-server");
+  const env = new Map<string, string>();
+  env.set("CODEX_HOME", dir);
+  env.set("CREW_DISABLE", "1");
+  let child: ChildProcess | null = null;
+  try {
+    child = spawnChild(exe.program, args, { cwd: dir, env, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+  } catch (e) {
+    return `codex is not installed here (${e.message}): trust crew's hooks in Codex with /hooks`;
+  }
+  if (child == null) {
+    return "codex did not start";
+  }
+  const ch = child;
+  let why = "";
+  try {
+    why = await timeout(trustIn(ch, dir), 20000);
+  } catch (e) {
+    why = `Codex did not answer (${e.message}): trust crew's hooks in Codex with /hooks`;
+  }
+  try {
+    await ch.closeStdin();
+  } catch (e) {
+    // closed
+  }
+  try {
+    ch.kill("SIGTERM");
+  } catch (e) {
+    // gone
+  }
+  return why;
+}

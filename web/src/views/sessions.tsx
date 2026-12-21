@@ -1,6 +1,6 @@
 // Sessions crew started: workers under the coordinator that started them, one open at a time.
 
-import { MODES, MODEL_CHOICES, ended, modelLabel, sessionModel, cloudUrl, cloudAsSession, type Agent, type Session, type Line, type HandoffRecord } from '../api';
+import { MODES, ended, modelLabel, sessionModel, cloudUrl, cloudAsSession, sessionEngine, profileEngine, ENGINE_LABEL, type Engine, type Agent, type Session, type Line, type HandoffRecord } from '../api';
 import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage, toBottom, type SessTab, modelChoices, effortChoices, openProjects, projectOf, moveWho, coordinatorOf } from '../store';
 import { about, ago, osLabel, money, liveness } from '../util';
 import { Icon, Header, ProjectField, Tile, Chip, Seg, To } from '../ui';
@@ -98,7 +98,7 @@ function metaOf(s: Session): string {
     const state = s.status === 'cloud' ? 'joined' : s.status;
     if (s.role === 'cloud') return [state, 'in the cloud', s.agent].filter(Boolean).join(', ');
     const size = (s.context ?? 0) >= 100000 ? `${tok(s.context ?? 0)} in context` : s.cost >= 1 ? money(s.cost) : `${s.steps ?? 0} steps`;
-    return [state, s.runner, s.profile || 'default', sessionModel(s) === 'default' ? '' : sessionModel(s), size].filter(Boolean).join(', ');
+    return [state, s.runner, s.profile || 'default', sessionEngine(s) === 'codex' ? 'Codex' : '', sessionModel(s) === 'default' ? '' : sessionModel(s), size].filter(Boolean).join(', ');
 }
 
 export function Sessions() {
@@ -295,7 +295,7 @@ function Own(cur: Session) {
                     <div class="xs dim">It says</div>
                     <div>{a?.status || 'Nothing yet.'}</div>
                 </div>
-                <div class="muted sm">It runs in a terminal of your own, so its chat isn’t here. It hears messages while its crew watch runs.</div>
+                <div class="muted sm">It runs in a terminal of your own, so its chat isn’t here. {(a?.profile ?? '').startsWith('codex') ? 'It is a Codex session: messages reach it through its relay while it runs.' : 'It hears messages while its crew watch runs.'}</div>
             </div>
             <div class="composer-wrap">
                 <form
@@ -337,7 +337,12 @@ function SpawnOrEmpty(empty: boolean) {
         );
     }
     const runner = sp.on ? st.runners.find((x) => x.name === sp.on) : liveRunners.value.length === 1 ? liveRunners.value[0] : undefined;
-    const profiles = st.profiles.filter((p) => !runner || p.runner === runner.name);
+    const hasCodex = st.profiles.some((p) => profileEngine(p) === 'codex');
+    const engine: Engine = hasCodex && sp.on !== CLOUD ? sp.engine : 'claude';
+    const profiles = st.profiles.filter((p) => (!runner || p.runner === runner.name) && profileEngine(p) === engine);
+    // The menus follow the login it will run on: its models, and the efforts the model takes.
+    const rows = sp.profile && sp.profile !== 'any' ? profiles.filter((p) => p.name === sp.profile) : profiles;
+    const efforts = effortChoices(engine, sp.model, rows);
     return (
         <form class="pane-body form" onSubmit={spawnSession}>
             <button type="button" class="btn sm back" onClick={backToSessions}>
@@ -356,6 +361,23 @@ function SpawnOrEmpty(empty: boolean) {
             </label>
             <div class="fields">
                 {ProjectField(() => sp.project)}
+                {hasCodex && sp.on !== CLOUD && (
+                    <label class="field">
+                        Runs
+                        <select
+                            value={sp.engine}
+                            onChange={(e: Event) => {
+                                sp.engine = (e.target as HTMLSelectElement).value as Engine;
+                                sp.profile = '';
+                                sp.model = '';
+                                sp.effort = '';
+                            }}
+                        >
+                            <option value="claude">Claude Code</option>
+                            <option value="codex">OpenAI Codex</option>
+                        </select>
+                    </label>
+                )}
                 <label class="field">
                     Machine
                     <select model={() => sp.on}>
@@ -365,7 +387,7 @@ function SpawnOrEmpty(empty: boolean) {
                                 {r.name} ({osLabel(r.os)})
                             </option>
                         ))}
-                        <option value={CLOUD}>In the cloud (Claude Code on the web)</option>
+                        {engine === 'claude' && <option value={CLOUD}>In the cloud (Claude Code on the web)</option>}
                     </select>
                 </label>
                 <label class="field">
@@ -393,15 +415,21 @@ function SpawnOrEmpty(empty: boolean) {
                 </label>
                 <label class="field">
                     Model
-                    <select model={() => sp.model}>
-                        {modelChoices().map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                    <select
+                        value={sp.model}
+                        onChange={(e: Event) => {
+                            sp.model = (e.target as HTMLSelectElement).value;
+                            if (sp.effort && !effortChoices(engine, sp.model, rows).some(([v]) => v === sp.effort)) sp.effort = '';
+                        }}
+                    >
+                        {modelChoices(engine, rows).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                     </select>
                 </label>
                 {sp.on !== CLOUD && (
                     <label class="field">
                         Effort
                         <select model={() => sp.effort}>
-                            {effortChoices().map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                            {efforts.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                         </select>
                     </label>
                 )}
@@ -778,6 +806,7 @@ function Detail(cur: Session, workers: Session[]) {
         ['Started by', cur.by],
         ['Profile', cur.profile || 'default'],
         ['Mode', cur.mode],
+        ['Runs', ENGINE_LABEL[sessionEngine(cur)]],
         ['Model', `${sessionModel(cur)}${cur.wantModel ? ` (asked ${modelLabel(cur.wantModel)}: its week is used up, back when it resets)` : ''}`],
         ['Effort', cur.effort || (st.defaultEffort ? `crew default (${st.defaultEffort})` : 'Claude Code default')],
         ['Folder', cur.dir],
@@ -951,6 +980,8 @@ function Detail(cur: Session, workers: Session[]) {
 // (Shift+Enter: a new line), the model and what the session is doing below it. What it should
 // know first (ended, asked to hand over) sits just above it.
 function Composer(cur: Session, live: boolean, winding: boolean) {
+    const codex = sessionEngine(cur) === 'codex';
+    const rows = st.profiles.filter((p) => p.runner === cur.runner && p.name === (cur.profile ?? ''));
     const send = (e: Event) => sayToSession(e);
     const cloud = cur.role === 'cloud';
     if (cloud) {
@@ -1059,7 +1090,7 @@ function Composer(cur: Session, live: boolean, winding: boolean) {
             )}
             <div class="composer-foot dim sm">
                 <span>Enter sends · Shift+Enter new line · paste or drop images</span>
-                <label class="ctl-model" title={live ? 'Its next request runs on this model; same conversation' : 'It resumes on this model'}>
+                <label class="ctl-model" title={live ? (codex ? 'Its next turn runs on this model; same conversation' : 'Its next request runs on this model; same conversation') : 'It resumes on this model'}>
                     <span class="sr-only">Model</span>
                     <select
                         value={cur.model}
@@ -1068,11 +1099,11 @@ function Composer(cur: Session, live: boolean, winding: boolean) {
                             if (v !== cur.model) act('session-model', { session: cur.id, model: v }).then(refresh);
                         }}
                     >
-                        {modelChoices().map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-                        {cur.model && !MODEL_CHOICES.some(([v]) => v === cur.model) && <option value={cur.model}>{modelLabel(cur.model)}</option>}
+                        {modelChoices(sessionEngine(cur), rows).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                        {cur.model && !modelChoices(sessionEngine(cur), rows).some(([v]) => v === cur.model) && <option value={cur.model}>{modelLabel(cur.model)}</option>}
                     </select>
                 </label>
-                <label class="ctl-model" title={live ? 'Reasoning effort: Claude Code takes it when a session starts, so it applies from its next start (a resume)' : 'It resumes on this effort'}>
+                <label class="ctl-model" title={live ? (codex ? 'Reasoning effort: Codex takes it with every turn, so it applies from its next turn' : 'Reasoning effort: Claude Code takes it when a session starts, so it applies from its next start (a resume)') : 'It resumes on this effort'}>
                     <span class="sr-only">Effort</span>
                     <select
                         value={cur.effort ?? ''}
@@ -1081,7 +1112,7 @@ function Composer(cur: Session, live: boolean, winding: boolean) {
                             if (v !== (cur.effort ?? '')) act('session-effort', { session: cur.id, effort: v || 'default' }).then(refresh);
                         }}
                     >
-                        {effortChoices().map(([v, l]) => <option key={v} value={v}>{l === 'Default effort' ? 'Default effort' : l.startsWith('Crew default') ? l : `${l} effort`}</option>)}
+                        {effortChoices(sessionEngine(cur), cur.model, rows).map(([v, l]) => <option key={v} value={v}>{l === 'Default effort' ? 'Default effort' : l.startsWith('Crew default') ? l : `${l} effort`}</option>)}
                     </select>
                 </label>
             </div>

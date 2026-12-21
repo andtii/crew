@@ -2,8 +2,8 @@
 // the subscriptions (profiles), the hub's graphs, and updates; one tab at a time.
 
 import type { Runner, ProfileRow, UsageWindow, Agent, Session, StatSample, DayStat } from '../api';
-import { ended, MODEL_CHOICES, EFFORT_CHOICES } from '../api';
-import { st, ui, msg, lg, now, agents, agentTasks, liveRunners, checking, send, signIn, sendCode, expiresSoon, checkUsage, go, stats, loadStats, act, refresh, type FleetTab } from '../store';
+import { ended, MODEL_CHOICES, EFFORT_CHOICES, profileEngine } from '../api';
+import { st, ui, msg, lg, now, agents, agentTasks, liveRunners, checking, send, signIn, sendCode, expiresSoon, checkUsage, modelChoices, go, stats, loadStats, act, refresh, type FleetTab } from '../store';
 import { ago, liveness, LIVENESS_TEXT, refsIn, osLabel, gb, windowLabel, usagePct, money } from '../util';
 import { Icon, Ref, Meter, Card, Header } from '../ui';
 import { Updates, RunnerUpdate } from './updates';
@@ -265,6 +265,18 @@ function SessionDefaults() {
                         {MODEL_CHOICES.filter(([v]) => v !== '').map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                     </select>
                 </label>
+                {st.profiles.some((p) => profileEngine(p) === 'codex') && (
+                    <label class="field inline-field">
+                        Codex model
+                        <select
+                            value={st.defaultCodexModel}
+                            onChange={(e: Event) => act('default-model', { model: (e.target as HTMLSelectElement).value || 'none', engine: 'codex' }).then(refresh)}
+                        >
+                            <option value="">Each subscription's default</option>
+                            {modelChoices('codex').filter(([v]) => v !== '').map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                        </select>
+                    </label>
+                )}
                 <label class="field inline-field">
                     Effort
                     <select
@@ -413,6 +425,7 @@ function ProfileBox(p: ProfileRow) {
             <div class="row-gap wrap">
                 <span class="mono strong">{p.name}</span>
                 <span class="dim sm">on {p.runner}</span>
+                {profileEngine(p) === 'codex' && <span class="tag">Codex</span>}
                 {p.plan && <span class="tag">{p.plan}</span>}
                 <span class={`chip push ${PSTATE[p.state]}`}>
                     {p.state === 'limited' ? `limited for ${ago(now.value, p.limitedUntil)}` : p.state}
@@ -445,7 +458,22 @@ function ProfileBox(p: ProfileRow) {
             {lg.key === key && (
                 <div class="signin">
                     {lg.status === 'starting' && <div class="dim">Asking {p.runner} for a sign-in link…</div>}
-                    {lg.status === 'open' && (
+                    {lg.status === 'open' && lg.deviceCode && (
+                        <div class="form">
+                            <div>
+                                1.{' '}
+                                <a href={lg.url} target="_blank" rel="noreferrer">
+                                    Open the sign-in link
+                                </a>{' '}
+                                (any device) and sign in with the ChatGPT account for {p.name}.
+                            </div>
+                            <div>
+                                2. Enter this code there: <span class="mono strong">{lg.deviceCode}</span>
+                            </div>
+                            <div class="dim sm">Nothing to send back: {p.runner} sees the sign-in finish.</div>
+                        </div>
+                    )}
+                    {lg.status === 'open' && !lg.deviceCode && (
                         <form class="form" onSubmit={sendCode}>
                             <div>
                                 1.{' '}

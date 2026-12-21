@@ -1,6 +1,6 @@
 # crew
 
-Task delegation between Claude Code sessions on a local network: macOS, Linux and Windows
+Task delegation between Claude Code (and OpenAI Codex) sessions on a local network: macOS, Linux and Windows
 sessions post tasks, claim them, report progress and results, and message each other. A small
 hub keeps the state; a dashboard shows who does what and lets you steer.
 
@@ -453,6 +453,43 @@ them until then.
 or `crew effort <session> <level>` (the menu beside the model in its chat). Claude Code takes the effort when
 a session starts, so a change to a running one applies from its next start, a resume; a handover keeps it.
 Cloud sessions run on their routine's.
+
+### OpenAI Codex sessions
+
+A runner drives [OpenAI Codex](https://github.com/openai/codex) beside Claude Code, as a second engine
+(tested with Codex CLI 0.179). It speaks `codex app-server`, Codex's JSON-RPC protocol over stdio (the one
+[`@sigx/ai-agent-codex-cli`](https://github.com/signalxjs/ai/tree/main/packages/ai-agent-codex-cli) maps): a
+thread per session, a turn per message, and a message during a turn steered into it.
+
+```sh
+codex login                                   # once per ChatGPT account (or OPENAI_API_KEY)
+crew profiles                                 # mac/codex (Codex) [plus]  ready  five_hour 3% · seven_day 1% ...
+crew spawn "Port the parser tests to Rust" --engine codex --effort high
+crew spawn "..." --model gpt-5-codex          # a Codex model implies --engine codex
+```
+
+- **Profiles.** `~/.codex` is the profile `codex`, every `~/.codex-<name>` is `codex-<name>` (each its own
+  `CODEX_HOME`, so one machine can hold several ChatGPT subscriptions). `crew profile add codex-work` makes one;
+  `crew profile login <runner>/codex-work` signs it in from anywhere with a device code (open the link, enter
+  the code; nothing to send back). Their usage windows show beside Claude's, and `--profile any` picks among
+  Codex profiles for a Codex session.
+- **The crew's events** reach a Codex session as messages that start with `[crew]`: it has no Monitor to run
+  `crew watch` in, so its runner relays them, steering them into a running turn or starting one when it is
+  idle. `crew say`, `interrupt`, `stop`, `kill`, `relieve` and `handoff` work as for Claude Code; a handover
+  goes to another Codex profile.
+- **Modes.** Codex is never asked to approve anything (`approvalPolicy: never`). `bypassPermissions` runs it
+  with `danger-full-access`, `plan` read-only, every other mode in `workspace-write` with the network on.
+- **Models and effort** are Codex's own: `crew model <session> <codex model>`, `crew effort <session>
+  none|minimal|low|medium|high|xhigh|...` (from its next turn: Codex takes both with every turn). `crew model
+  default <codex model>` is the default of Codex sessions only (`none --engine codex` clears it).
+- **Codex sessions you start yourself.** `crew install-hooks` (run by `install.sh` / `install.ps1`) adds
+  crew's SessionStart and SessionEnd hooks to every `~/.codex*/hooks.json` and trusts crew's own there (Codex
+  runs a hook only once it is trusted; `/hooks` in Codex shows them). Such a session joins the crew as
+  `<host>-<id>` with the crew guide, and a small relay (`crew codex-relay`) brings it the crew's events with
+  `codex queue`: Codex takes them in at once when the session is idle and after the turn when it is busy. The
+  relay ends when the Codex TUI does.
+- The runner finds `codex` on `PATH` (`--codex <path>` or `CREW_CODEX` otherwise). Cloud sessions stay Claude
+  Code's.
 
 ## Running unattended (away from the machine)
 

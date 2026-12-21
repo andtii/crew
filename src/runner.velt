@@ -8,13 +8,19 @@ import { realpathSync, statSync, existsSync, mkdirSync, writeFileSync, readFileS
 import { instructions, parseOutcome, CloudOutcome } from "./cloudstart";
 import { delay } from "velt/time";
 import { call, hubUrl, slug, setting } from "./client";
-import { Command, ProfileInfo, UsageWindow } from "./store";
+import { Command, ProfileInfo, UsageWindow, ModelInfo } from "./store";
 import { sample, CpuTicks } from "./machine";
 import { timeout } from "velt/task";
 import { Profile, ProfileFile, readProfileFile, findProfiles, pickDefault, profileFor, describe, AuthStatus, parseAuthStatus, withAuth } from "./profiles";
 import { say } from "./log";
 import { LineIn } from "./fleet";
-import { claudeArgs, userFrame, interruptFrame, modelFrame, parseFrame, splitLines, resolveClaude, usageArgs, usageRequestFrame, parseUsageAnswer, UsageAnswer } from "./claude";
+import { claudeArgs, userFrame, interruptFrame, modelFrame, parseFrame, splitLines, resolveClaude, resolveExe, usageArgs, usageRequestFrame, parseUsageAnswer, UsageAnswer, ImageIn } from "./claude";
+import { initFrames, threadFrame, turnFrame, steerFrame, interruptFrame as codexInterrupt, accountFrames, loginFrame, modelsFrame, parseModels, parseCodex, CodexTrack, CodexFrame, CODEX_GUIDE } from "./codex";
+import { engineOf } from "./profiles";
+import { eventLine, crewText } from "./events";
+import { seen, Event } from "./store";
+import { readSeq, writeSeq } from "./client";
+import { checkoutRepo } from "./cloud";
 import { VERSION } from "./version";
 import { remember, forget, endLeftovers } from "./leftovers";
 import { exit } from "velt/process";
@@ -105,6 +111,7 @@ export type RunnerOptions = {
   roots: string[];
   bypass: bool;
   claude: string;
+  codex: string; // --codex / CREW_CODEX: the codex program ("" = codex on PATH)
   log: string;
   profileSpec: string; // --profiles / CREW_PROFILES; "" = ~/.crew/profiles.json or discovery
   defaultProfile: string; // --default-profile / CREW_DEFAULT_PROFILE; "" = the file's or "default"
@@ -371,7 +378,7 @@ function intro(c: Command, runnerName: string): string {
   return `[crew] crew started you on ${runnerName} for ${c.by}. Your crew name is ${c.agent}: every crew command in your shell acts as you. ${c.by} reads your replies, so end each turn with a short report of what you did and found (with PR and issue numbers). \`crew help\` lists how to delegate to and message other sessions.\n\nWhen you need a person to decide something, don't ask in your reply and stop: run \`crew ask "<question>" "<option>: <why>" "<option>: <why>" ... --recommend <n>\` (add \`--decide-after 8h\` when your recommendation may be taken if nobody answers). It goes first to the session that started you, which answers or passes it to a person on the dashboard, maybe hours later; carry on with work that doesn't depend on it, and the answer arrives on your watch as ANSWER q<n>. REMIND lines on your watch list your loose ends (crew todo shows them; crew todo done <key> "<why>" for one you handled otherwise); check crew todo after a long task. On GitHub, end every comment and review you post with <!-- crew --> on its own line: that is how crew tells your replies from people's. A QUESTION on your watch from a session you started is yours to decide first: answer what you can (\`crew answer <id> <n|text>\`), and pass on what needs the person, with what you know (\`crew escalate <id> "<note>"\`).\n\n`;
 }
 
-async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer): Promise<void> {
+async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer, inbox: Queues, outq: Queues): Promise<void> {
   const held: bool = procs.with((m) => m.has(c.session));
   if (held) {
     return;
@@ -393,6 +400,15 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, no
   }
   if (profile.dir !== "" && !existsSync(profile.dir)) {
     const why = `profile ${profile.name}: no directory ${profile.dir}`;
+    await report(o.name, c.session, [{ kind: "error", text: why }], "failed", "", -1.0, why, dir);
+    return;
+  }
+  if (engineOf(profile) === "codex") {
+    await startCodex(o, c, procs, hub, profile, dir, inbox, outq);
+    return;
+  }
+  if ((c.engine ?? "") === "codex") {
+    const why = `profile ${profile.name} on ${o.name} is a Claude Code login, not Codex's`;
     await report(o.name, c.session, [{ kind: "error", text: why }], "failed", "", -1.0, why, dir);
     return;
   }
@@ -470,6 +486,635 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, no
   await report(o.name, c.session, [], c.text.trim() !== "" ? "working" : "idle", "", -1.0, "", dir, profile.name);
 }
 
+// ---- Codex sessions (codex.velt) ----
+//
+// `codex app-server` per session: crew starts or resumes a thread, then a turn per message. A
+// message while a turn runs is steered into it; one while the turn is being started waits and
+// goes in once it has an id. The crew's events reach the session the same way, as it has no
+// Monitor to run `crew watch` in.
+//
+// One task drives each session (codexDrive) and owns all of it: its state, what is written to
+// Codex, what goes to the hub. Two queues reach it: what Codex wrote (codexRead, the only other
+// task that touches the process's output) and the runner's commands. Only strings cross between
+// tasks, copied inside the lock: a value the locked state shares with a variable outside it is
+// counted from two threads at once, and the heap breaks (velt-lang/velt#3728).
+
+// Session id -> its commands, as JSON (CodexCmd), and stdout chunks; "" in chunks = the end.
+type Queues = shared<Mutex<Map<string, string[]>>>;
+
+type CodexCmd = { kind: string; text: string; images: ImageIn[] };
+
+function cp(x: string): string {
+  return x.split("").join("");
+}
+
+function enqueue(q: Queues, key: string, item: string): bool {
+  return q.with((m) => {
+    const a = m.get(key);
+    if (a == null) {
+      return false;
+    }
+    a.push(cp(item));
+    return true;
+  });
+}
+
+function drain(q: Queues, key: string): string[] {
+  return q.with((m) => {
+    const a = m.get(key);
+    const out: string[] = [];
+    if (a == null) {
+      return out;
+    }
+    for (const x of a) {
+      out.push(cp(x));
+    }
+    a.length = 0;
+    return out;
+  });
+}
+
+type Msg = { text: string; images: ImageIn[] };
+
+// A Msg made here, not as a literal of another value's fields in a branch: such a literal
+// releases the shared string once too often in Velt 0.6 (velt-lang/velt#5435, fixed on main).
+function msgOf(text: string, images: ImageIn[]): Msg {
+  return { text, images };
+}
+
+// Reads Codex's output to its end, chunk by chunk, into the session's queue.
+async function codexRead(child: ChildProcess, out: Queues, key: string): Promise<void> {
+  while (true) {
+    let chunk = "";
+    try {
+      chunk = await child.readStdout();
+    } catch (e) {
+      chunk = "";
+    }
+    enqueue(out, key, chunk);
+    if (chunk === "") {
+      return;
+    }
+  }
+}
+
+async function startCodex(o: RunnerOptions, c: Command, procs: Procs, hub: string, profile: Profile, dir: string, inbox: Queues, outq: Queues): Promise<void> {
+  const exe = resolveExe(o.codex, "codex");
+  const args: string[] = [];
+  for (const a of exe.pre) {
+    args.push(a);
+  }
+  args.push("app-server");
+  const env = sessionEnv(o, c, hub);
+  env.set("CREW_ENGINE", "codex");
+  if (profile.dir !== "") {
+    env.set("CODEX_HOME", profile.dir);
+  }
+  let child: ChildProcess | null = null;
+  try {
+    child = spawnChild(exe.program, args, { cwd: dir, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  } catch (e) {
+    const why = `cannot start ${exe.program}: ${e.message} (install Codex: npm i -g @openai/codex, or crew runner --codex <path>)`;
+    await report(o.name, c.session, [{ kind: "error", text: why }], "failed", "", -1.0, why, dir);
+    return;
+  }
+  if (child == null) {
+    return;
+  }
+  const ch = child;
+  procs.with((m) => {
+    m.set(c.session, ch);
+  });
+  remember(o.name, c.session, ch.pid as i64, c.agent);
+  const key = cp(c.session);
+  inbox.with((m) => {
+    m.set(cp(key), []);
+  });
+  outq.with((m) => {
+    m.set(cp(key), []);
+  });
+  tell(o.log, `crew runner ${o.name}: ${c.session} started codex ${c.resume !== "" ? `(resuming ${c.resume}) ` : ""}in ${dir} as ${c.agent}, mode ${c.mode}, profile ${profile.name}`);
+  const tail = shared(new Mutex<string[]>([]));
+  spawn(pumpErr(ch, tail.clone()));
+  spawn(codexRead(ch, outq.clone(), cp(key)));
+  const first: Msg[] = c.text.trim() !== "" || (c.images ?? []).length > 0 ? [msgOf(c.text, c.images ?? [])] : [];
+  const system = `${intro(c, o.name)}${CODEX_GUIDE}\n\n${c.system ?? ""}`.trim();
+  await report(o.name, c.session, [], first.length > 0 ? "working" : "idle", "", -1.0, "", dir, profile.name);
+  spawn(codexDrive(o, cp(key), cp(c.agent), cp(dir), cp(profile.name), ch, procs.clone(), inbox.clone(), outq.clone(), tail.clone(), cp(c.mode), cp(c.model), cp(c.effort ?? ""), cp(c.resume), system, first, joinTags(c)));
+}
+
+// The tags a session joins with: the machine's, plus its own.
+function joinTags(c: Command): string[] {
+  const own = setting("CREW_TAGS").split(",").map((t) => t.trim()).filter((t) => t !== "");
+  for (const t of c.tags ?? []) {
+    if (!own.includes(t)) {
+      own.push(t);
+    }
+  }
+  return own;
+}
+
+// Joins messages that waited into one: what a person said and the crew's events alike.
+function joined(ms: Msg[]): Msg {
+  const texts: string[] = [];
+  const images: ImageIn[] = [];
+  for (const m of ms) {
+    if (m.text.trim() !== "") {
+      texts.push(m.text);
+    }
+    for (const im of m.images) {
+      images.push(im);
+    }
+  }
+  return { text: texts.join("\n\n"), images };
+}
+
+type Poll = { events: Event[]; last: i64 };
+
+// How often a session's events are asked for while it is busy (a quiet one long-polls).
+const CODEX_EVENTS_MS: i64 = 1500;
+
+async function codexDrive(o: RunnerOptions, id: string, agent: string, dir: string, profile: string, child: ChildProcess, procs: Procs, inbox: Queues, outq: Queues, stderrTail: shared<Mutex<string[]>>, mode: string, model0: string, effort0: string, resume: string, system: string, first: Msg[], tags: string[]): Promise<void> {
+  // Its state, its own.
+  const track = new CodexTrack();
+  let thread = "";
+  let turn = ""; // "" idle, "?" a turn/start sent and not answered, else the running turn
+  let n: i64 = 0;
+  let model = model0;
+  let effort = effort0;
+  let pending: Msg[] = first;
+  const steers = new Map<string, string>(); // steered, not answered yet (refused: a new turn)
+  let rest = "";
+  let lastUsage = "";
+  let failedStart = "";
+  let eof = false;
+  let stopping = false;
+  const writable = [o.crewHome];
+  // Its watch.
+  let since = readSeq(agent);
+  const held: string[] = [];
+  let polled: i64 = 0;
+  let watchFailures = 0;
+
+  // It joins the crew from here (its hooks may do it too: the same name).
+  try {
+    const repo = await checkoutRepo(dir);
+    await call({ op: "join", as: agent, host: hostname(), os: platform(), tags, dir, profile, link: "", repo });
+  } catch (e) {
+    // its first poll registers it
+  }
+  if (since === 0) {
+    // A new agent starts from now: what happened before it existed isn't for it.
+    try {
+      const p0 = JSON.parse<Poll>(await call({ op: "events", as: agent, since: 0, wait: 0 }));
+      since = p0.last;
+      writeSeq(agent, since);
+    } catch (e) {
+      // from 0, then
+    }
+  }
+  try {
+    await child.write(`${initFrames()}${threadFrame("thread", dir, mode, model, system, resume)}`);
+  } catch (e) {
+    // it died at once; its output ends and says how
+  }
+
+  while (true) {
+    const out: LineIn[] = [];
+    let status = "";
+    let threadSaid = "";
+    let limitUntil: i64 = -1;
+    let usage: UsageWindow[] = [];
+    const tokens: TokensIn = { context: -1.0, output: 0.0, spent: 0.0 };
+    let busy = false;
+
+    // What Codex wrote.
+    for (const chunk of drain(outq, id)) {
+      busy = true;
+      if (chunk === "") {
+        eof = true;
+        continue;
+      }
+      const sp = splitLines(rest + chunk);
+      rest = sp.rest;
+      for (const l of sp.lines) {
+        const f = parseCodex(l, track);
+        if (f.reply !== "") {
+          try {
+            await child.write(f.reply);
+          } catch (e) {
+            // gone
+          }
+        }
+        for (const x of f.lines) {
+          out.push({ kind: x.kind, text: x.text, sub: x.sub ?? "", ref: x.ref ?? "" });
+        }
+        if (f.respId === "thread") {
+          if (f.respError !== "") {
+            failedStart = `codex could not ${resume !== "" ? "resume the thread" : "start a thread"}: ${f.respError}`;
+            out.push({ kind: "error", text: failedStart });
+          } else if (f.threadId !== "") {
+            thread = f.threadId;
+            threadSaid = f.threadId;
+          }
+        } else if (f.respId.startsWith("turn-")) {
+          if (f.respError !== "") {
+            out.push({ kind: "error", text: `turn not started: ${f.respError}` });
+            turn = "";
+            status = "idle";
+          } else if (f.turnId !== "" && turn === "?") {
+            turn = f.turnId;
+          }
+        } else if (f.respId.startsWith("steer-")) {
+          const text = steers.get(f.respId) ?? "";
+          steers.delete(f.respId);
+          if (f.respError !== "" && text !== "") {
+            pending.push({ text, images: [] });
+          }
+        } else if (f.respId !== "" && f.respError !== "" && f.respId !== "init") {
+          out.push({ kind: "system", text: `${f.respId}: ${f.respError}` });
+        } else if (f.turnId !== "" && (turn === "?" || turn === "")) {
+          turn = f.turnId;
+        }
+        if (f.model !== "") {
+          tokens.model = f.model;
+        }
+        if (f.context >= 0.0) {
+          tokens.context = f.context;
+          tokens.output += f.output;
+          tokens.spent += f.context + f.output;
+        }
+        if (f.usage.length > 0) {
+          usage = f.usage;
+        }
+        if (f.limitUntil >= 0.0) {
+          limitUntil = f.limitUntil > 0.0 ? (f.limitUntil * 1000.0) as i64 : 0;
+        }
+        if (f.turnEnded) {
+          turn = "";
+          status = "idle";
+        }
+      }
+    }
+
+    // What the runner was asked to do.
+    for (const raw of drain(inbox, id)) {
+      busy = true;
+      let cmd: CodexCmd = { kind: "", text: "", images: [] };
+      try {
+        cmd = JSON.parse<CodexCmd>(raw);
+      } catch (e) {
+        continue;
+      }
+      if (cmd.kind === "say") {
+        pending.push(msgOf(cmd.text, cmd.images));
+      } else if (cmd.kind === "model") {
+        model = cmd.text === "default" ? "" : cmd.text;
+      } else if (cmd.kind === "effort") {
+        effort = cmd.text;
+      } else if ((cmd.kind === "interrupt" || cmd.kind === "stop") && thread !== "" && turn !== "" && turn !== "?") {
+        n++;
+        try {
+          await child.write(codexInterrupt(`int-${n}`, thread, turn));
+        } catch (e) {
+          // not listening any more
+        }
+      }
+      if (cmd.kind === "stop" && !stopping) {
+        stopping = true;
+        pending = [];
+        try {
+          await child.closeStdin();
+        } catch (e) {
+          // closed
+        }
+        spawn(reaper(child));
+      }
+    }
+
+    // A rate-limit reading comes with every request: tell the hub when it changed.
+    const key = JSON.stringify(usage);
+    if (usage.length > 0 && key === lastUsage) {
+      usage = [];
+    } else if (usage.length > 0) {
+      lastUsage = key;
+    }
+    if (out.length > 0 || status !== "" || threadSaid !== "" || usage.length > 0 || tokens.context >= 0.0 || (tokens.model ?? "") !== "") {
+      await report(o.name, id, out, status, threadSaid, -1.0, "", "", "", limitUntil, usage, tokens);
+    }
+    if (failedStart !== "") {
+      await killTree(child, "SIGTERM");
+    }
+    if (eof) {
+      break;
+    }
+
+    // Its watch: every event for its agent goes in as a [crew] message (a quiet broadcast waits
+    // for the next loud one, as a watch does). Busy: a quick look now and then; quiet: a short
+    // long poll, which also tells the hub its watch runs.
+    const now = Date.now() as i64;
+    if (!stopping && failedStart === "" && (!busy || now - polled >= CODEX_EVENTS_MS) && now - polled >= (watchFailures > 0 ? 10000 : 0)) {
+      polled = now;
+      try {
+        const p = JSON.parse<Poll>(await call({ op: "events", as: agent, since, wait: busy ? 0 : 1 }));
+        watchFailures = 0;
+        const sn = seen(since, p.events, p.last);
+        const loud = sn.events.filter((e) => !(e.quiet ?? false));
+        for (const e of sn.events) {
+          if (e.quiet ?? false) {
+            held.push(eventLine(e));
+          }
+        }
+        if (loud.length > 0) {
+          const lines: string[] = [];
+          for (const l of held) {
+            lines.push(l);
+          }
+          held.length = 0;
+          for (const e of loud) {
+            lines.push(eventLine(e));
+          }
+          const text = crewText(lines);
+          await report(o.name, id, [{ kind: "user", text, sub: "", ref: "" }], "", "", -1.0, "", "");
+          pending.push({ text, images: [] });
+        }
+        if (sn.since !== since) {
+          since = sn.since;
+          writeSeq(agent, since);
+        }
+      } catch (e) {
+        watchFailures++;
+      }
+    } else if (!busy) {
+      await delay(100);
+    }
+
+    // What waits goes in: a new turn, or into the running one.
+    if (!stopping && thread !== "" && turn !== "?" && pending.length > 0) {
+      const all = joined(pending);
+      pending = [];
+      n++;
+      try {
+        if (turn === "") {
+          turn = "?";
+          await child.write(turnFrame(`turn-${n}`, thread, all.text, all.images, model, effort, mode, writable));
+          await report(o.name, id, [], "working", "", -1.0, "", "");
+        } else {
+          steers.set(`steer-${n}`, all.text);
+          await child.write(steerFrame(`steer-${n}`, thread, turn, all.text, all.images));
+        }
+      } catch (e) {
+        // gone: its output ends
+      }
+    }
+  }
+
+  let code: i64 = -1;
+  try {
+    code = await child.wait();
+  } catch (e) {
+    // gone
+  }
+  inbox.with((m) => {
+    m.delete(id);
+  });
+  outq.with((m) => {
+    m.delete(id);
+  });
+  procs.with((m) => {
+    m.delete(id);
+  });
+  forget(o.name, id);
+  try {
+    child.close();
+  } catch (e) {
+    // closed already
+  }
+  try {
+    await call({ op: "leave", as: agent });
+  } catch (e) {
+    // the hub forgets it in time
+  }
+  await delay(200);
+  const tailText: string = stderrTail.with((t) => t.join("\n"));
+  const ok = code === 0 && failedStart === "";
+  const exit = ok ? "exited" : failedStart !== "" ? failedStart : `exit code ${code}${tailText !== "" ? `: ${clip(tailText, 400)}` : ""}`;
+  tell(o.log, `crew runner ${o.name}: ${id} ${exit}`);
+  await report(o.name, id, [], ok || stopping ? "exited" : "failed", "", -1.0, exit, "");
+}
+
+function cmdJson(kind: string, text: string, images: ImageIn[]): string {
+  const cmd: CodexCmd = { kind, text, images };
+  return JSON.stringify(cmd);
+}
+
+// A command for a Codex session goes to its driver; kill doesn't wait for it.
+async function actCodex(o: RunnerOptions, c: Command, child: ChildProcess, inbox: Queues): Promise<void> {
+  if (c.kind === "kill") {
+    await killTree(child, "SIGTERM");
+    spawn(finisher(child));
+    return;
+  }
+  enqueue(inbox, c.session, cmdJson(c.kind, c.text, c.images ?? []));
+}
+
+// One short-lived `codex app-server` under a profile's CODEX_HOME, for a question that needs no
+// session (who is signed in, the usage, a sign-in). It doesn't join the crew.
+function codexHelper(o: RunnerOptions, p: Profile): ChildProcess {
+  const exe = resolveExe(o.codex, "codex");
+  const args: string[] = [];
+  for (const a of exe.pre) {
+    args.push(a);
+  }
+  args.push("app-server");
+  const env = new Map<string, string>();
+  env.set("CREW_DISABLE", "1");
+  if (p.dir !== "") {
+    env.set("CODEX_HOME", p.dir);
+  }
+  return spawnChild(exe.program, args, { cwd: o.home, env, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+}
+
+type CodexAccount = { signedIn: i64; account: string; plan: string; usage: UsageWindow[]; gotLimits: bool; models: ModelInfo[]; gotModels: bool };
+
+async function readAccount(child: ChildProcess): Promise<CodexAccount> {
+  const t = new CodexTrack();
+  const out: CodexAccount = { signedIn: -1, account: "", plan: "", usage: [], gotLimits: false, models: [], gotModels: false };
+  let rest = "";
+  while (true) {
+    const chunk = await child.readStdout();
+    if (chunk === "") {
+      return out;
+    }
+    const sp = splitLines(rest + chunk);
+    rest = sp.rest;
+    for (const l of sp.lines) {
+      if (l.includes(`"id":"models"`)) {
+        out.gotModels = true;
+        out.models = parseModels(l);
+        continue;
+      }
+      const f = parseCodex(l, t);
+      if (f.respId === "account") {
+        out.signedIn = f.respError !== "" ? 0 : f.signedIn;
+        out.account = f.account;
+        if (f.plan !== "") {
+          out.plan = f.plan;
+        }
+      } else if (f.respId === "limits") {
+        out.gotLimits = true;
+        out.usage = f.usage;
+        if (out.plan === "" && f.plan !== "") {
+          out.plan = f.plan;
+        }
+      }
+      if (out.signedIn >= 0 && ((out.gotLimits && out.gotModels) || out.signedIn === 0)) {
+        return out;
+      }
+    }
+  }
+}
+
+async function stopHelper(ch: ChildProcess): Promise<void> {
+  try {
+    await ch.closeStdin();
+  } catch (e) {
+    // gone already
+  }
+  await delay(300);
+  if (ch.exitCode == null) {
+    await killTree(ch, "SIGTERM");
+  }
+  try {
+    ch.close();
+  } catch (e) {
+    // closed
+  }
+}
+
+// A Codex profile's sign-in and usage, from Codex itself (account/read, account/rateLimits/read):
+// no model call, nothing saved.
+async function probeCodex(o: RunnerOptions, p: Profile, auth: Auth): Promise<void> {
+  let ch: ChildProcess | null = null;
+  try {
+    ch = codexHelper(o, p);
+  } catch (e) {
+    tell(o.log, `crew runner ${o.name}: usage of ${p.name}: cannot start codex: ${e.message}`);
+    return;
+  }
+  if (ch == null) {
+    return;
+  }
+  const child = ch;
+  let a: CodexAccount | null = null;
+  try {
+    await child.write(`${initFrames()}${accountFrames()}${modelsFrame("models")}`);
+    a = await timeout(readAccount(child), 20000);
+  } catch (e) {
+    tell(o.log, `crew runner ${o.name}: usage of ${p.name}: ${e.message}`);
+  }
+  await stopHelper(child);
+  if (a == null || a.signedIn < 0) {
+    return;
+  }
+  const got = a;
+  const before = auth.with((m) => m.get(p.name));
+  const st: AuthStatus = { known: true, loggedIn: got.signedIn === 1, account: got.account, expires: 0 };
+  auth.with((m) => m.set(p.name, st));
+  if (!st.loggedIn) {
+    if (before == null || before.loggedIn) {
+      tell(o.log, `crew runner ${o.name}: ${p.name} is not signed in to Codex; crew profile login ${o.name}/${p.name}`);
+    }
+    return;
+  }
+  const note = got.usage.length > 0 ? "" : got.account === "API key" ? "Codex reports no plan limits for an API key" : "Codex reports no usage windows for this login";
+  tell(o.log, `crew runner ${o.name}: usage of ${p.name}${got.plan !== "" ? ` (${got.plan})` : ""}: ${got.usage.length > 0 ? got.usage.map((w) => `${w.window} ${Math.round(w.utilization * 100.0)}%`).join(", ") : note}`);
+  try {
+    await call({ op: "profile-usage", as: o.name, profile: p.name, usage: got.usage, plan: got.plan, text: note, models: got.models });
+  } catch (e) {
+    // the next check tells the hub
+  }
+}
+
+// A Codex sign-in with a device code: the link and the code go to the hub (whoever signs in
+// types the code there), and Codex says when it is done. Gives up after 15 minutes.
+async function loginCodex(o: RunnerOptions, c: Command, p: Profile, now: Offer, auth: Auth): Promise<void> {
+  let ch: ChildProcess | null = null;
+  try {
+    ch = codexHelper(o, p);
+  } catch (e) {
+    await loginSay(o, c.session, "failed", "", `cannot start codex: ${e.message}`);
+    return;
+  }
+  if (ch == null) {
+    return;
+  }
+  const child = ch;
+  tell(o.log, `crew runner ${o.name}: sign-in ${c.session} for ${p.name} (codex) started`);
+  let result = "";
+  try {
+    await child.write(`${initFrames()}${loginFrame("login")}`);
+    result = await timeout(readCodexLogin(o, child, c.session), 900000);
+  } catch (e) {
+    result = "no sign-in within 15 minutes";
+  }
+  await stopHelper(child);
+  if (result === "") {
+    await probeCodex(o, p, auth);
+    const a = auth.with((m) => m.get(p.name));
+    await loginSay(o, c.session, "done", "", a != null ? a.account : "");
+  } else {
+    await loginSay(o, c.session, "failed", "", result);
+  }
+  tell(o.log, `crew runner ${o.name}: sign-in ${c.session} for ${p.name}: ${result === "" ? "signed in" : result}`);
+}
+
+// "" once signed in, else why not.
+async function readCodexLogin(o: RunnerOptions, child: ChildProcess, id: string): Promise<string> {
+  const t = new CodexTrack();
+  let rest = "";
+  while (true) {
+    const chunk = await child.readStdout();
+    if (chunk === "") {
+      return "codex ended before the sign-in did";
+    }
+    const sp = splitLines(rest + chunk);
+    rest = sp.rest;
+    for (const l of sp.lines) {
+      const f = parseCodex(l, t);
+      if (f.respId === "login") {
+        if (f.respError !== "") {
+          return f.respError;
+        }
+        tell(o.log, `crew runner ${o.name}: sign-in ${id}: link ready`);
+        await loginSay(o, id, "open", f.loginUrl, "", f.loginCode);
+      }
+      if (f.loginDone >= 0) {
+        return f.loginDone === 1 ? "" : f.note !== "" ? f.note : "the sign-in did not finish";
+      }
+    }
+  }
+}
+
+// The environment of a session crew starts: who it is on the crew, and this crew first on PATH.
+function sessionEnv(o: RunnerOptions, c: Command, hub: string): Map<string, string> {
+  const env = new Map<string, string>();
+  env.set("CREW_NAME", c.agent);
+  env.set("CREW_AS", c.agent);
+  const own = joinTags(c);
+  if (own.length > 0) {
+    env.set("CREW_TAGS", own.join(","));
+  }
+  env.set("CREW_SESSION", c.session);
+  env.set("CREW_SPAWNED_BY", c.by);
+  env.set("CREW_HUB", hub);
+  if (o.self !== "") {
+    env.set("PATH", sessionPath(o.self, process.env.PATH ?? process.env.Path ?? "", platform()));
+    env.set("CREW_EXE", o.self);
+  }
+  return env;
+}
+
 // Asks Claude Code, under one profile, for its usage (`get_usage` on the control channel, as
 // /usage shows it): no model call, nothing saved, and the process doesn't join the crew
 // (CREW_DISABLE). It is stopped as soon as it has answered.
@@ -526,6 +1171,10 @@ async function authCheck(o: RunnerOptions, p: Profile, auth: Auth): Promise<bool
 async function probe(o: RunnerOptions, name: string, now: Offer, auth: Auth): Promise<void> {
   const p = profileFor(now.profiles, name);
   if (p == null) {
+    return;
+  }
+  if (engineOf(p) === "codex") {
+    await probeCodex(o, p, auth);
     return;
   }
   if (!(await authCheck(o, p, auth))) {
@@ -615,7 +1264,7 @@ async function machineLoop(o: RunnerOptions, procs: Procs): Promise<void> {
 // How often the runner checks its profiles' usage by itself (it costs nothing).
 const USAGE_EVERY_MS: i64 = 600000;
 
-async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer, auth: Auth, logins: Logins): Promise<void> {
+async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer, auth: Auth, logins: Logins, inbox: Queues, outq: Queues): Promise<void> {
   if (c.kind === "login") {
     spawn(loginFlow(o, c, now, auth.clone(), logins.clone()));
     return;
@@ -637,7 +1286,7 @@ async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now:
     return;
   }
   if (c.kind === "start") {
-    await start(o, c, procs, hub, now);
+    await start(o, c, procs, hub, now, inbox, outq);
     return;
   }
   const found: ChildProcess | null = procs.with((m) => m.get(c.session) ?? null);
@@ -646,6 +1295,18 @@ async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now:
     return;
   }
   const child = found;
+  const codex: bool = inbox.with((m) => m.has(c.session));
+  if (codex) {
+    try {
+      await actCodex(o, c, child, inbox);
+    } catch (e) {
+      await report(o.name, c.session, [{ kind: "error", text: `${c.kind}: ${e.message}` }], "", "", -1.0, "", "");
+    }
+    return;
+  }
+  if (c.kind === "effort") {
+    return;
+  }
   try {
     if (c.kind === "say") {
       await child.write(userFrame(c.text, c.images ?? []));
@@ -677,6 +1338,8 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
   const procs: Procs = shared(new Mutex<Map<string, ChildProcess>>(new Map<string, ChildProcess>()));
   const auth: Auth = shared(new Mutex<Map<string, AuthStatus>>(new Map<string, AuthStatus>()));
   const logins: Logins = shared(new Mutex<Map<string, ChildProcess>>(new Map<string, ChildProcess>()));
+  const inbox: Queues = shared(new Mutex<Map<string, string[]>>(new Map<string, string[]>()));
+  const outq: Queues = shared(new Mutex<Map<string, string[]>>(new Map<string, string[]>()));
   let joined = false;
   let failures = 0;
   let offered = "";
@@ -742,7 +1405,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
           waitingSaid = "";
           continue;
         }
-        await act(o, c, procs.clone(), hub, offer(o, auth), auth.clone(), logins.clone());
+        await act(o, c, procs.clone(), hub, offer(o, auth), auth.clone(), logins.clone(), inbox.clone(), outq.clone());
       }
       // A version on trial that has run a minute, joined and polling: it keeps itself.
       if (!trialDone && (Date.now() as i64) - startedAt >= HEALTHY_AFTER_MS) {
@@ -830,9 +1493,9 @@ async function noBrowser(o: RunnerOptions): Promise<string> {
   return dir;
 }
 
-async function loginSay(o: RunnerOptions, id: string, status: string, url: string, note: string): Promise<void> {
+async function loginSay(o: RunnerOptions, id: string, status: string, url: string, note: string, code: string = ""): Promise<void> {
   try {
-    await call({ op: "login-report", as: o.name, session: id, status, url, text: note });
+    await call({ op: "login-report", as: o.name, session: id, status, url, text: note, code });
   } catch (e) {
     tell(o.log, `crew runner ${o.name}: sign-in ${id}: cannot tell the hub (${e.message})`);
   }
@@ -867,6 +1530,10 @@ async function loginFlow(o: RunnerOptions, c: Command, now: Offer, auth: Auth, l
   const p = profileFor(now.profiles, c.profile ?? "");
   if (p == null) {
     await loginSay(o, c.session, "failed", "", `no profile ${c.profile ?? ""} here`);
+    return;
+  }
+  if (engineOf(p) === "codex") {
+    await loginCodex(o, c, p, now, auth);
     return;
   }
   const exe = resolveClaude(o.claude);

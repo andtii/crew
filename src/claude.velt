@@ -423,13 +423,18 @@ export function splitLines(buf: string): Split {
 export type Exe = { program: string; pre: string[] };
 
 export function resolveClaude(configured: string): Exe {
+  return resolveExe(configured, "claude");
+}
+
+// The same for any program installed with npm (codex): a path as it is, else found on PATH.
+export function resolveExe(configured: string, fallback: string): Exe {
   if (configured !== "" && (configured.includes("/") || configured.includes("\\"))) {
     if (platform() === "win32" && configured.toLowerCase().endsWith(".cmd")) {
       return { program: "cmd", pre: ["/d", "/s", "/c", configured] };
     }
     return { program: configured, pre: [] };
   }
-  const name = configured !== "" ? configured : "claude";
+  const name = configured !== "" ? configured : fallback;
   if (platform() !== "win32") {
     return { program: name, pre: [] };
   }

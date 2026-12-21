@@ -63,3 +63,19 @@ export function test_auth_status_overrides_the_cached_account() {
   assertEq(merged[0].account, "old@x.net");
   assert(merged[1].loggedIn);
 }
+
+// ~/.codex is the "codex" profile and ~/.codex-<name> codex-<name>, after the Claude ones; a
+// Codex profile is signed in when its auth.json has tokens. --profiles takes Codex homes too.
+export function test_codex_profiles_found_in_home() {
+  const home = `${tmpdir()}/crew-codex-profiles-${Date.now()}`;
+  mkdirSync(`${home}/.claude`, { recursive: true });
+  mkdirSync(`${home}/.codex`, { recursive: true });
+  mkdirSync(`${home}/.codex-work`, { recursive: true });
+  writeFileSync(`${home}/.codex/auth.json`, `{"tokens":{"access_token":"x"}}`);
+  const ps = findProfiles("", home);
+  assertEq(ps.map((p) => `${p.name}:${p.engine ?? "claude"}`).join(","), "default:claude,codex:codex,codex-work:codex");
+  assert(loginOf(ps[1], home, "", false).loggedIn);
+  assert(!loginOf(ps[2], home, "", false).loggedIn);
+  const listed = findProfiles(`mine=${home}/.codex-work,c=~/.claude`, home);
+  assertEq(listed.map((p) => `${p.name}:${p.engine ?? "claude"}`).join(","), "mine:codex,c:claude");
+}

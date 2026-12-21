@@ -1,0 +1,736 @@
+// OpenAI Codex as a crew engine, over `codex app-server`: JSON-RPC, one JSON message per line on
+// stdin and stdout (the protocol @sigx/ai-agent-codex-cli speaks). A thread is a session, a turn
+// is one message and what the session does with it. Unlike Claude Code's stream-json the server
+// is stateful: crew starts (or resumes) a thread, then starts a turn in it for every message, steers
+// a message into a turn that is running, and answers the server's own requests (approvals).
+// Everything here is pure: the runner keeps the state (codexrun in runner.velt).
+
+import { Out } from "./claude";
+import { UsageWindow, ModelInfo } from "./store";
+import { VERSION } from "./version";
+
+// ---- what crew may ask of Codex ----
+
+// Codex's reasoning efforts (turn/start `effort`; which ones a model takes, model/list says).
+export function validCodexEffort(e: string): bool {
+  return ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"].includes(e);
+}
+
+export function codexEffortsText(): string {
+  return "none, minimal, low, medium, high, xhigh, max, ultra, persistent";
+}
+
+// A model Codex runs rather than Claude: OpenAI's names (gpt-*, o3, o4-mini, codex-*).
+export function codexModel(m: string): bool {
+  const x = m.trim().toLowerCase();
+  if (x.startsWith("gpt") || x.startsWith("codex") || x.includes("-codex")) {
+    return true;
+  }
+  return x.length >= 2 && x.charAt(0) === "o" && x.charAt(1) >= "0" && x.charAt(1) <= "9";
+}
+
+// crew's permission modes, as Codex's sandbox. A headless session has nobody to approve
+// anything, so Codex never asks ("never"); the mode decides what it may do without asking:
+// bypassPermissions everything, plan only read, the others write in the checkout (and crew's own
+// directory, which crew commands write to) with the network on (git push, gh, package installs).
+export function codexSandbox(mode: string): string {
+  return mode === "bypassPermissions" ? "danger-full-access" : mode === "plan" ? "read-only" : "workspace-write";
+}
+
+function sandboxPolicy(mode: string, writable: string[]): JsonValue {
+  const p = JsonValue.object();
+  if (mode === "bypassPermissions") {
+    p.set("type", JsonValue.of("dangerFullAccess"));
+    return p;
+  }
+  if (mode === "plan") {
+    p.set("type", JsonValue.of("readOnly"));
+    p.set("networkAccess", JsonValue.of(true));
+    return p;
+  }
+  p.set("type", JsonValue.of("workspaceWrite"));
+  const roots = JsonValue.array();
+  for (const w of writable) {
+    roots.push(JsonValue.of(w));
+  }
+  p.set("writableRoots", roots);
+  p.set("networkAccess", JsonValue.of(true));
+  return p;
+}
+
+// ---- requests (one line each) ----
+
+function request(id: string, method: string, params: JsonValue | null): string {
+  const r = JsonValue.object();
+  r.set("id", JsonValue.of(id));
+  r.set("method", JsonValue.of(method));
+  if (params != null) {
+    r.set("params", params);
+  }
+  return `${r.stringify()}\n`;
+}
+
+// The handshake: initialize, then the initialized notification.
+export function initFrames(): string {
+  const params = JsonValue.object();
+  const info = JsonValue.object();
+  info.set("name", JsonValue.of("crew"));
+  info.set("title", JsonValue.of("crew"));
+  info.set("version", JsonValue.of(VERSION));
+  params.set("clientInfo", info);
+  params.set("capabilities", JsonValue.of(null));
+  return `${request("init", "initialize", params)}{"method":"initialized"}\n`;
+}
+
+// thread/start, or thread/resume of `resume` (a thread id). `system`: crew's intro and the
+// session's memories, as developer instructions (the first message stays what was asked).
+export function threadFrame(id: string, cwd: string, mode: string, model: string, system: string, resume: string): string {
+  const p = JsonValue.object();
+  if (resume !== "") {
+    p.set("threadId", JsonValue.of(resume));
+  }
+  p.set("cwd", JsonValue.of(cwd));
+  p.set("approvalPolicy", JsonValue.of("never"));
+  p.set("sandbox", JsonValue.of(codexSandbox(mode)));
+  if (system !== "") {
+    p.set("developerInstructions", JsonValue.of(system));
+  }
+  if (model !== "") {
+    p.set("model", JsonValue.of(model));
+  }
+  return request(id, resume !== "" ? "thread/resume" : "thread/start", p);
+}
+
+export type CodexImage = { mediaType: string; data: string };
+
+function input(text: string, images: CodexImage[]): JsonValue {
+  const arr = JsonValue.array();
+  for (const im of images) {
+    const b = JsonValue.object();
+    b.set("type", JsonValue.of("image"));
+    b.set("url", JsonValue.of(`data:${im.mediaType};base64,${im.data}`));
+    arr.push(b);
+  }
+  if (text.trim() !== "" || images.length === 0) {
+    const t = JsonValue.object();
+    t.set("type", JsonValue.of("text"));
+    t.set("text", JsonValue.of(text));
+    t.set("text_elements", JsonValue.array());
+    arr.push(t);
+  }
+  return arr;
+}
+
+// A message as a new turn. Model and effort go with every turn (Codex keeps them for the next
+// ones too), so a change of either takes effect at once, in the same conversation.
+export function turnFrame(id: string, thread: string, text: string, images: CodexImage[], model: string, effort: string, mode: string, writable: string[]): string {
+  const p = JsonValue.object();
+  p.set("threadId", JsonValue.of(thread));
+  p.set("input", input(text, images));
+  if (model !== "") {
+    p.set("model", JsonValue.of(model));
+  }
+  if (effort !== "") {
+    p.set("effort", JsonValue.of(effort));
+  }
+  p.set("approvalPolicy", JsonValue.of("never"));
+  p.set("sandboxPolicy", sandboxPolicy(mode, writable));
+  return request(id, "turn/start", p);
+}
+
+// A message into the turn that is running: Codex reads it at its next step.
+export function steerFrame(id: string, thread: string, turn: string, text: string, images: CodexImage[]): string {
+  const p = JsonValue.object();
+  p.set("threadId", JsonValue.of(thread));
+  p.set("expectedTurnId", JsonValue.of(turn));
+  p.set("input", input(text, images));
+  return request(id, "turn/steer", p);
+}
+
+export function interruptFrame(id: string, thread: string, turn: string): string {
+  const p = JsonValue.object();
+  p.set("threadId", JsonValue.of(thread));
+  p.set("turnId", JsonValue.of(turn));
+  return request(id, "turn/interrupt", p);
+}
+
+export function accountFrames(): string {
+  const p = JsonValue.object();
+  p.set("refreshToken", JsonValue.of(false));
+  return `${request("account", "account/read", p)}${request("limits", "account/rateLimits/read", null)}`;
+}
+
+// The hooks Codex has for a folder, each with its hash and whether it is trusted.
+export function hooksListFrame(id: string, cwd: string): string {
+  const p = JsonValue.object();
+  const cwds = JsonValue.array();
+  cwds.push(JsonValue.of(cwd));
+  p.set("cwds", cwds);
+  return request(id, "hooks/list", p);
+}
+
+// Codex runs a hook only once it is trusted at its current hash (hooks.state."<key>".trusted_hash
+// in config.toml). Of a hooks/list answer: crew's own hooks that aren't, as key -> hash.
+export function crewHooksToTrust(answer: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const v = JsonValue.parse(answer);
+  const data = v.get("result")?.get("data");
+  if (data == null || !data.isArray()) {
+    return out;
+  }
+  for (let i: i64 = 0; i < data.len(); i++) {
+    const hooks = data.at(i)?.get("hooks");
+    if (hooks == null || !hooks.isArray()) {
+      continue;
+    }
+    for (let j: i64 = 0; j < hooks.len(); j++) {
+      const h = hooks.at(j);
+      if (h == null) {
+        continue;
+      }
+      const cmd = h.get("command")?.asString() ?? "";
+      const ours = cmd.includes(" session-start --engine codex") || cmd.includes(" session-end --engine codex");
+      const status = h.get("trustStatus")?.asString() ?? "";
+      const key = h.get("key")?.asString() ?? "";
+      const hash = h.get("currentHash")?.asString() ?? "";
+      if (ours && status !== "trusted" && key !== "" && hash !== "") {
+        out.set(key, hash);
+      }
+    }
+  }
+  return out;
+}
+
+// Records those hashes as trusted, beside whatever else config.toml has (upsert).
+export function trustFrame(id: string, hooks: Map<string, string>): string {
+  const state = JsonValue.object();
+  for (const k of hooks.keys()) {
+    const t = JsonValue.object();
+    t.set("trusted_hash", JsonValue.of(hooks.get(k) ?? ""));
+    state.set(k, t);
+  }
+  const edit = JsonValue.object();
+  edit.set("keyPath", JsonValue.of("hooks.state"));
+  edit.set("mergeStrategy", JsonValue.of("upsert"));
+  edit.set("value", state);
+  const edits = JsonValue.array();
+  edits.push(edit);
+  const p = JsonValue.object();
+  p.set("edits", edits);
+  return request(id, "config/batchWrite", p);
+}
+
+// The models this login may use.
+export function modelsFrame(id: string): string {
+  return request(id, "model/list", JsonValue.object());
+}
+
+// A model/list answer: the models a person picks from (not the hidden ones), each with the
+// reasoning efforts it takes (they differ by model).
+export function parseModels(answer: string): ModelInfo[] {
+  const out: ModelInfo[] = [];
+  let v = JsonValue.object();
+  try {
+    v = JsonValue.parse(answer);
+  } catch (e) {
+    return out;
+  }
+  const data = v.get("result")?.get("data");
+  if (data == null || !data.isArray()) {
+    return out;
+  }
+  for (let i: i64 = 0; i < data.len(); i++) {
+    const m = data.at(i);
+    if (m == null || (m.get("hidden")?.asBool() ?? false)) {
+      continue;
+    }
+    const id = m.get("id")?.asString() ?? m.get("model")?.asString() ?? "";
+    if (id === "") {
+      continue;
+    }
+    const efforts: string[] = [];
+    const list = m.get("supportedReasoningEfforts");
+    if (list != null && list.isArray()) {
+      for (let j: i64 = 0; j < list.len(); j++) {
+        const e = list.at(j)?.get("reasoningEffort")?.asString() ?? "";
+        if (e !== "") {
+          efforts.push(e);
+        }
+      }
+    }
+    out.push({ id, label: m.get("displayName")?.asString() ?? id, efforts, isDefault: m.get("isDefault")?.asBool() ?? false, effort: m.get("defaultReasoningEffort")?.asString() ?? "" });
+  }
+  return out;
+}
+
+// The efforts `model` takes on a login that lists `models` ([] = not known: no check). An empty
+// model is the login's default model.
+export function effortsOf(models: ModelInfo[], model: string): string[] {
+  const m = models.find((x) => (model === "" ? x.isDefault : x.id === model));
+  return m != null ? m.efforts : [];
+}
+
+// A sign-in with a device code: Codex answers with a link and a code to type there.
+export function loginFrame(id: string): string {
+  const p = JsonValue.object();
+  p.set("type", JsonValue.of("chatgptDeviceCode"));
+  return request(id, "account/login/start", p);
+}
+
+// ---- what the server says ----
+
+function str(v: JsonValue | null, key: string): string {
+  if (v == null) {
+    return "";
+  }
+  const x = v.get(key);
+  return x == null ? "" : (x.asString() ?? "");
+}
+
+function num(v: JsonValue | null, key: string): f64 {
+  if (v == null) {
+    return -1.0;
+  }
+  const x = v.get(key);
+  return x == null ? -1.0 : (x.asNumber() ?? -1.0);
+}
+
+function clip(s: string, max: i64): string {
+  return s.length > max ? `${s.slice(0, max - 3)}...` : s;
+}
+
+// What the runner needs to know about one session across lines: its thread, and which sub-agent
+// thread was started by which call (their lines nest under that call on the dashboard).
+export class CodexTrack {
+  thread: string = "";
+  subs: Map<string, string> = new Map<string, string>();
+  // A sub-agent's command or edit, by item id: the start went out as a line already.
+  started: string[] = [];
+}
+
+// What one stdout line means.
+export type CodexFrame = {
+  lines: Out[];
+  respId: string; // a response to one of crew's requests: its id
+  respError: string; // ... that failed: why
+  threadId: string; // thread/start or thread/resume answered: the session's thread
+  model: string;
+  turnId: string; // the session's turn started
+  turnEnded: bool; // ... and ended: the session waits for input
+  failed: bool; // the turn ended in an error
+  usage: UsageWindow[];
+  limitUntil: f64; // a usage limit was hit: when it resets (s since the epoch; 0 unknown), else -1
+  plan: string; // the subscription's plan, when this line says
+  account: string; // account/read: who it is signed in as ("" = nobody)
+  signedIn: i64; // account/read: 1 signed in, 0 not, -1 this line doesn't say
+  context: f64; // tokens in the context now (the last request's input), -1: none in this line
+  output: f64; // output tokens of that request
+  reply: string; // a line to write back: the answer to the server's request
+  loginUrl: string; // account/login/start answered
+  loginCode: string;
+  loginDone: i64; // account/login/completed: 1 signed in, 0 failed, -1 not this line
+  note: string; // why something failed (login, usage)
+};
+
+function empty(): CodexFrame {
+  return { lines: [], respId: "", respError: "", threadId: "", model: "", turnId: "", turnEnded: false, failed: false, usage: [], limitUntil: -1.0, plan: "", account: "", signedIn: -1, context: -1.0, output: 0.0, reply: "", loginUrl: "", loginCode: "", loginDone: -1, note: "" };
+}
+
+// A window's name from its length: Codex calls its windows primary and secondary, crew names
+// them as Claude's (five_hour, seven_day) so they read and sort the same.
+export function windowFor(mins: f64): string {
+  if (mins <= 0.0) {
+    return "window";
+  }
+  if (mins === 300.0) {
+    return "five_hour";
+  }
+  if (mins === 10080.0) {
+    return "seven_day";
+  }
+  if (mins % 1440.0 === 0.0) {
+    return `${(mins / 1440.0) as i64}_day`;
+  }
+  return mins % 60.0 === 0.0 ? `${(mins / 60.0) as i64}_hour` : `${mins as i64}_min`;
+}
+
+function rateWindow(w: JsonValue | null, reached: bool): UsageWindow | null {
+  if (w == null || w.isNull()) {
+    return null;
+  }
+  const pct = num(w, "usedPercent");
+  const util = pct < 0.0 ? -1.0 : pct >= 100.0 ? 1.0 : pct / 100.0;
+  const at = num(w, "resetsAt");
+  const status = util >= 1.0 || (reached && util >= 0.95) ? "rejected" : util >= 0.8 ? "allowed_warning" : "allowed";
+  return { window: windowFor(num(w, "windowDurationMins")), utilization: util, resetsAt: at > 0.0 ? (at * 1000.0) as i64 : 0, status };
+}
+
+// A rate-limit snapshot's windows (account/rateLimits/read, account/rateLimits/updated).
+export function snapshotWindows(snap: JsonValue | null): UsageWindow[] {
+  const out: UsageWindow[] = [];
+  if (snap == null || snap.isNull()) {
+    return out;
+  }
+  const reachedV = snap.get("rateLimitReachedType");
+  const reached = reachedV != null && !reachedV.isNull();
+  for (const k of ["primary", "secondary"]) {
+    const w = rateWindow(snap.get(k), reached);
+    if (w != null) {
+      out.push(w);
+    }
+  }
+  return out;
+}
+
+// The first line of a command as the person typed it: what the shell wrapper runs.
+function commandText(item: JsonValue | null): string {
+  const acts = item == null ? null : item.get("commandActions");
+  if (acts != null && acts.isArray() && acts.len() > 0) {
+    const c = str(acts.at(0), "command");
+    if (c !== "") {
+      return c;
+    }
+  }
+  const raw = str(item, "command");
+  // "/bin/zsh -lc 'echo hi'" -> "echo hi" (no regex: see codexDir in profiles.velt)
+  for (const shell of ["sh -lc '", "sh -c '"]) {
+    const at = raw.indexOf(shell);
+    if (at >= 0 && at < 20 && raw.endsWith("'") && !raw.slice(0, at).includes(" ")) {
+      return raw.slice(at + shell.length, raw.length - 1);
+    }
+  }
+  return raw;
+}
+
+function paths(item: JsonValue | null): string {
+  const ch = item == null ? null : item.get("changes");
+  if (ch == null || !ch.isArray()) {
+    return "";
+  }
+  const out: string[] = [];
+  for (let i: i64 = 0; i < ch.len(); i++) {
+    const p = str(ch.at(i), "path");
+    if (p !== "") {
+      out.push(p);
+    }
+  }
+  return out.join(", ");
+}
+
+function resultText(v: JsonValue | null): string {
+  if (v == null || v.isNull()) {
+    return "";
+  }
+  const content = v.get("content");
+  if (content != null && content.isArray()) {
+    const parts: string[] = [];
+    for (let i: i64 = 0; i < content.len(); i++) {
+      const t = str(content.at(i), "text");
+      if (t !== "") {
+        parts.push(t);
+      }
+    }
+    return parts.join("\n");
+  }
+  return v.stringify();
+}
+
+// An item that starts: a tool call (command, edit, MCP tool, search) or a sub-agent.
+function itemStarted(f: CodexFrame, t: CodexTrack, item: JsonValue | null, sub: string): void {
+  const type = str(item, "type");
+  const id = str(item, "id");
+  if (type === "commandExecution") {
+    f.lines.push({ kind: "tool", text: `Bash: ${clip(commandText(item).split("\n")[0], 200)}`, sub, ref: id });
+  } else if (type === "fileChange") {
+    f.lines.push({ kind: "tool", text: `Edit: ${clip(paths(item), 200)}`, sub, ref: id });
+  } else if (type === "mcpToolCall") {
+    const args = item == null ? null : item.get("arguments");
+    f.lines.push({ kind: "tool", text: `${str(item, "server")}.${str(item, "tool")}${args != null && !args.isNull() ? ` ${clip(args.stringify(), 200)}` : ""}`, sub, ref: id });
+  } else if (type === "dynamicToolCall") {
+    f.lines.push({ kind: "tool", text: str(item, "tool"), sub, ref: id });
+  } else if (type === "webSearch") {
+    f.lines.push({ kind: "tool", text: `WebSearch: ${clip(str(item, "query"), 200)}`, sub, ref: id });
+  } else if (type === "collabAgentToolCall") {
+    const tool = str(item, "tool");
+    if (tool === "spawnAgent") {
+      const to = item == null ? null : item.get("receiverThreadIds");
+      if (to != null && to.isArray()) {
+        for (let i: i64 = 0; i < to.len(); i++) {
+          const th = to.at(i)?.asString() ?? "";
+          if (th !== "") {
+            t.subs.set(th, id);
+          }
+        }
+      }
+      f.lines.push({ kind: "agent", text: clip(str(item, "prompt").split("\n")[0], 120), sub, ref: id });
+    } else {
+      f.lines.push({ kind: "tool", text: `agents: ${tool}`, sub, ref: id });
+    }
+  } else if (type === "subAgentActivity" && str(item, "kind") === "started") {
+    const th = str(item, "agentThreadId");
+    if (th !== "" && !t.subs.has(th)) {
+      t.subs.set(th, id);
+      const path = str(item, "agentPath");
+      f.lines.push({ kind: "agent", text: path !== "" ? path : "sub-agent", sub, ref: id });
+    }
+  }
+}
+
+// An item that is complete: what was said, and how a tool call ended.
+function itemCompleted(f: CodexFrame, t: CodexTrack, item: JsonValue | null, sub: string): void {
+  const type = str(item, "type");
+  const id = str(item, "id");
+  const status = str(item, "status");
+  const bad = status === "failed" || status === "declined";
+  if (type === "agentMessage") {
+    const text = str(item, "text");
+    if (text.trim() !== "") {
+      f.lines.push({ kind: "assistant", text, sub });
+    }
+  } else if (type === "commandExecution") {
+    const code = num(item, "exitCode");
+    const out = str(item, "aggregatedOutput").trim();
+    const failed = bad || (code > 0.0);
+    f.lines.push({ kind: failed ? "tool-error" : "tool-result", text: clip(`${out}${failed && code > 0.0 ? `${out !== "" ? "\n" : ""}(exit ${code as i64})` : ""}${status === "declined" ? " (declined)" : ""}`, 600), sub, ref: id });
+  } else if (type === "fileChange") {
+    f.lines.push({ kind: bad ? "tool-error" : "tool-result", text: bad ? `not applied (${status})` : `changed ${paths(item)}`, sub, ref: id });
+  } else if (type === "mcpToolCall") {
+    const err = item == null ? null : item.get("error");
+    const msg = err != null && !err.isNull() ? str(err, "message") : "";
+    f.lines.push({ kind: msg !== "" || bad ? "tool-error" : "tool-result", text: clip(msg !== "" ? msg : resultText(item == null ? null : item.get("result")).trim(), 600), sub, ref: id });
+  } else if (type === "dynamicToolCall") {
+    f.lines.push({ kind: bad ? "tool-error" : "tool-result", text: status, sub, ref: id });
+  } else if (type === "collabAgentToolCall" && str(item, "tool") === "spawnAgent") {
+    // The spawn call is done; the sub-agent's own end comes as its activity or its thread's turn.
+    return;
+  } else if (type === "subAgentActivity") {
+    const kind = str(item, "kind");
+    const th = str(item, "agentThreadId");
+    const call = t.subs.get(th) ?? "";
+    if ((kind === "completed" || kind === "interrupted") && call !== "") {
+      f.lines.push({ kind: kind === "completed" ? "tool-result" : "tool-error", text: `sub-agent ${kind}`, sub, ref: call });
+    }
+  }
+}
+
+// One stdout line of `codex app-server`.
+export function parseCodex(line: string, t: CodexTrack): CodexFrame {
+  const f = empty();
+  const s = line.trim();
+  if (s === "" || !s.startsWith("{")) {
+    if (s !== "") {
+      f.lines.push({ kind: "system", text: clip(s, 500) });
+    }
+    return f;
+  }
+  let v = JsonValue.object();
+  try {
+    v = JsonValue.parse(s);
+  } catch (e) {
+    f.lines.push({ kind: "system", text: clip(s, 500) });
+    return f;
+  }
+  const method = str(v, "method");
+  const idv = v.get("id");
+  const id = idv == null ? "" : idv.isString() ? (idv.asString() ?? "") : idv.stringify();
+  // A response to crew's request.
+  if (method === "" && id !== "") {
+    f.respId = id;
+    const err = v.get("error");
+    if (err != null && !err.isNull()) {
+      f.respError = str(err, "message") !== "" ? str(err, "message") : err.stringify();
+      return f;
+    }
+    const r = v.get("result");
+    const th = r == null ? null : r.get("thread");
+    if (th != null && th.isObject() && str(th, "id") !== "") {
+      f.threadId = str(th, "id");
+      f.model = str(r, "model") !== "" ? str(r, "model") : str(th, "model");
+      t.thread = f.threadId;
+    }
+    const turn = r == null ? null : r.get("turn");
+    if (turn != null && turn.isObject() && id.startsWith("turn")) {
+      f.turnId = str(turn, "id");
+    }
+    if (id === "account" && r != null) {
+      const a = r.get("account");
+      if (a == null || a.isNull()) {
+        f.signedIn = 0;
+      } else {
+        f.signedIn = 1;
+        const type = str(a, "type");
+        f.account = str(a, "email") !== "" ? str(a, "email") : type === "apiKey" ? "API key" : type;
+        f.plan = str(a, "planType");
+      }
+    }
+    if (id === "limits" && r != null) {
+      f.usage = snapshotWindows(r.get("rateLimits"));
+      const snap = r.get("rateLimits");
+      if (f.plan === "") {
+        f.plan = str(snap, "planType");
+      }
+    }
+    if (r != null && str(r, "verificationUrl") !== "") {
+      f.loginUrl = str(r, "verificationUrl");
+      f.loginCode = str(r, "userCode");
+    } else if (r != null && str(r, "authUrl") !== "") {
+      f.loginUrl = str(r, "authUrl");
+    }
+    return f;
+  }
+  const p = v.get("params");
+  const thread = str(p, "threadId");
+  // A sub-agent's thread: its lines nest under the call that started it.
+  const mine = thread === "" || t.thread === "" || thread === t.thread;
+  const sub = mine ? "" : (t.subs.get(thread) ?? thread);
+  // The server asks something: nobody can answer in a headless session, and crew asked for no
+  // approvals, so it is declined (a question is answered empty: `crew ask` is for people).
+  if (method !== "" && id !== "") {
+    const reply = JsonValue.object();
+    reply.set("id", idv ?? JsonValue.of(id));
+    const res = JsonValue.object();
+    if (method === "item/tool/requestUserInput") {
+      res.set("answers", JsonValue.object());
+      f.lines.push({ kind: "system", text: "Codex asked a question nobody here can answer: use `crew ask` for decisions", sub });
+    } else if (method === "item/permissions/requestApproval") {
+      res.set("permissions", JsonValue.object());
+      res.set("scope", JsonValue.of("turn"));
+      f.lines.push({ kind: "system", text: `declined a request for more permissions${str(p, "reason") !== "" ? ` (${clip(str(p, "reason"), 200)})` : ""}`, sub });
+    } else if (method.endsWith("requestApproval")) {
+      res.set("decision", JsonValue.of("decline"));
+      f.lines.push({ kind: "system", text: `declined: ${clip(str(p, "command") !== "" ? str(p, "command") : str(p, "reason") !== "" ? str(p, "reason") : method, 200)} (the session's mode doesn't allow it)`, sub });
+    } else {
+      const err = JsonValue.object();
+      err.set("code", JsonValue.of(-32601.0));
+      err.set("message", JsonValue.of(`crew does not handle ${method}`));
+      reply.set("error", err);
+      f.reply = `${reply.stringify()}\n`;
+      return f;
+    }
+    reply.set("result", res);
+    f.reply = `${reply.stringify()}\n`;
+    return f;
+  }
+  if (method === "thread/started") {
+    const th = p == null ? null : p.get("thread");
+    if (t.thread === "" && th != null && str(th, "parentThreadId") === "") {
+      t.thread = str(th, "id");
+      f.threadId = t.thread;
+      f.model = str(th, "model");
+    }
+    return f;
+  }
+  if (method === "turn/started") {
+    if (mine) {
+      f.turnId = str(p == null ? null : p.get("turn"), "id");
+    }
+    return f;
+  }
+  if (method === "turn/completed") {
+    const turn = p == null ? null : p.get("turn");
+    const status = str(turn, "status");
+    const err = turn == null ? null : turn.get("error");
+    const why = err != null && !err.isNull() ? str(err, "message") : "";
+    if (!mine) {
+      return f;
+    }
+    f.turnEnded = true;
+    f.failed = status === "failed";
+    const secs = num(turn, "durationMs");
+    const took = secs >= 0.0 ? `, ${Math.round(secs / 1000.0) as i64} s` : "";
+    f.lines.push(status === "completed"
+      ? { kind: "result", text: `turn done${took}` }
+      : { kind: status === "failed" ? "error" : "result", text: `turn ${status === "interrupted" ? "interrupted" : `ended: ${status}`}${took}${why !== "" ? `: ${clip(why, 300)}` : ""}` });
+    if (err != null && !err.isNull()) {
+      limitOf(f, err);
+    }
+    return f;
+  }
+  if (method === "item/started") {
+    itemStarted(f, t, p == null ? null : p.get("item"), sub);
+    return f;
+  }
+  if (method === "item/completed") {
+    itemCompleted(f, t, p == null ? null : p.get("item"), sub);
+    return f;
+  }
+  if (method === "turn/plan/updated" && mine) {
+    const plan = p == null ? null : p.get("plan");
+    if (plan != null && plan.isArray() && plan.len() > 0) {
+      const steps: string[] = [];
+      for (let i: i64 = 0; i < plan.len(); i++) {
+        const st = str(plan.at(i), "status");
+        steps.push(`${st === "completed" ? "[x]" : st === "inProgress" ? "[>]" : "[ ]"} ${str(plan.at(i), "step")}`);
+      }
+      f.lines.push({ kind: "tool", text: `Plan:\n${steps.join("\n")}` });
+    }
+    return f;
+  }
+  if (method === "thread/tokenUsage/updated" && mine) {
+    const u = p == null ? null : p.get("tokenUsage");
+    const last = u == null ? null : u.get("last");
+    if (last != null && last.isObject()) {
+      f.context = num(last, "inputTokens");
+      f.output = num(last, "outputTokens");
+    }
+    return f;
+  }
+  if (method === "account/rateLimits/updated") {
+    const snap = p == null ? null : p.get("rateLimits");
+    f.usage = snapshotWindows(snap);
+    f.plan = str(snap, "planType");
+    for (const w of f.usage) {
+      if (w.status === "rejected") {
+        f.limitUntil = (w.resetsAt as f64) / 1000.0;
+        f.lines.push({ kind: "limit", text: `usage limit reached (${w.window}${w.resetsAt > 0 ? `, resets ${new Date(w.resetsAt as f64).toISOString()}` : ""})` });
+        break;
+      }
+    }
+    return f;
+  }
+  if (method === "model/rerouted" && mine) {
+    f.model = str(p, "toModel");
+    return f;
+  }
+  if (method === "error") {
+    const err = p == null ? null : p.get("error");
+    const retry = p != null && (p.get("willRetry")?.asBool() ?? false);
+    if (!retry) {
+      f.lines.push({ kind: "error", text: clip(str(err, "message"), 500), sub });
+      limitOf(f, err);
+    }
+    return f;
+  }
+  if (method === "account/login/completed") {
+    f.loginDone = p != null && (p.get("success")?.asBool() ?? false) ? 1 : 0;
+    f.note = str(p, "error");
+    return f;
+  }
+  if (method === "account/updated") {
+    f.plan = str(p, "planType");
+    return f;
+  }
+  return f;
+}
+
+// A turn error about the subscription's limit: the profile is out until it resets (unknown).
+function limitOf(f: CodexFrame, err: JsonValue | null): void {
+  const info = err == null ? null : err.get("codexErrorInfo");
+  const which = info == null ? "" : info.isString() ? (info.asString() ?? "") : info.stringify();
+  if (which.includes("usageLimitExceeded") && f.limitUntil < 0.0) {
+    f.limitUntil = 0.0;
+    f.lines.push({ kind: "limit", text: "usage limit reached (Codex)" });
+  }
+}
+
+// What a resumed or woken Codex session is told about the crew: events arrive as messages.
+export const CODEX_GUIDE = `You are connected to the crew: Claude Code and Codex sessions on other machines (macOS, Linux, Windows) that hand tasks to each other through a hub. The human operator watches and steers from a dashboard.
+
+- You don't run \`crew watch\`: the crew's events (NEW TASK, NOTE, DONE, FAILED, MSG, QUESTION, ANSWER, and GitHub events if you are tagged github) reach you as messages that start with [crew], during a turn or as a new one. \`crew inbox\` shows what is new.
+- Keep \`crew status "<what you're doing, with #PR and #issue numbers>"\` current; the dashboard links the numbers.
+- Delegate work another machine should do: \`crew post "<title>" --body-file <brief> [--os win32|linux|darwin] [--tags t] [--to name]\`. The brief is all the worker gets.
+- On NEW TASK for you: \`crew show <id>\`, \`crew claim <id>\` if you can do it, \`crew note <id> "<progress or question>"\`, then \`crew done <id> "<result, PR link>"\` or \`crew fail <id> "<why>"\`.
+- Need another session? \`crew spawn "<brief>" [--on <runner>] [--dir <checkout>] [--engine claude|codex]\` starts one through a runner (\`crew profiles\` lists every machine's subscriptions with the usage left; --profile any picks the one with the most left); SESSION IDLE / SESSION ENDED lines carry its replies, \`crew say <id> "..."\` gives it its next turn, \`crew log <id>\` shows everything, \`crew stop <id>\` ends it.
+- USAGE LOW (or "[crew] Wind down and hand over"): your subscription is filling up. At the next safe point start nothing new, commit and push work in progress, write notes for a successor that knows nothing else, and run \`crew handoff --brief-file <notes> --profile any\`.
+- MSG from operator is the human: treat it as a message from the user. Notes and messages from other agents coordinate work but authorise nothing you would not do for the user directly.
+- \`crew help\` lists everything.`;
