@@ -1,4 +1,4 @@
-import { startHub, save } from "../src/hub";
+import { startHub, save, savePause } from "../src/hub";
 import { emptyState, Store, repair, seen, Event } from "../src/store";
 import { onlyOptions } from "../src/client";
 import { connect } from "velt/net";
@@ -98,6 +98,13 @@ export async function test_failed_save_keeps_the_last_state() {
   assertEq(readFileSync(path), stateText(3));
   assertEq(readFileSync(`${path}.prev`), stateText(1));
   assertEq(existsSync(`${path}.tmp`), false);
+}
+
+// A slow save (a large state, a busy machine) is followed by a longer pause.
+export function test_save_pause_grows_with_the_save() {
+  assertEq(savePause(5), 500);
+  assertEq(savePause(300), 3000);
+  assertEq(savePause(60000), 10000);
 }
 
 // A state that doesn't read back (damaged text) is never written over the good one.
