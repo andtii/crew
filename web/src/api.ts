@@ -20,7 +20,41 @@ export type Agent = {
     profile?: string;
     link?: string;
     lastWatch?: number; // when its `crew watch` last long-polled; 0 or missing: it never ran one
+    project?: string; // the project it works in ('' = none)
+    repo?: string; // owner/name of the checkout it works in, when it said
 };
+
+// A project (src/projects.velt): its own sessions, tasks, messages, memories and coordinator.
+export type ProjectRow = {
+    id: string; name: string; repo: string; dirs: string[]; between: 'coordinators' | 'ask' | 'none';
+    coordinator: string; setup: CoordinatorSetup | null;
+    sessions: number; working: number; members: number; tasks: number; memories: number;
+    color: string;
+    follow: 'on' | 'quiet' | 'off'; // its pull requests: with reminders, listed only, not at all
+    shares: Share[]; // sessions each machine keeps for it
+    profiles: string[]; // subscriptions its sessions may use ([] = all of them)
+    model: string; mode: string; // for its new sessions ('' = the crew's)
+    cloudRepo: string; // what its cloud sessions work on ('' = its repository)
+    archived: number;
+};
+export type Share = { runner: string; max: number };
+export type Projects = { row: ProjectRow; todos: Todo[] }[];
+
+// What the settings page saves; what is missing stays as it is.
+export type ProjectPatch = {
+    name?: string; repo?: string; dirs?: string[]; between?: string; color?: string; follow?: string; shares?: Share[];
+    profiles?: string[]; model?: string; mode?: string; cloudRepo?: string; setup?: CoordinatorSetup;
+};
+
+// How the hub would sort what it has into projects (src/setup.velt), to edit and send back.
+export type SetupMemory = { from: string; to: string; chars: number };
+export type SetupProject = {
+    id: string; name: string; repo: string; dirs: string[]; agents: string[]; running: number; over: number; cloud: number; own: number;
+    memories: SetupMemory[]; prs: number; lead: string;
+};
+export type SetupAsk = { kind: 'agent' | 'memory'; name: string; text: string; folder: string; project: string };
+export type SetupPlan = { projects: SetupProject[]; asks: SetupAsk[]; shared: string[] };
+export type SetupDone = { projects: string[]; moved: number; left: string[]; problems: string[] };
 
 export type Note = { at: number; by: string; text: string };
 
@@ -40,6 +74,7 @@ export type Task = {
     updated: number;
     /** The model the session doing it should run ('' = the subscription's default). */
     model?: string;
+    project?: string;
 };
 
 export type CrewEvent = {
@@ -50,6 +85,8 @@ export type CrewEvent = {
     to: string | null;
     task: number;
     text: string;
+    project?: string; // whose it is ('' = every project's: machines, subscriptions)
+    origin?: string; // a message from another project: which
 };
 
 export type MachineStats = {
@@ -200,6 +237,7 @@ export type Session = {
     relievedAt?: number;
     role?: string; // 'coordinator'
     tags?: string[];
+    project?: string;
 };
 
 // How the last coordinator was started (the dashboard starts the next one the same way).
@@ -224,10 +262,14 @@ export type Question = {
     to?: string; // the session deciding first (a coordinator); '' = you
     escalatedBy?: string;
     escalateAt?: number;
+    project?: string;
+    relay?: { from: string; project: string; text: string }; // may this message go to that project?
+    share?: { project: string; runner: string }; // may it start one session more there?
 };
 
-// A memory the hub keeps: "coordinator" goes to every coordinator, "crew" to every session.
-export type Memory = { name: string; text: string; updated: number; by: string };
+// A memory the hub keeps: "coordinator" goes to every coordinator, "crew" to every session, of its
+// project ('' = shared by all).
+export type Memory = { name: string; text: string; updated: number; by: string; project?: string };
 
 export const MODES = ['auto', 'acceptEdits', 'plan', 'default', 'dontAsk', 'bypassPermissions'];
 
@@ -256,14 +298,20 @@ export type Snapshot = {
     memories?: Memory[];
     contextLimit?: number;
     coordinatorTodos?: Todo[];
+    projects?: { row: ProjectRow; todos: Todo[] }[];
     questions?: Question[];
     prsSyncedAt?: number;
     prsSyncNote?: string;
+    prSyncs?: PrSync[];
     hub?: HubInfo;
 };
 
+// A repository whose pull requests the hub follows, for which project, and when it last read them.
+export type PrSync = { repo: string; project: string; at: number; note: string };
+
 // The hub's PR ledger: one row per open PR with what is due.
 export type PrRow = {
+    repo?: string; // owner/name (missing: the hub's own repository)
     number: number;
     title: string;
     author: string;
@@ -402,6 +450,7 @@ export type CloudStart = {
     session: string;
     agent: string;
     error: string;
+    project?: string;
 };
 
 /** A cloud session crew started, as a session in the list (its chat comes from the hub's "session"
@@ -411,7 +460,7 @@ export function cloudAsSession(c: CloudStart): Session {
     return {
         id: c.id, runner: c.runner, os: 'cloud', dir: c.repo, by: c.by, title: c.title, mode: '', model: c.model, profile: c.profile,
         agent: c.agent, status, claudeId: c.session, cost: 0, turns: 0, steps: 0, exit: c.status === 'left' ? 'Left the crew' : c.error,
-        created: c.at, updated: c.updated, lines: [], nextLine: 1, role: 'cloud',
+        created: c.at, updated: c.updated, lines: [], nextLine: 1, role: 'cloud', project: c.project,
     } as Session;
 }
 

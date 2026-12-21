@@ -1,0 +1,325 @@
+import { emptyState, Store, Session, OPERATOR, ProfileInfo, repoKey, dirKey } from "../src/store";
+import { runnerJoin, takeCommands, spawnSession, say, handoff, setMemory, getMemory, readMemory, moveMemory, systemFor, coordinatorOf, setupOf, spawnCloud, cloudStarted, report, whoList } from "../src/fleet";
+import { addProject, setProject, removeProject, moveTo, makeCoordinator, projectRows } from "../src/projects";
+import { ask, answer, askRelay } from "../src/questions";
+import { keepCoordinator, coordinatorDownFor } from "../src/keeper";
+
+// What `f` is refused with ("" = it wasn't).
+function refused(f: () => void throws Error): string {
+  try {
+    f();
+  } catch (e) {
+    return e.message;
+  }
+  return "";
+}
+
+// The messages `name` hears, oldest first.
+function hears(st: Store, name: string): string {
+  return st.eventsFor(name, 0).filter((e) => e.kind === "msg" && e.from !== "crew").map((e) => e.text).join("|");
+}
+
+function start(st: Store, project: string, dir: string, role: string, now: i64): Session {
+  const s = spawnSession(st, OPERATOR, "pc", null, dir, "work", "", "", "", now, "", true, role, [], "", role !== "", "", project);
+  st.join(s.agent, "pc", "win32", role !== "" ? ["maintainer", "github"] : [], dir, now);
+  return s;
+}
+
+// Velt and Elmhood on one PC, each with a coordinator (s1, s3) and a worker (s2, s4).
+function two(between: string = "coordinators"): Store {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "pc", "win32", ["C:/Dev"], true, [], 0);
+  addProject(st, OPERATOR, "velt", "Velt", "velt-lang/velt", ["C:\\Dev\\velt"], "", 1);
+  addProject(st, OPERATOR, "elmhood", "Elmhood", "https://github.com/elmhood/app.git", ["C:\\Dev\\elmhood"], between, 1);
+  start(st, "velt", "C:\\Dev\\velt", "coordinator", 2);
+  start(st, "velt", "C:\\Dev\\velt", "", 2);
+  start(st, "elmhood", "C:\\Dev\\elmhood", "coordinator", 2);
+  start(st, "elmhood", "C:\\Dev\\elmhood", "", 2);
+  return st;
+}
+
+// Without projects nothing is scoped: what every hub did until now.
+export function test_no_projects_is_one_crew() {
+  const st = new Store(emptyState());
+  st.join("a", "h", "linux", [], "/x", 1);
+  st.join("b", "h2", "linux", [], "/y", 1);
+  assertEq(st.projectOf("a"), "");
+  st.send("a", "all", "hello", 2);
+  assertEq(hears(st, "b"), "hello");
+  const t = st.post("a", "t", "", null, null, [], 3);
+  assert(t.project == null);
+  assertEq(st.claim("b", 0, 4).id, t.id);
+  assert(st.s.events.every((e) => e.project == null));
+  assert(refused(() => { st.post("a", "t", "", null, null, [], 3, "", "velt"); }).includes("none yet"));
+}
+
+export function test_repositories_and_folders_compare() {
+  assertEq(repoKey("https://github.com/Velt-Lang/velt.git"), "velt-lang/velt");
+  assertEq(repoKey("velt"), "");
+  assertEq(dirKey("C:\\Dev\\Velt\\"), "c:/dev/velt");
+  const st = two();
+  assertEq(st.projectForDir("c:/dev/velt/src"), "velt");
+  // Not a folder that only starts with the same letters.
+  assertEq(st.projectForDir("C:\\Dev\\velt-old"), "");
+  // A cloud checkout is told by its repository's name.
+  assertEq(st.projectForDir("/home/user/velt", true), "velt");
+  assertEq(st.projectForDir("/home/user/velt"), "");
+}
+
+// The complaint this is for: a message in one project is never heard in the other.
+export function test_messages_stay_in_their_project() {
+  const st = two();
+  st.send("pc-s2", "all", "velt news", 10);
+  st.send("pc-s2", "coordinator", "velt question", 11);
+  // The only other maintainer is Elmhood's: nobody to send this to.
+  assert(refused(() => { st.send("pc-s1", "tag:maintainer", "velt maintainers", 12); }).includes("nobody in tag:maintainer in Velt"));
+  assertEq(hears(st, "pc-s1"), "velt news|velt question");
+  assertEq(hears(st, "pc-s3"), "");
+  assertEq(hears(st, "pc-s4"), "");
+  st.send("pc-s1", "machine:pc", "velt machine", 13);
+  assertEq(hears(st, "pc-s2"), "velt machine");
+  assertEq(hears(st, "pc-s4"), "");
+  // By name either: the answer says what does work.
+  const no = refused(() => { st.send("pc-s2", "pc-s4", "hi", 14); });
+  assert(no.includes("Elmhood") && no.includes("elmhood:coordinator"));
+  // The operator reaches one, a project, or everyone.
+  st.send(OPERATOR, "elmhood:all", "elmhood only", 15);
+  st.send(OPERATOR, "velt:coordinator", "to velt's lead", 16);
+  assertEq(hears(st, "pc-s4"), "elmhood only");
+  assert(hears(st, "pc-s1").endsWith("to velt's lead"));
+  assert(!hears(st, "pc-s3").includes("velt"));
+  assert(refused(() => { st.send(OPERATOR, "coordinator", "which?", 17); }).includes("velt:coordinator"));
+  st.send(OPERATOR, "all", "machines restart", 18);
+  assert(hears(st, "pc-s2").endsWith("machines restart") && hears(st, "pc-s4").endsWith("machines restart"));
+}
+
+export function test_coordinators_write_to_each_other() {
+  const st = two();
+  assert(st.send("pc-s1", "elmhood:coordinator", "free the builder?", 10) == null);
+  assertEq(hears(st, "pc-s3"), "[from the Velt project] free the builder?");
+  assertEq(hears(st, "pc-s4"), "");
+  // A worker doesn't; and only a coordinator is written to.
+  assert(refused(() => { st.send("pc-s2", "elmhood:coordinator", "hi", 11); }).includes("coordinator writes to other projects"));
+  assert(refused(() => { st.send("pc-s1", "elmhood:all", "hi", 12); }).includes("only Elmhood's coordinator"));
+  assert(refused(() => { st.send("pc-s1", "nope:coordinator", "hi", 13); }).includes("no project nope"));
+}
+
+export function test_between_none_and_ask() {
+  const none = two("none");
+  assert(refused(() => { none.send("pc-s1", "elmhood:coordinator", "hi", 10); }).includes("no messages between projects"));
+  // Either side's rule holds.
+  assert(refused(() => { none.send("pc-s3", "velt:coordinator", "hi", 10); }).includes("no messages between projects"));
+
+  const st = two("ask");
+  const held = st.send("pc-s1", "elmhood:coordinator", "free the builder?", 10);
+  assert(held != null);
+  assertEq(hears(st, "pc-s3"), "");
+  if (held != null) {
+    const q = askRelay(st, held, 11);
+    // Neither coordinator may allow it.
+    assert(refused(() => { answer(st, "pc-s1", q.id, 1, "", 12); }) !== "");
+    assert(refused(() => { answer(st, "pc-s3", q.id, 1, "", 12); }) !== "");
+    answer(st, OPERATOR, q.id, 1, "", 13);
+    assertEq(hears(st, "pc-s3"), "[from the Velt project] free the builder?");
+    const again = askRelay(st, held, 14);
+    answer(st, OPERATOR, again.id, 2, "", 15);
+    assertEq(hears(st, "pc-s3"), "[from the Velt project] free the builder?");
+  }
+}
+
+export function test_tasks_stay_in_their_project() {
+  const st = two();
+  const t = st.post("pc-s1", "fix it", "", null, null, [], 10);
+  assertEq(t.project ?? "", "velt");
+  assertEq(st.eventsFor("pc-s4", 0).filter((e) => e.kind === "task.new").length, 0);
+  assertEq(st.eventsFor("pc-s2", 0).filter((e) => e.kind === "task.new").length, 1);
+  assert(refused(() => { st.claim("pc-s4", t.id, 11); }).includes("Velt"));
+  assert(refused(() => { st.claim("pc-s4", 0, 11); }) !== "");
+  assert(refused(() => { st.note("pc-s4", t.id, "hi", 11); }).includes("Velt"));
+  // Elmhood's coordinator is over Elmhood's tasks only.
+  assert(refused(() => { st.finish("pc-s3", t.id, "cancelled", "", 11); }).includes("can cancel"));
+  assert(refused(() => { st.assign(OPERATOR, t.id, "pc-s4", 11); }).includes("stays in its project"));
+  st.claim("pc-s2", t.id, 12);
+  st.note("pc-s2", t.id, "halfway", 13);
+  assertEq(st.eventsFor("pc-s3", 0).filter((e) => e.task === t.id).length, 0);
+  // The operator has to say whose, unless the receiver tells.
+  assert(refused(() => { st.post(OPERATOR, "x", "", null, null, [], 14); }).includes("which project"));
+  assertEq(st.post(OPERATOR, "x", "", "pc-s4", null, [], 15).project ?? "", "elmhood");
+  assertEq(st.post(OPERATOR, "x", "", "coordinator", null, [], 16, "", "elmhood").project ?? "", "elmhood");
+  assertEq(st.eventsFor("pc-s1", 0).filter((e) => e.kind === "task.new").length, 0);
+}
+
+export function test_sessions_are_controlled_in_their_project() {
+  const st = two();
+  say(st, "pc-s1", "s2", "carry on", 10);
+  assert(refused(() => { say(st, "pc-s3", "s2", "stop that", 11); }).includes("works in Velt"));
+  // Each project has its own coordinator, and one at most.
+  assertEq(coordinatorOf(st, "velt")?.id ?? "", "s1");
+  assertEq(coordinatorOf(st, "elmhood")?.id ?? "", "s3");
+  assert(refused(() => { start(st, "velt", "", "coordinator", 12); }).includes("coordinator of Velt"));
+  // A successor stays in the project, as its coordinator.
+  runnerJoin(st, "pc", "pc", "win32", ["C:/Dev"], true, ["s1", "s2", "s3", "s4"], 13, [], [{ name: "work", note: "", account: "", loggedIn: true, limitedUntil: 0, limit: "" }]);
+  const h = handoff(st, "pc-s3", "notes", null, null, "", "", "", "", false, 13);
+  assertEq(h.successor.project ?? "", "elmhood");
+  assertEq(h.successor.role ?? "", "coordinator");
+  assertEq(coordinatorOf(st, "velt")?.id ?? "", "s1");
+  assertEq(st.eventsFor("pc-s1", 0).filter((e) => e.kind === "handoff").length, 0);
+}
+
+export function test_questions_go_to_the_own_coordinator() {
+  const st = two();
+  const q = ask(st, "pc-s4", "which colour?", [{ label: "red", description: "" }, { label: "blue", description: "" }], 1, 0, 10);
+  assertEq(q.to ?? "", "pc-s3");
+  assertEq(st.eventsFor("pc-s1", 0).filter((e) => e.kind === "question").length, 0);
+  assert(refused(() => { answer(st, "pc-s1", q.id, 1, "", 11); }).includes("Elmhood"));
+  answer(st, "pc-s3", q.id, 2, "", 12);
+  assertEq(q.answer, "blue");
+}
+
+export function test_each_project_has_its_own_memories() {
+  const st = two();
+  setMemory(st, OPERATOR, "owner", "Andy decides.", false, 10);
+  setMemory(st, "pc-s1", "crew", "Build with velt build.", false, 11);
+  setMemory(st, "pc-s3", "crew", "Deploy with npm run ship.", false, 12);
+  setMemory(st, "pc-s1", "coordinator", "Trains at noon.", false, 13);
+  assertEq(readMemory(st, "pc-s2", "crew")?.text ?? "", "Build with velt build.");
+  assertEq(readMemory(st, "pc-s4", "crew")?.text ?? "", "Deploy with npm run ship.");
+  assertEq(readMemory(st, "pc-s4", "owner")?.text ?? "", "Andy decides.");
+  assert(readMemory(st, "pc-s3", "coordinator") == null);
+  // Reading another's is asked for by name; writing it, or the shared one, isn't a session's.
+  assertEq(readMemory(st, "pc-s4", "velt/crew")?.text ?? "", "Build with velt build.");
+  assert(refused(() => { setMemory(st, "pc-s4", "velt/crew", "x", false, 14); }).includes("Velt"));
+  assert(refused(() => { setMemory(st, "pc-s4", "owner", "x", false, 14); }).includes("shared"));
+  assert(refused(() => { readMemory(st, "", "crew"); }).includes("velt/crew"));
+  // What a session is started with.
+  const v = systemFor(st, "coordinator", "velt");
+  assert(v.includes("Build with velt build.") && v.includes("Trains at noon.") && v.includes("Andy decides.") && v.includes("velt/crew"));
+  assert(!v.includes("npm run ship"));
+  const e = systemFor(st, "", "elmhood");
+  assert(e.includes("npm run ship") && e.includes("Andy decides.") && !e.includes("velt build"));
+  // A cloud session gets its project and that project's memory in its brief, since it has no
+  // system prompt from crew; the owner's comes once, in the brief's own part.
+  const info: ProfileInfo[] = [{ name: "claude2", note: "", account: "", loggedIn: true, limitedUntil: 0, limit: "" }];
+  runnerJoin(st, "pc", "pc", "win32", ["C:/Dev"], true, [], 14, ["claude2"], info);
+  takeCommands(st, "pc");
+  spawnCloud(st, "pc-s3", "fix the map", 0, "", "claude2", "https://github.com/elmhood/app", 14, null, "elmhood");
+  const brief = takeCommands(st, "pc").find((c) => c.kind === "cloud")?.text ?? "";
+  assert(brief.includes("## crew project: Elmhood") && brief.includes("## crew memory: elmhood/crew") && brief.includes("Deploy with npm run ship."));
+  assert(brief.includes("fix the map") && brief.includes("Andy decides.") && !brief.includes("## crew memory: owner"));
+  assert(!brief.includes("velt build") && !brief.includes("Trains at noon."));
+  // Removing one leaves the other's.
+  setMemory(st, "pc-s1", "crew", "", false, 15);
+  assert(getMemory(st, "crew", "velt") == null);
+  assert(getMemory(st, "crew", "elmhood") != null);
+}
+
+// The hub as it runs today: one coordinator setup, memories, tasks and sessions of both projects.
+// The first project takes it all; the second takes what works in its folders; the rest is moved.
+export function test_moving_a_running_hub_over() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "pc", "win32", ["C:/Dev"], true, [], 0);
+  start(st, "", "C:\\Dev\\velt", "coordinator", 1); // s1
+  start(st, "", "C:\\Dev", "", 1); // s2: leads Elmhood, without the role
+  const kid = spawnSession(st, "pc-s2", "pc", null, "C:\\Dev", "work", "", "", "", 1, "", true); // s3
+  st.join(kid.agent, "pc", "win32", [], "C:\\Dev", 1);
+  start(st, "", "C:\\Dev\\elmhood", "", 1); // s4
+  st.join("mine", "mac", "darwin", ["trusted"], "/Users/a/dev/velt", 1);
+  st.join("other", "mac", "darwin", ["trusted"], "/Users/a/dev/sigx", 1);
+  setMemory(st, "pc-s1", "crew", "Velt's rules.", false, 1);
+  setMemory(st, "pc-s1", "elmhood", "Elmhood's rules.", false, 1);
+  setMemory(st, "pc-s1", "owner", "Andy.", false, 1);
+  const t = st.post("pc-s2", "elmhood task", "", null, null, [], 1);
+  st.send("pc-s4", "coordinator", "not read yet", 2);
+
+  const a = addProject(st, OPERATOR, "velt", "Velt", "velt-lang/velt", ["C:\\Dev\\velt", "/Users/a/dev/velt"], "", 10);
+  assertEq(a.memories.join(","), "crew,elmhood");
+  assertEq(a.left.length, 1);
+  assert(a.left[0].startsWith("other"));
+  assertEq(st.projectOf("mine"), "velt");
+  assertEq(st.projectOf("pc-s2"), "velt");
+  assertEq(getMemory(st, "owner")?.text ?? "", "Andy.");
+  // Unread messages, the setup and Keep it running are the project's.
+  assertEq(hears(st, "pc-s1"), "not read yet");
+  assertEq(setupOf(st, "velt")?.keep ?? false, true);
+  assert(st.s.coordinator == null);
+
+  const b = addProject(st, "mine", "elmhood", "Elmhood", "elmhood/app", ["C:\\Dev\\elmhood"], "", 11);
+  assertEq(b.moved.join(","), "pc-s4");
+  // s2 works above both folders: moved by hand, with what it started and its task.
+  const m = moveTo(st, "mine", "s2", "elmhood", 12);
+  assertEq(m.moved.join(","), "pc-s2,pc-s3");
+  assertEq(t.project ?? "", "elmhood");
+  assert(st.eventsFor("pc-s2", 0).some((e) => e.from === "crew" && e.text.includes("Elmhood project now")));
+  moveMemory(st, "mine", "velt/elmhood", "elmhood/crew", 13);
+  assertEq(getMemory(st, "crew", "elmhood")?.text ?? "", "Elmhood's rules.");
+  assertEq(getMemory(st, "crew", "velt")?.text ?? "", "Velt's rules.");
+  makeCoordinator(st, "mine", "s2", 14);
+  assertEq(st.lead("elmhood"), "pc-s2");
+  assertEq(st.lead("velt"), "pc-s1");
+  assert(setupOf(st, "elmhood") != null);
+  st.send("pc-s4", "coordinator", "now to elmhood", 15);
+  assert(hears(st, "pc-s2").endsWith("now to elmhood"));
+  assert(!hears(st, "pc-s1").includes("now to elmhood"));
+  // Whoever is in none hears only what is said to everyone, until it picks one.
+  st.send("pc-s1", "all", "velt train", 16);
+  assertEq(hears(st, "other"), "");
+  moveTo(st, "other", "other", "velt", 17);
+  st.send("pc-s1", "all", "next train", 18);
+  assert(hears(st, "other").includes("next train"));
+  assertEq(projectRows(st).map((p) => `${p.id}:${p.sessions}`).join(" "), "velt:1 elmhood:3");
+}
+
+// A folder above both projects never brings another project's coordinator along.
+export function test_a_new_project_leaves_the_coordinator() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "pc", "win32", ["C:/Dev"], true, [], 0);
+  start(st, "", "C:\\Dev\\velt", "coordinator", 1);
+  addProject(st, OPERATOR, "velt", "", "", [], "", 2);
+  const b = addProject(st, OPERATOR, "elmhood", "", "", ["C:\\Dev"], "", 3);
+  assertEq(b.left.join(","), "pc-s1");
+  assertEq(st.lead("velt"), "pc-s1");
+}
+
+export function test_who_may_change_projects() {
+  const st = two();
+  assert(refused(() => { addProject(st, "pc-s1", "x", "", "", [], "", 10); }).includes("only the operator"));
+  assert(refused(() => { moveTo(st, "pc-s4", "s4", "velt", 10); }).includes("only the operator"));
+  for (const bad of ["", "Velt", "a b", "all", "shared", "-x", "tag"]) {
+    assert(refused(() => { addProject(st, OPERATOR, bad, "", "", [], "", 10); }).includes("short word"));
+  }
+  assert(refused(() => { addProject(st, OPERATOR, "velt", "", "", [], "", 10); }).includes("already"));
+  assert(refused(() => { addProject(st, OPERATOR, "v2", "", "VELT-LANG/velt", [], "", 10); }).includes("Velt's already"));
+  assert(refused(() => { removeProject(st, OPERATOR, "velt"); }).includes("move them first"));
+  const p = setProject(st, OPERATOR, "velt", "Velt lang", null, ["/x"], ["C:\\Dev\\velt"], "ask");
+  assertEq(`${p.name} ${p.repo} ${p.dirs.join(",")} ${p.between}`, "Velt lang velt-lang/velt /x ask");
+  addProject(st, OPERATOR, "empty", "", "", [], "", 11);
+  removeProject(st, OPERATOR, "empty");
+  assert(st.project("empty") == null);
+}
+
+// It leaves and comes back by its name, from a folder that says nothing: the same project.
+export function test_an_agent_keeps_its_project() {
+  const st = two();
+  st.join("cli", "mac", "darwin", ["trusted"], "C:\\Dev\\elmhood", 10);
+  assertEq(st.projectOf("cli"), "elmhood");
+  st.leave("cli", 11);
+  st.join("cli", "mac", "darwin", ["trusted"], "/tmp", 12);
+  assertEq(st.projectOf("cli"), "elmhood");
+  assertEq(whoList(st).find((a) => a.name === "cli")?.project ?? "", "elmhood");
+}
+
+export function test_keeper_per_project() {
+  const st = two();
+  report(st, "pc", "s3", [], "working", "c3", -1.0, "", "", 10);
+  report(st, "pc", "s3", [], "failed", "", -1.0, "boom", "", 1000);
+  assertEq(coordinatorDownFor(st, 400000, "velt"), 0);
+  assert(coordinatorDownFor(st, 400000, "elmhood") > 0);
+  runnerJoin(st, "pc", "pc", "win32", ["C:/Dev"], true, ["s1", "s2", "s4"], 400000);
+  keepCoordinator(st, 400000);
+  const c = coordinatorOf(st, "elmhood");
+  assert(c != null);
+  assertEq(c?.project ?? "", "elmhood");
+  assertEq(coordinatorOf(st, "velt")?.id ?? "", "s1");
+  assertEq((st.project("velt")?.keeperTries ?? []).length, 0);
+  assertEq((st.project("elmhood")?.keeperTries ?? []).length, 1);
+}

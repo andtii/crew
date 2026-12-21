@@ -1,0 +1,536 @@
+// Projects: one hub for several repositories, each with its own sessions, tasks, messages,
+// memories and coordinator. The machines, the subscriptions and the owner's memory are shared.
+// The store keeps what belongs where and who hears what (store.velt); this is what changes it.
+//
+// The first project takes over everything the hub has, so nothing is ever without its memories
+// on the way; the next ones take over what works in their folders or repository, and
+// `crew project move` the rest.
+
+import { Store, Project, CrewError, Session, CoordinatorSetup, Share, Memory, repoKey, repoName, fleetWide } from "./store";
+import { ended, setupOf, saveSetup, coordinatorOf, getMemory, modes, stop } from "./fleet";
+import { plainModel } from "./models";
+
+export type ProjectRow = {
+  id: string;
+  name: string;
+  repo: string;
+  dirs: string[];
+  between: string;
+  coordinator: string; // its crew name, "" = none runs
+  setup: CoordinatorSetup | null; // how its last coordinator was started
+  sessions: i64; // running
+  working: i64;
+  members: i64; // agents joined, its sessions included
+  tasks: i64; // open or claimed
+  memories: i64;
+  color: string;
+  follow: string; // on | quiet | off
+  shares: Share[];
+  profiles: string[]; // [] = every subscription crew may use
+  model: string; // "" = the crew's default
+  mode: string;
+  cloudRepo: string;
+  archived: i64;
+};
+
+// What the settings page changes; what is missing stays as it is.
+export type ProjectPatch = {
+  name?: string;
+  repo?: string;
+  dirs?: string[]; // all of them
+  addDirs?: string[];
+  dropDirs?: string[];
+  between?: string;
+  color?: string;
+  follow?: string;
+  shares?: Share[]; // all of them
+  profiles?: string[]; // all of them
+  model?: string;
+  mode?: string;
+  cloudRepo?: string;
+  setup?: CoordinatorSetup; // how its coordinator starts next time
+};
+
+// What a change moved, and what it found no project for.
+export type Moved = { project: string; moved: string[]; left: string[]; memories: string[] };
+
+// A short word of lowercase letters, digits and -, that doesn't already mean something where a
+// project's id can stand.
+function validId(id: string): bool {
+  if (id === "" || id.length > 31 || id.startsWith("-") || ["all", "any", "none", "shared", "tag", "machine", "operator", "coordinator"].includes(id)) {
+    return false;
+  }
+  return id.split("").every((c) => "abcdefghijklmnopqrstuvwxyz0123456789-".includes(c));
+}
+
+export function projectRows(st: Store): ProjectRow[] {
+  return st.projects().map((p) => {
+    const live = st.sessions.filter((x) => (x.project ?? "") === p.id && !ended(x));
+    return {
+      id: p.id, name: p.name, repo: p.repo, dirs: p.dirs, between: p.between, coordinator: st.lead(p.id), setup: p.coordinator ?? null,
+      sessions: live.length as i64, working: live.filter((x) => x.status === "working").length as i64,
+      members: st.s.agents.filter((a) => st.projectOf(a.name) === p.id).length as i64,
+      tasks: st.s.tasks.filter((t) => (t.project ?? "") === p.id && (t.status === "open" || t.status === "claimed")).length as i64,
+      memories: (st.s.memories ?? []).filter((m) => (m.project ?? "") === p.id).length as i64,
+      color: p.color ?? "", follow: (p.follow ?? "") !== "" ? (p.follow ?? "") : "on", shares: p.shares ?? [], profiles: p.profiles ?? [],
+      model: p.model ?? "", mode: p.mode ?? "", cloudRepo: p.cloudRepo ?? "", archived: p.archived ?? 0,
+    };
+  });
+}
+
+function mustManage(st: Store, who: string): void {
+  if (!st.manages(who)) {
+    throw new CrewError(403, "only the operator, or your own session on one of your machines, changes projects");
+  }
+}
+
+export function needProject(st: Store, id: string): Project {
+  const p = st.project(id);
+  if (p == null) {
+    throw new CrewError(404, `no project ${id}${st.hasProjects() ? ` (${st.projectIds()})` : ": this hub has none yet (crew project add <id>)"}`);
+  }
+  return p;
+}
+
+function checkRule(between: string): string {
+  if (!["coordinators", "ask", "none"].includes(between)) {
+    throw new CrewError(400, `--between is coordinators (they may write to each other), ask (you allow each message) or none (got '${between}')`);
+  }
+  return between.clone();
+}
+
+function checkRepo(st: Store, repo: string, own: string): string {
+  if (repo === "") {
+    return "";
+  }
+  const key = repoKey(repo);
+  if (key === "") {
+    throw new CrewError(400, `--repo is owner/name or the repository's URL (got '${repo}')`);
+  }
+  const other = st.projects().find((p) => p.id !== own && repoKey(p.repo) === key);
+  if (other != null) {
+    throw new CrewError(409, `${key} is ${other.name}'s already`);
+  }
+  return repoName(repo);
+}
+
+// The colours projects get on the dashboard, in turn: the first one nobody has.
+function palette(): string[] {
+  return ["#B9A2FF", "#5CCFC0", "#F29BC1", "#F2B36B", "#8FC7FF", "#C5DB74", "#FF9F87", "#D6A8E8"];
+}
+
+function nextColor(st: Store): string {
+  const used = st.projects().map((p) => p.color ?? "");
+  const all = palette();
+  return (all.find((c) => !used.includes(c)) ?? all[st.projects().length % all.length]).clone();
+}
+
+// The id of a project that can be made, or why not.
+export function checkNew(st: Store, who: string, id: string, repo: string): string {
+  // The first one is made before anyone has a project: a person's own session may, as later.
+  mustManage(st, who);
+  const key = id.trim();
+  if (!validId(key)) {
+    throw new CrewError(400, `a project's id is a short word of lowercase letters, digits and - (got '${id}')`);
+  }
+  if (st.project(key) != null) {
+    throw new CrewError(409, `there is a project ${key} already (crew project set ${key} ... changes it)`);
+  }
+  checkRepo(st, repo, key);
+  return key;
+}
+
+export function addProject(st: Store, who: string, id: string, name: string, repo: string, dirs: string[], between: string, now: i64): Moved {
+  const key = checkNew(st, who, id, repo);
+  const first = !st.hasProjects();
+  const p: Project = {
+    id: key.clone(), name: name.trim() !== "" ? name.trim() : key.clone(), repo: checkRepo(st, repo, key),
+    dirs: dirs.map((d) => d.trim()).filter((d) => d !== ""), between: checkRule(between !== "" ? between : "coordinators"), created: now, color: nextColor(st),
+  };
+  const all = st.s.projects ?? [];
+  all.push(p);
+  st.s.projects = all;
+  return first ? adopt(st, key, now) : takeOver(st, key, who, now);
+}
+
+// The first project: everything the hub has is its, as it was when the hub knew only one. A
+// person's own session stays out when it works in a folder the project doesn't own.
+function adopt(st: Store, id: string, now: i64): Moved {
+  const out: Moved = { project: id.clone(), moved: [], left: [], memories: [] };
+  const p = needProject(st, id);
+  for (const x of st.sessions) {
+    x.project = id.clone();
+    if (!ended(x)) {
+      out.moved.push(x.agent.clone());
+    }
+  }
+  for (const c of st.s.cloudStarts ?? []) {
+    c.project = id.clone();
+  }
+  for (const a of st.s.agents) {
+    if (st.projectOf(a.name) === id) {
+      a.project = id.clone();
+      if (!out.moved.includes(a.name)) {
+        out.moved.push(a.name.clone());
+      }
+      continue;
+    }
+    const own = !a.tags.includes("cloud");
+    const fits = st.projectForDir(a.dir, !own);
+    if (fits === id || !own || p.dirs.length === 0 || a.dir === "") {
+      a.project = id.clone();
+      out.moved.push(a.name.clone());
+    } else {
+      out.left.push(`${a.name} (${a.dir})`);
+    }
+  }
+  for (const t of st.s.tasks) {
+    t.project = id.clone();
+  }
+  for (const q of st.s.questions ?? []) {
+    q.project = id.clone();
+  }
+  for (const m of st.s.memories ?? []) {
+    if (m.name !== "owner") {
+      m.project = id.clone();
+      out.memories.push(m.name.clone());
+    }
+  }
+  // What was said and not read yet still arrives.
+  for (const e of st.s.events) {
+    if (!fleetWide(e)) {
+      e.project = id.clone();
+    }
+  }
+  const setup = st.s.coordinator;
+  if (setup != null) {
+    p.coordinator = setup;
+    p.keeperTries = st.s.keeperTries ?? [];
+    st.s.coordinator = undefined;
+    st.s.keeperTries = [];
+  }
+  return out;
+}
+
+// A later project: what works in its folders or its repository moves to it, with the sessions it
+// started. Never another project's coordinator: with a folder above both (C:\Dev) it would take
+// that whole project along; `crew project move` does it when it is meant.
+function takeOver(st: Store, id: string, who: string, now: i64): Moved {
+  const out: Moved = { project: id.clone(), moved: [], left: [], memories: [] };
+  const names: string[] = [];
+  for (const x of st.sessions) {
+    if ((x.project ?? "") !== id && st.projectForDir(x.dir) === id) {
+      names.push(x.agent.clone());
+    }
+  }
+  for (const c of st.s.cloudStarts ?? []) {
+    if ((c.project ?? "") !== id && st.projectForRepo(c.repo) === id) {
+      names.push((c.agent !== "" ? c.agent : c.id).clone());
+    }
+  }
+  for (const a of st.s.agents) {
+    if (!names.includes(a.name) && !st.sessions.some((x) => x.agent === a.name) && st.projectOf(a.name) !== id && st.projectForDir(a.dir, a.tags.includes("cloud")) === id) {
+      names.push(a.name.clone());
+    }
+  }
+  for (const n of names) {
+    if (st.isLead(n)) {
+      if (!out.left.includes(n)) {
+        out.left.push(n.clone());
+      }
+      continue;
+    }
+    for (const m of moveOne(st, n, id, now, true)) {
+      if (!out.moved.includes(m)) {
+        out.moved.push(m);
+      }
+    }
+  }
+  return out;
+}
+
+export function setProject(st: Store, who: string, id: string, name: string, repo: string | null, addDirs: string[], dropDirs: string[], between: string): Project {
+  mustManage(st, who);
+  const patch: ProjectPatch = { name, addDirs, dropDirs };
+  if (repo != null) {
+    patch.repo = repo;
+  }
+  if (between !== "") {
+    patch.between = between;
+  }
+  return patchProject(st, who, id, patch);
+}
+
+// Everything is checked before anything changes: a settings page saves all of it or nothing.
+export function patchProject(st: Store, who: string, id: string, x: ProjectPatch): Project {
+  mustManage(st, who);
+  const p = needProject(st, id);
+  const repo = x.repo != null ? checkRepo(st, x.repo ?? "", p.id) : p.repo;
+  const between = x.between != null ? checkRule(x.between ?? "") : p.between;
+  const follow = x.follow ?? "";
+  if (follow !== "" && !["on", "quiet", "off"].includes(follow)) {
+    throw new CrewError(400, `--prs is on (its coordinator is reminded), quiet (listed only) or off (got '${follow}')`);
+  }
+  const model = x.model ?? "";
+  if (model !== "" && !plainModel(model)) {
+    throw new CrewError(400, `not a model name: ${model} (fable, opus, sonnet, haiku or a full id)`);
+  }
+  const mode = x.mode ?? "";
+  if (mode !== "" && !modes().includes(mode)) {
+    throw new CrewError(400, `unknown mode ${mode} (${modes().join(", ")})`);
+  }
+  const color = (x.color ?? "").trim();
+  if (color !== "" && !(color.length === 7 && color.startsWith("#") && color.slice(1).split("").every((c) => "0123456789abcdefABCDEF".includes(c)))) {
+    throw new CrewError(400, `a colour is #rrggbb (got '${color}')`);
+  }
+  for (const s of x.shares ?? []) {
+    if (s.runner.trim() === "" || s.max < 0 || s.max > 200) {
+      throw new CrewError(400, `a share is <machine>=<sessions>, 0 to 200 (got '${s.runner}=${s.max}')`);
+    }
+  }
+  if ((x.name ?? "").trim() !== "") {
+    p.name = (x.name ?? "").trim();
+  }
+  p.repo = repo;
+  p.between = between;
+  const dirs = (x.dirs ?? p.dirs).map((d) => d.trim()).filter((d) => d !== "" && !(x.dropDirs ?? []).includes(d));
+  for (const d of x.addDirs ?? []) {
+    if (d.trim() !== "") {
+      dirs.push(d.trim());
+    }
+  }
+  p.dirs = dirs.filter((d, i) => dirs.indexOf(d) === i);
+  if (follow !== "") {
+    p.follow = follow.clone();
+  }
+  if (color !== "") {
+    p.color = color;
+  }
+  if (x.shares != null) {
+    p.shares = (x.shares ?? []).filter((s) => s.max > 0).map((s) => ({ runner: s.runner.trim(), max: s.max }));
+  }
+  if (x.profiles != null) {
+    p.profiles = (x.profiles ?? []).map((n) => n.trim()).filter((n) => n !== "");
+  }
+  if (x.model != null) {
+    p.model = model.clone();
+  }
+  if (x.mode != null) {
+    p.mode = mode.clone();
+  }
+  if (x.cloudRepo != null) {
+    p.cloudRepo = (x.cloudRepo ?? "").trim();
+  }
+  if (x.setup != null) {
+    p.coordinator = x.setup;
+  }
+  return p;
+}
+
+// Archiving stops the project's coordinator (it isn't brought back) and takes the project off the
+// sidebar; nothing starts in it and its pull requests aren't followed. Its memories, tasks and
+// history stay, and `on` false brings it back as it was. What else still runs there runs on.
+export function archiveProject(st: Store, who: string, id: string, on: bool, now: i64): Project {
+  mustManage(st, who);
+  const p = needProject(st, id);
+  if (!on) {
+    p.archived = 0;
+    return p;
+  }
+  if ((p.archived ?? 0) > 0) {
+    return p;
+  }
+  const c = coordinatorOf(st, p.id);
+  if (c != null) {
+    stop(st, "operator", c.id, now);
+  }
+  if (p.coordinator != null) {
+    p.coordinator.keep = false;
+  }
+  p.archived = now;
+  return p;
+}
+
+// Copies a memory into another project ("" = shared), under the same name.
+export function copyMemory(st: Store, who: string, name: string, from: string, to: string, now: i64): Memory {
+  mustManage(st, who);
+  const m = getMemory(st, name, from);
+  if (m == null) {
+    throw new CrewError(404, `no memory ${from !== "" ? `${from}/` : ""}${name} (crew memories --in all lists them)`);
+  }
+  if (name === "owner" || to === "") {
+    throw new CrewError(400, `${name} can't be copied there: the owner memory is every project's already`);
+  }
+  const p = needProject(st, to);
+  if (getMemory(st, name, p.id) != null) {
+    throw new CrewError(409, `${p.name} has a memory ${name} already: put them together by hand`);
+  }
+  const copy: Memory = { name: m.name.clone(), text: m.text.clone(), updated: now, by: who.clone(), project: p.id.clone() };
+  const all = st.s.memories ?? [];
+  all.push(copy);
+  st.s.memories = all;
+  return copy;
+}
+
+// A new project that starts with another's rules: the memories its sessions read at the start
+// ("crew", and the coordinator's), to edit down.
+export function copyStart(st: Store, who: string, from: string, to: string, now: i64): string[] {
+  const src = needProject(st, from);
+  const out: string[] = [];
+  for (const n of ["crew", "coordinator"]) {
+    if (getMemory(st, n, src.id) != null && getMemory(st, n, to) == null) {
+      copyMemory(st, who, n, src.id, to, now);
+      out.push(n.clone());
+    }
+  }
+  return out;
+}
+
+// Only an empty one: nothing that still runs, waits or is written down goes with it.
+export function removeProject(st: Store, who: string, id: string): void {
+  mustManage(st, who);
+  const p = needProject(st, id);
+  const row = projectRows(st).find((x) => x.id === p.id);
+  if (row != null && (row.members > 0 || row.sessions > 0 || row.tasks > 0 || row.memories > 0)) {
+    throw new CrewError(409, `${p.name} still has ${row.members} member(s), ${row.tasks} open task(s) and ${row.memories} memories: move them first (crew project move, crew memory move)`);
+  }
+  st.s.projects = st.projects().filter((x) => x.id !== id);
+}
+
+// The crew name behind a session id (s12), a cloud start (c3) or a name.
+function nameOf(st: Store, what: string): string {
+  const s = st.sessions.find((x) => x.id === what || x.agent === what);
+  if (s != null) {
+    return s.agent.clone();
+  }
+  const c = (st.s.cloudStarts ?? []).find((x) => x.id === what || (x.agent !== "" && x.agent === what));
+  if (c != null) {
+    return (c.agent !== "" ? c.agent : c.id).clone();
+  }
+  if (st.agent(what) == null) {
+    throw new CrewError(404, `no session or agent ${what} (crew who --in all, crew sessions --in all)`);
+  }
+  return what.clone();
+}
+
+// `name` and the sessions it started (and those they started) that are in the same project.
+// `byFolder`: not those that work in another project's folder.
+function family(st: Store, name: string, to: string, byFolder: bool): string[] {
+  const from = st.projectOf(name);
+  const out: string[] = [name.clone()];
+  for (let i = 0; i < out.length; i++) {
+    for (const x of st.sessions) {
+      const at = byFolder ? st.projectForDir(x.dir) : "";
+      if (x.by === out[i] && (x.project ?? "") === from && !out.includes(x.agent) && (at === "" || at === to)) {
+        out.push(x.agent.clone());
+      }
+    }
+    for (const c of st.s.cloudStarts ?? []) {
+      const n = c.agent !== "" ? c.agent : c.id;
+      if (c.by === out[i] && (c.project ?? "") === from && !out.includes(n)) {
+        out.push(n.clone());
+      }
+    }
+  }
+  return out;
+}
+
+// Moves one and its family, with the tasks they posted or hold. Returns the names that still run.
+export function moveOne(st: Store, name: string, to: string, now: i64, byFolder: bool = false): string[] {
+  const from = st.projectOf(name);
+  if (from === to) {
+    return [];
+  }
+  const names = family(st, name, to, byFolder);
+  const lead = st.lead(to);
+  if (lead !== "" && names.includes(st.lead(from))) {
+    throw new CrewError(409, `${st.lead(from)} coordinates ${st.projectName(from)} and ${lead} coordinates ${st.projectName(to)}: stop one or hand it over first`);
+  }
+  const moved: string[] = [];
+  for (const n of names) {
+    for (const x of st.sessions) {
+      if (x.agent === n) {
+        x.project = to.clone();
+        if (!ended(x) && !moved.includes(n)) {
+          moved.push(n.clone());
+        }
+      }
+    }
+    for (const c of st.s.cloudStarts ?? []) {
+      if (c.agent === n || c.id === n) {
+        c.project = to.clone();
+      }
+    }
+    const a = st.agent(n);
+    if (a != null) {
+      a.project = to.clone();
+      if (!moved.includes(n)) {
+        moved.push(n.clone());
+      }
+    }
+  }
+  for (const t of st.s.tasks) {
+    if ((t.project ?? "") === from && (names.includes(t.from) || (t.claimedBy != null && names.includes(t.claimedBy ?? "")))) {
+      t.project = to.clone();
+    }
+  }
+  // What it was told so far is the other project's: it hears so.
+  const p = st.project(to);
+  if (p != null) {
+    for (const n of moved) {
+      st.emit(now, "msg", "crew", n, 0, `you work in the ${p.name} project now${from !== "" ? `, no longer in ${st.projectName(from)}: its rules and memories are not yours any more` : ""}. Read crew memory ${p.id}/crew${st.lead(to) === n ? ` and ${p.id}/coordinator` : ""}; messages, tasks and "coordinator" are ${p.name}'s.`, to);
+    }
+  }
+  return moved;
+}
+
+// `crew project move <session|agent|c<n>> <project>`. An agent without a project may place itself.
+export function moveTo(st: Store, who: string, what: string, project: string, now: i64): Moved {
+  const p = needProject(st, project);
+  const name = nameOf(st, what);
+  if (!(name === who && st.projectOf(who) === "")) {
+    mustManage(st, who);
+  }
+  if (st.projectOf(name) === p.id) {
+    throw new CrewError(409, `${name} works in ${p.name} already`);
+  }
+  return { project: p.id.clone(), moved: moveOne(st, name, p.id, now), left: [], memories: [] };
+}
+
+// Makes a running session its project's coordinator (one that led without the role, because the
+// hub knew only one coordinator).
+export function makeCoordinator(st: Store, who: string, what: string, now: i64): Session {
+  const s = st.sessions.find((x) => x.id === what || x.agent === what);
+  if (s == null) {
+    throw new CrewError(404, `no session ${what} (crew sessions lists them)`);
+  }
+  const project = s.project ?? "";
+  if (!st.manages(who)) {
+    throw new CrewError(403, "only the operator, or your own session on one of your machines, names the coordinator");
+  }
+  if (ended(s)) {
+    throw new CrewError(409, `${s.id} is ${s.status}: resume it first (crew say ${s.id} ...)`);
+  }
+  const cur = coordinatorOf(st, project);
+  if (cur != null && cur.id !== s.id) {
+    throw new CrewError(409, `${cur.id} (${cur.agent}) is the coordinator${project !== "" ? ` of ${st.projectName(project)}` : ""}: stop it or hand it over first`);
+  }
+  s.role = "coordinator";
+  const tags = (s.tags ?? []).slice();
+  for (const t of ["maintainer", "github"]) {
+    if (!tags.includes(t)) {
+      tags.push(t);
+    }
+    const a = st.agent(s.agent);
+    if (a != null && !a.tags.includes(t)) {
+      a.tags.push(t);
+    }
+  }
+  s.tags = tags;
+  if (setupOf(st, project) == null) {
+    const prompt = `You are the coordinator${project !== "" ? ` of the ${st.projectName(project)} project` : ""}. Read crew memory coordinator, see what is in flight (crew sessions, crew tasks, crew prs), and carry on.`;
+    saveSetup(st, project, { runner: s.runner.clone(), dir: s.dir.clone(), profile: (s.profile ?? "").clone(), prompt, tags: tags.slice(), keep: false, model: s.model.clone() });
+  }
+  st.emit(now, "msg", "crew", s.agent, 0, `you are the coordinator${project !== "" ? ` of ${st.projectName(project)}` : ""} now: what is sent to "coordinator" reaches you. Read crew memory ${project !== "" ? `${project}/` : ""}coordinator.`, project);
+  return s;
+}

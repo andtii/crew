@@ -24,6 +24,18 @@ session from `CLAUDE_CODE_SESSION_ID` (`<host>-<first 4 of the id>`) and registe
 Keep `crew status "<what you're doing, with #PR / #issue numbers>"` current: the operator's
 dashboard links every `#n` to GitHub and shows its latest state next to your name.
 
+## Projects
+
+A hub may serve several projects (`crew project` lists them and says which is yours). Your
+messages, tasks, memories and "coordinator" are your project's alone: `crew memory crew` is its
+rules. Another project is reached only coordinator to coordinator
+(`crew send <project>:coordinator "..."`); as a worker, tell your own coordinator. In no project
+yet, nothing reaches you: `crew project use <id>` when the user's work belongs to one.
+
+A project may keep a share of each machine and allow only some subscriptions. A `crew spawn`
+refused for that is an answer, not a fault: use another machine, wait, or ask for one more on the
+question it opens. Shares, settings and projects are the user's to change.
+
 ## Worker
 
 - On `NEW TASK #n`: `crew show n`. If you can do it, `crew claim n`; if it isn't for you, ignore it

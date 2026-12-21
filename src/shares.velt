@@ -1,0 +1,148 @@
+// Shares: the machines belong to a person, not to a project, so how many sessions each machine
+// keeps for a project is what holds one from taking them all. Below its share a project starts
+// sessions while the machine has room; above it, it borrows what nobody else's share is waiting
+// for. When what is left is kept for others, a person can allow one session more ("Allow once").
+// Without any share for a machine nothing changes there: the room decides, as before.
+//
+// A project may always have its coordinator, and a successor takes its predecessor's place.
+
+import { Store, Project, Runner, Question } from "./store";
+
+const GRANT_MS: i64 = 86400000; // an allowed session not started within a day is off again
+const ASK_BACK_MS: i64 = 1800000;
+
+function over(status: string): bool {
+  return status === "exited" || status === "failed" || status === "lost";
+}
+
+export function shareOf(p: Project | null, runner: string): i64 {
+  return (p?.shares ?? []).find((x) => x.runner === runner)?.max ?? 0;
+}
+
+// The project's sessions running on a machine.
+export function runningFor(st: Store, project: string, runner: string): i64 {
+  let n: i64 = 0;
+  for (const x of st.sessions) {
+    if (x.runner === runner && (x.project ?? "") === project && !over(x.status)) {
+      n++;
+    }
+  }
+  return n;
+}
+
+// What a machine keeps for the other projects that they don't use now: [project, sessions].
+function keptForOthers(st: Store, project: string, runner: string): { name: string; n: i64 }[] {
+  const out: { name: string; n: i64 }[] = [];
+  for (const q of st.projects()) {
+    const left = shareOf(q, runner) - runningFor(st, q.id, runner);
+    if (q.id !== project && (q.archived ?? 0) === 0 && left > 0) {
+      out.push({ name: q.name, n: left });
+    }
+  }
+  return out;
+}
+
+function granted(p: Project | null, runner: string, now: i64): bool {
+  return (p?.grants ?? []).some((g) => g.runner === runner && now - g.at < GRANT_MS);
+}
+
+// Why `project` may not start one more session on `r` now ("" = it may). `room`: about how many
+// more fit there (-1 = not known: nothing is held back then).
+export function shareRefusal(st: Store, project: string, r: Runner, room: i64, now: i64): string {
+  if (!st.hasProjects()) {
+    return "";
+  }
+  const p = st.project(project);
+  const mine = shareOf(p, r.name);
+  const has = runningFor(st, project, r.name);
+  if (has < mine || room < 0 || granted(p, r.name, now)) {
+    return "";
+  }
+  const kept = keptForOthers(st, project, r.name);
+  let n: i64 = 0;
+  for (const k of kept) {
+    n += k.n;
+  }
+  if (n === 0 || room > n) {
+    return "";
+  }
+  return `${st.projectName(project)} runs ${has} session${has === 1 ? "" : "s"} on ${r.name} (${mine === 0 ? "none are kept for it" : `its share is ${mine}`}), and the ${room === 1 ? "one that still fits is" : `${room} that still fit are`} kept for ${kept.map((k) => `${k.name} (${k.n})`).join(", ")}`;
+}
+
+// A session started: an allowed one is used up when it is beyond the share.
+export function useGrant(st: Store, project: string, runner: string, now: i64): void {
+  const p = st.project(project);
+  if (p == null || (p.grants ?? []).length === 0) {
+    return;
+  }
+  const left = (p.grants ?? []).filter((g) => now - g.at < GRANT_MS);
+  // The one just started is counted already.
+  if (runningFor(st, project, runner) > shareOf(p, runner)) {
+    const i = left.findIndex((g) => g.runner === runner);
+    if (i >= 0) {
+      left.splice(i, 1);
+    }
+  }
+  p.grants = left;
+}
+
+// Asks a person whether `project` may start one session more on a machine. One question at a time
+// for each: the one still open is returned.
+export function askShare(st: Store, by: string, project: string, runner: string, why: string, now: i64): Question {
+  const open = (st.s.questions ?? []).find((q) => q.status === "open" && q.share != null && q.share?.project === project && q.share?.runner === runner);
+  if (open != null) {
+    return open;
+  }
+  const n = st.s.nextQuestion ?? 1;
+  st.s.nextQuestion = n + 1;
+  const q: Question = {
+    id: n, from: by, question: `May ${st.projectName(project)} start one session more on ${runner}? ${why}.`,
+    options: [{ label: "Allow once", description: "" }, { label: "Not now", description: "" }],
+    recommended: 0, at: now, decideAt: 0, status: "open", answer: "", choice: 0, answeredBy: "", answeredAt: 0, to: "", project,
+    share: { project, runner },
+  };
+  const all = st.s.questions ?? [];
+  all.push(q);
+  st.s.questions = all;
+  st.emit(now, "question", by, "operator", 0, `q${n} from ${by}: ${q.question}`);
+  return q;
+}
+
+// The machine is full and `project` is below its share there: a project that runs more than its own
+// is asked to give one back. Returns what was done, for whoever asked ("" = nobody borrows).
+export function askBack(st: Store, project: string, runner: string, now: i64): string {
+  if (runningFor(st, project, runner) >= shareOf(st.project(project), runner)) {
+    return "";
+  }
+  for (const q of st.projects()) {
+    const has = runningFor(st, q.id, runner);
+    const share = shareOf(q, runner);
+    if (q.id === project || has <= share) {
+      continue;
+    }
+    const key = `${runner}/${q.id}`;
+    const said = st.askedBack.find((x) => x.runner === key);
+    if (said != null && now - said.at < ASK_BACK_MS) {
+      return `${q.name} was asked to give a place back`;
+    }
+    st.askedBack = st.askedBack.filter((x) => x.runner !== key);
+    st.askedBack.push({ runner: key, at: now });
+    // Its newest session there that isn't its coordinator is the one to end.
+    const lead = st.lead(q.id);
+    let newest = "";
+    let agent = "";
+    for (const x of st.sessions) {
+      if (x.runner === runner && (x.project ?? "") === q.id && !over(x.status) && x.agent !== lead) {
+        newest = x.id.clone();
+        agent = x.agent.clone();
+      }
+    }
+    const to = lead !== "" ? lead : agent;
+    if (to === "") {
+      continue;
+    }
+    st.emit(now, "msg", "crew", to, 0, `${st.projectName(project)} needs its place on ${runner} back: ${q.name} runs ${has} sessions there and its share is ${share}. Start nothing new there, and give one up at its next safe point${newest !== "" ? ` (${newest} is the newest: crew relieve ${newest} hands it over, crew stop ${newest} ends it)` : ""}.`, q.id);
+    return `${q.name} runs ${has} there, more than its share of ${share}: it was asked to give one back`;
+  }
+  return "";
+}

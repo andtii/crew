@@ -63,11 +63,14 @@ function machineConds(r: Runner, now: i64, out: Cond[]): void {
 export function conditions(st: Store, now: i64): Cond[] {
   const out: Cond[] = [];
   // A coordinator kept running, but none is: a person should know (the keeper is trying).
-  const down = coordinatorDownFor(st, now);
-  if (down >= 5 * MIN) {
+  for (const id of [""].concat(st.projects().map((p) => p.id.clone()))) {
+    const down = coordinatorDownFor(st, now, id);
+    if (down < 5 * MIN) {
+      continue;
+    }
     out.push({
-      key: "coordinator:down", severity: down >= 30 * MIN ? "critical" : "warning", sustain: false,
-      title: "No coordinator running",
+      key: `coordinator:down${id !== "" ? `:${id}` : ""}`, severity: down >= 30 * MIN ? "critical" : "warning", sustain: false,
+      title: `No coordinator running${id !== "" ? ` in ${st.projectName(id)}` : ""}`,
       text: `None for ${Math.round((down as f64) / 60000.0)} min; crew tries to resume or start one (at most 3 times an hour). Dashboard: Coordinator, or crew coordinator.`,
     });
   }
@@ -110,12 +113,15 @@ export function conditions(st: Store, now: i64): Cond[] {
   for (const r of st.runners) {
     const mine = st.sessions.filter((s) => s.runner === r.name && !ended(s));
     const away = now - r.lastSeen;
-    if (away > 2 * MIN && away < 24 * 60 * MIN) {
-      out.push({
-        key: `runner:${r.name}`, severity: mine.length > 0 ? "critical" : "warning", sustain: false,
-        title: `runner ${r.name} is down`,
-        text: `not heard from for ${hours(away)}${mine.length > 0 ? `; ${mine.length} session(s) there may be lost: ${mine.map((s) => s.id).join(", ")}` : ""}. Is the machine asleep or offline?`,
-      });
+    if (away > 2 * MIN) {
+      // Gone for over a day is given up, not news; what it last said about itself is no news either.
+      if (away < 24 * 60 * MIN) {
+        out.push({
+          key: `runner:${r.name}`, severity: mine.length > 0 ? "critical" : "warning", sustain: false,
+          title: `runner ${r.name} is down`,
+          text: `not heard from for ${hours(away)}${mine.length > 0 ? `; ${mine.length} session(s) there may be lost: ${mine.map((s) => s.id).join(", ")}` : ""}. Is the machine asleep or offline?`,
+        });
+      }
       continue;
     }
     machineConds(r, now, out);

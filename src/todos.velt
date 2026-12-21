@@ -6,7 +6,7 @@
 
 import { Store, Session, OPERATOR } from "./store";
 import { ended, coordinatorOf } from "./fleet";
-import { unanswered } from "./prs";
+import { unanswered, ledgerProject } from "./prs";
 import { spoken } from "./questions";
 
 export type Todo = { key: string; text: string; since: i64 };
@@ -57,11 +57,16 @@ export function todosFor(st: Store, who: string, now: i64): Todo[] {
     }
   }
   // GitHub: the coordinator (or a maintainer) answers comments and reviews from outside the crew.
-  const c = coordinatorOf(st);
+  // Each project's coordinator, those of its repository.
+  const of = st.projectOf(who);
+  const c = coordinatorOf(st, of);
   const me = st.s.agents.find((a) => a.name === who);
   const maintainer = (c != null && c.agent === who) || (c == null && me != null && me.tags.includes("maintainer"));
-  if (maintainer) {
+  if (maintainer && (of !== "" || !st.hasProjects())) {
     for (const p of st.s.prs ?? []) {
+      if (st.hasProjects() && ledgerProject(st, p.repo ?? "") !== of) {
+        continue;
+      }
       const at = p.otherAt ?? 0;
       if (unanswered(p) && now - at >= COMMENT_MS) {
         out.push({ key: `prc:${p.number}:${at}`, since: at, text: `#${p.number}: ${p.otherKind ?? "comment"} by ${p.otherBy ?? "?"} ${spoken(now - at)} ago, unanswered: ${p.otherText ?? ""} (answer on GitHub ending with <!-- crew -->, or crew todo done prc:${p.number}:${at})` });
