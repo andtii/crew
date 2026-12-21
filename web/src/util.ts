@@ -8,6 +8,13 @@ export function ago(ms: number, now: number): string {
     return `${Math.floor(s / 86400)}d`;
 }
 
+/** What a session is about: its title without the chain it continues ("continues s601: ") and the
+ *  brief's own heading ("# Task: "). A title that is nothing else stays as it is. */
+export function about(title: string): string {
+    const t = title.replace(/^(continues [\w-]+: *)+/, '').replace(/^#+ +/, '').replace(/^Task: */, '').trim();
+    return t || title;
+}
+
 // The exact time, for a title= tooltip next to an "ago".
 export function when(ms: number): string {
     return ms > 0 ? new Date(ms).toLocaleString() : '';

@@ -82,7 +82,11 @@ lead that needs more hands doesn't have to wait for someone to open a session:
   `crew interrupt s<n>` to stop a turn going the wrong way, `crew stop s<n>` when it is done.
 - Cloud sessions (claude.ai/code) join as `cloud-<id>` with the tag `cloud`: post them work with
   `--tags cloud` or `--to cloud-<id>` and message them like anyone. They can't be spawned with
-  `crew spawn`; work that needs a machine of yours goes to a runner.
+  `crew spawn`; work that needs a machine of yours goes to a runner. `crew cloud` lists those crew
+  started that still run; stop one that is done with (`crew stop c<n>`), else it counts as ended
+  after a day of silence. An ended one can't come back by itself: `crew say c<n> "..."` opens it.
+- `CLOSED` on your watch, or a command that answers "c<n> is closed": your work for the crew is
+  done. Don't join, watch or retry; end your turn.
 - Machines: `crew machines` shows each runner's CPU, memory and disk, what its sessions use and
   about how many more fit ("room"). Spread sessions to machines with room; a spawn onto a full
   one is refused (only `--force` it when you know the estimate is off).

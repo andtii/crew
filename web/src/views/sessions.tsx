@@ -2,7 +2,7 @@
 
 import { MODES, MODEL_CHOICES, ended, modelLabel, sessionModel, cloudUrl, cloudAsSession, type Agent, type Session, type Line, type HandoffRecord } from '../api';
 import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage, toBottom, type SessTab, modelChoices, effortChoices, openProjects, projectOf, moveWho, coordinatorOf } from '../store';
-import { ago, osLabel, money, liveness } from '../util';
+import { about, ago, osLabel, money, liveness } from '../util';
 import { Icon, Header, ProjectField, Tile, Chip, Seg, To } from '../ui';
 import { tileOf, ownOf, sessionTone, startMemories, memoryName, chars, short, NO_PROJECT, type Tile as TileInfo } from '../derive';
 import { Markdown } from '../markdown';
@@ -22,7 +22,8 @@ const STATUS_TEXT: Record<string, string> = {
 // Who started whom: a session's `by` is the crew name (`agent`) of the session that spawned it.
 // A handover makes one line of work out of a chain of sessions: a session that handed over sits
 // inside its successor, and what it started goes to the newest session of its chain, so a
-// coordinator and its predecessors read as one tree instead of one per generation.
+// coordinator and its predecessors read as one tree instead of one per generation. A coordinator
+// sits under nobody: one that took over from a worker was started by it, but leads it now.
 function tree(list: Session[], handoffs: HandoffRecord[]) {
     const byId = new Map(list.map((s) => [s.id, s]));
     const byAgent = new Map(list.filter((s) => s.agent).map((s) => [s.agent, s]));
@@ -38,7 +39,8 @@ function tree(list: Session[], handoffs: HandoffRecord[]) {
     for (const s of list) {
         const starter = byAgent.get(s.by);
         const after = next.get(s.id);
-        const parent = after !== undefined ? byId.get(after) : starter ? newest(starter) : undefined;
+        const leads = s.role === 'coordinator' && !ended(s);
+        const parent = after !== undefined ? byId.get(after) : starter && !leads ? newest(starter) : undefined;
         if (parent && parent.id !== s.id) {
             const k = kids.get(parent.id) ?? [];
             k.push(s);
@@ -60,9 +62,10 @@ function ownAsSession(a: Agent): Session {
     } as Session;
 }
 
-type Group = { id: string; tile: TileInfo; rows: { s: Session; depth: number }[]; over: Session[]; working: number; idle: number };
+type Group = { id: string; tile: TileInfo; lead: string; rows: { s: Session; depth: number }[]; over: Session[]; working: number; idle: number };
 
-/** A project's list: its coordinator, the workers under who started them, and the ended ones apart. */
+/** A project's list: its coordinator (one, always the first row), the workers under it and who
+ *  started them, and the ended ones apart. */
 function groupOf(id: string, everything: boolean): Group {
     const mine = (x: { project?: string }) => everything || (x.project ?? '') === id;
     const all = [...st.sessions.filter(mine), ...st.cloudStarts.filter(mine).map(cloudAsSession)];
@@ -77,12 +80,16 @@ function groupOf(id: string, everything: boolean): Group {
         if (show) rows.push({ s, depth });
         for (const k of [...(kids.get(s.id) ?? [])].sort(recent)) walk(k, show ? depth + 1 : depth);
     };
-    for (const s of [...roots].sort(recent)) walk(s, 0);
-    // Workers sit under the coordinator also when someone else started them.
-    if (rows.some((r) => r.s.role === 'coordinator')) for (const r of rows) if (r.depth === 0 && r.s.role !== 'coordinator') r.depth = 1;
+    const lead = coordinatorOf(everything ? ui.project : id)?.id ?? '';
+    for (const s of [...roots].sort((a, b) => Number(b.id === lead) - Number(a.id === lead) || recent(a, b))) {
+        const from = rows.length;
+        walk(s, 0);
+        // Workers sit under the coordinator also when someone else started them, with their own under them.
+        if (lead && s.id !== lead) for (const r of rows.slice(from)) r.depth++;
+    }
     rows.push(...own.map((s) => ({ s, depth: 0 })));
     const working = rows.filter((r) => ['working', 'starting', 'cloud'].includes(r.s.status)).length;
-    return { id, tile: tileOf(id), rows, over: all.filter(ended).sort((a, b) => b.updated - a.updated), working, idle: rows.length - working };
+    return { id, tile: tileOf(id), lead, rows, over: all.filter(ended).sort((a, b) => b.updated - a.updated), working, idle: rows.length - working };
 }
 
 /** Of a session: where it runs, on what, how much it holds or has cost. */
@@ -105,10 +112,10 @@ export function Sessions() {
     const p = projectOf(ui.project);
     const total = some ? openProjects.value.reduce((n, x) => n + groupOf(x.row.id, false).rows.length, groupOf('', false).rows.length) : one.rows.length;
     const today = groups.flatMap((g) => [...g.rows.map((r) => r.s), ...g.over]).filter((s) => now.value - s.created < 86400000).reduce((n, s) => n + s.cost, 0);
-    const over = groups.flatMap((g) => g.over).filter((s) => s.role !== 'cloud');
+    const over = groups.flatMap((g) => g.over);
+    const overCloud = over.filter((s) => s.role === 'cloud' && s.claudeId).length;
 
-    const Row = (s: Session, depth: number) => {
-        const lead = s.role === 'coordinator';
+    const Row = (s: Session, depth: number, lead = false) => {
         const on = ui.session === s.id && !ui.spawning;
         return (
             <button
@@ -121,7 +128,7 @@ export function Sessions() {
                 <span class={`dot tone-${sessionTone(s)}`} />
                 <span class="sid mono" title={s.agent}>{s.role === 'own' ? '' : s.id}</span>
                 <span class="grow">
-                    <span class={`sess-title ${lead ? 'is-lead' : ''}`}>{lead ? 'Coordinator' : s.role === 'own' ? <span class="mono sm">{s.id}</span> : s.title || '(untitled)'}</span>
+                    <span class={`sess-title ${lead ? 'is-lead' : ''}`} title={s.title}>{lead ? 'Coordinator' : s.role === 'own' ? <span class="mono sm">{s.id}</span> : about(s.title) || '(untitled)'}</span>
                     <span class={`sess-meta ${s.wantModel ? 'warn' : ''}`} title={s.wantModel ? `Asked ${modelLabel(s.wantModel)}; its week is used up` : undefined}>
                         {metaOf(s)}
                     </span>
@@ -133,7 +140,7 @@ export function Sessions() {
     const Over = (g: Group) => {
         if (g.over.length === 0 || scope === 'working') return null;
         const open = ui.endedOpen.includes(g.id) || g.over.some((s) => s.id === ui.session);
-        const names = g.over.slice(0, 3).map((s) => s.title || s.id).join(', ');
+        const names = g.over.slice(0, 3).map((s) => about(s.title) || s.id).join(', ');
         const cost = g.over.reduce((n, s) => n + s.cost, 0);
         return (
             <>
@@ -178,7 +185,7 @@ export function Sessions() {
                                         <span class="xs dim">{g.rows.length === 0 ? 'nobody' : `${g.working} working, ${g.idle} idle`}</span>
                                     </div>
                                 )}
-                                {g.rows.filter((r) => scope !== 'working' || ['working', 'starting', 'cloud'].includes(r.s.status)).map((r) => Row(r.s, r.depth))}
+                                {g.rows.filter((r) => scope !== 'working' || ['working', 'starting', 'cloud'].includes(r.s.status)).map((r) => Row(r.s, r.depth, r.s.id === g.lead))}
                                 {g.rows.length === 0 && groups.length === 1 && (
                                     <div class="empty-row">{st.runners.length === 0 ? 'No machines yet. On one: crew runner --root ~/code' : `No sessions${p ? ` in ${p.name}` : ''} yet.`}</div>
                                 )}
@@ -196,7 +203,7 @@ export function Sessions() {
                                 title="Take every ended session (failed, exited, lost) off the hub"
                                 onClick={() => {
                                     const ids = over.map((x) => x.id);
-                                    if (confirm(`Remove ${ids.length} ended session${ids.length === 1 ? '' : 's'}${p && scope !== 'all' ? ` of ${p.name}` : ''}? Their transcripts go; handover notes stay.`)) act('session-remove', { ids }).then(refresh);
+                                    if (confirm(`Remove ${ids.length} ended session${ids.length === 1 ? '' : 's'}${p && scope !== 'all' ? ` of ${p.name}` : ''}? Their transcripts go; handover notes stay.${overCloud > 0 ? ` ${overCloud} of them ran in the cloud: they stay on claude.ai until you archive them there, and crew's link to their pages goes.` : ''}`)) act('session-remove', { ids }).then(refresh);
                                 }}
                             >
                                 Clear {over.length} ended
@@ -727,7 +734,7 @@ function Detail(cur: Session, workers: Session[]) {
     const WorkerRow = (w: Session) => (
                         <div key={w.id} class="worker">
                             <button class="linkish" onClick={() => go('sessions', w.id)}>
-                                <span class="mono dim">{w.id}</span> {w.title}
+                                <span class="mono dim">{w.id}</span> <span title={w.title}>{about(w.title)}</span>
                             </button>
                             <span class={`chip st-${w.status}`}>{STATUS_TEXT[w.status] ?? w.status}</span>
                             <span class="dim">{w.profile || 'default'} · {money(w.cost)}{(w.context ?? 0) > 0 ? ` · ${tok(w.context ?? 0)}` : ''}</span>
@@ -798,7 +805,7 @@ function Detail(cur: Session, workers: Session[]) {
                     </button>
                     <span class="mono dim">{cur.id}</span>
                     <h2 class="detail-title" title={cur.title}>
-                        {cur.role === 'coordinator' ? `${projectOf(cur.project)?.name ?? ''} coordinator`.trim().replace(/^c/, 'C') : cur.title || '(untitled)'}
+                        {cur.role === 'coordinator' ? `${projectOf(cur.project)?.name ?? ''} coordinator`.trim().replace(/^c/, 'C') : about(cur.title) || '(untitled)'}
                     </h2>
                     <span class={`chip st-${cur.status}`}>{STATUS_TEXT[cur.status] ?? cur.status}</span>
                     <span class="top-actions">
@@ -953,7 +960,7 @@ function Composer(cur: Session, live: boolean, winding: boolean) {
                 <div class={`notice${live ? '' : ' warn'}`}>
                     {live
                         ? 'A cloud session: what you send goes into its chat on claude.ai (through the runner that started it); its replies show here at the end of each of its turns.'
-                        : `${cur.exit || cur.status}. crew can't archive a claude.ai session; `}
+                        : `${cur.exit || cur.status}. If it tries to go on, crew tells it that it is done; writing to it here opens it again. Crew can't archive a claude.ai session; `}
                     {!live && page && (
                         <a href={page} target="_blank" rel="noreferrer">
                             open it on claude.ai and archive it (⋯ → Archive)

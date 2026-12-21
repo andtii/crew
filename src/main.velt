@@ -24,7 +24,7 @@ import { HttpServer } from "http-server";
 import { sessionStart, sessionEnd, sessionStop } from "./session";
 import { Agent, Task, Event, seen } from "./store";
 import {
-  UsageError, onlyOptions, call, hubUrl, profileName, whoAmI, tagsSetting, derivedName, defaultName, rememberName, forgetName, readSeq, writeSeq, home, writeWatch, readWatch, forgetWatch, clock,
+  UsageError, ClosedError, onlyOptions, call, hubUrl, profileName, whoAmI, tagsSetting, derivedName, defaultName, rememberName, forgetName, readSeq, writeSeq, home, writeWatch, readWatch, forgetWatch, clock,
 } from "./client";
 import { cwd } from "velt/process";
 import { setting } from "./client";
@@ -200,7 +200,9 @@ The coordinator and memory:
   crew spawn --cloud <brief>|--task <id> [--model m] [--profile p|any] [--on runner] [--repo url]
                                   a Claude Code cloud session, started by a runner's profile (CREW_CLOUD_ENV,
                                   CREW_CLOUD_REPO); it joins the crew and takes the task
-  crew cloud                      the cloud sessions crew started
+  crew cloud [--all]              the cloud sessions crew started that still run (--all: ended ones too;
+                                  one not heard from for a day counts as ended). An ended one is
+                                  refused if it tries to go on; crew say opens it again
   crew log c<n> | crew say c<n> <text> | crew stop c<n> | crew remove c<n>
                                   a cloud session's chat (its hooks send it), a message into it
                                   (through its runner), stop (it pushes, reports and leaves),
@@ -1123,10 +1125,15 @@ async function run(argv: string[]): Promise<void> {
     }
     case "cloud": {
       const list = JSON.parse<CloudStart[]>(await call({ op: "cloud-starts", as: asFlag ?? "", viewer: viewer(asFlag), project: a.get("in") ?? "" }));
+      const over = list.filter((c) => c.status === "left" || c.status === "failed").length;
+      const all = a.flag("all");
       if (list.length === 0) console.log("no cloud sessions started by crew yet (crew spawn --cloud)");
-      for (const c of list.slice(list.length > 20 ? list.length - 20 : 0)) {
+      else if (!all && over === list.length) console.log("no cloud session runs");
+      for (const c of list) {
+        if (!all && (c.status === "left" || c.status === "failed")) continue;
         console.log(`${c.id} ${c.status} ${c.runner}/${c.profile}${c.model !== "" ? ` ${c.model}` : ""}${c.agent !== "" ? ` as ${c.agent}` : ""}${c.session !== "" ? ` ${sessionUrl(c.session)}` : ""}: ${c.title}  (by ${c.by}, ${ago(c.updated)})${c.error !== "" ? `  [${c.error}]` : ""}`);
       }
+      if (!all && over > 0) console.log(`${over} ended (crew cloud --all; crew remove <id> ... takes them off the hub)`);
       return;
     }
     case "effort": {
@@ -1704,7 +1711,7 @@ async function run(argv: string[]): Promise<void> {
     }
     case "leave": {
       const me = whoAmI(asFlag);
-      const r = JSON.parse<{ released: i64 }>(await call({ op: "leave", as: me }));
+      const r = JSON.parse<{ released: i64 }>(await call({ op: "leave", as: me, done: true }));
       forgetName(me);
       forgetWatch(me);
       console.log(`${me} left${r.released > 0 ? `; ${r.released} claimed task(s) back to open` : ""}`);
@@ -1866,6 +1873,12 @@ async function run(argv: string[]): Promise<void> {
             writeSeq(me, since);
           }
         } catch (e) {
+          // Done for the crew: no retry, and no WATCH ENDED, which would start it again.
+          if (e instanceof ClosedError) {
+            forgetWatch(me);
+            console.log(`CLOSED at ${clock(Date.now() as i64)}: ${e.message}`);
+            return;
+          }
           failures++;
           if (failures === 1) console.log(`HUB DOWN at ${clock(Date.now() as i64)}: ${e.message} (retrying)`);
           await delay(5000);

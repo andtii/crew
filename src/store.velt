@@ -369,6 +369,7 @@ export type State = {
   nextLogin?: i64;
   coordinator?: CoordinatorSetup;
   cloudStarts?: CloudStart[]; // cloud sessions crew asked a runner to start (newest last)
+  closedClouds?: ClosedCloud[]; // those that are done: refused when they come back (newest last)
   nextCloud?: i64;
   keeperTries?: i64[]; // when the hub last brought the coordinator back (keeper.velt)
   statSamples?: StatSample[]; // the fleet every 5 minutes, the last day (stats.velt)
@@ -420,6 +421,13 @@ export class CrewError extends Error {
     super(message);
     this.status = status;
   }
+}
+
+// A cloud session's id as its claude.ai page has it, from that link or from the id (cse_...).
+function bareSession(s: string): string {
+  const at = s.lastIndexOf("/session_");
+  const id = at >= 0 ? s.slice(at + 9) : s.startsWith("cse_") ? s.slice(4) : s;
+  return id.split("").join("");
 }
 
 const MAX_EVENTS = 2000;
@@ -706,6 +714,30 @@ export class Store {
     a.dir = dir;
     a.profile = profile;
     a.link = link;
+    if (link !== "") {
+      const page = bareSession(link);
+      for (const cs of this.s.cloudStarts ?? []) {
+        if (cs.session === "" || cs.agent === "" || bareSession(cs.session) !== page) {
+          continue;
+        }
+        // Its container had ended, and it goes on (a closed one doesn't get this far).
+        if (cs.status === "left") {
+          cs.status = "joined";
+          cs.error = "";
+          cs.updated = now;
+        }
+        // Back under another name (its new container's): that is who it is now.
+        if (cs.agent !== name && this.agent(cs.agent) == null) {
+          cs.agent = name.split("").join("");
+        }
+      }
+      // Another session with the name of a closed one: the name is this one's now.
+      for (const c of this.s.closedClouds ?? []) {
+        if (c.agent === name) {
+          c.agent = "";
+        }
+      }
+    }
     if (repoKey(repo) !== "") {
       a.repo = repoKey(repo);
     }
@@ -719,10 +751,46 @@ export class Store {
     return a;
   }
 
-  leave(name: string, now: i64): i64 {
+  // Closes a cloud session (see ClosedCloud).
+  closeCloud(cs: CloudStart, agent: string, why: string, now: i64): void {
+    if (cs.session === "" && agent === "") {
+      return;
+    }
+    const rest = (this.s.closedClouds ?? []).filter((c) => c.id !== cs.id);
+    rest.push({ id: cs.id.clone(), agent: agent.clone(), session: bareSession(cs.session), why: why.clone(), at: now });
+    this.s.closedClouds = rest.length > 500 ? rest.slice(rest.length - 500) : rest;
+  }
+
+  openCloud(id: string): void {
+    if (this.s.closedClouds != null) {
+      this.s.closedClouds = (this.s.closedClouds ?? []).filter((c) => c.id !== id);
+    }
+  }
+
+  // The closed cloud session a request comes from, or null. By its claude.ai page where it gives
+  // one (a join): two sessions can share a crew name (the first 4 of their ids). By its name else,
+  // unless someone on the crew has that name now.
+  closedCloud(name: string, link: string): ClosedCloud | null {
+    const all = this.s.closedClouds ?? [];
+    if (all.length === 0) {
+      return null;
+    }
+    if (link !== "") {
+      const s = bareSession(link);
+      return all.find((c) => c.session !== "" && c.session === s) ?? null;
+    }
+    return this.agent(name) == null ? all.find((c) => c.agent !== "" && c.agent === name) ?? null : null;
+  }
+
+  // `done`: it said so itself (crew leave), or was asked to stop. Else its container ended
+  // (the SessionEnd hook), which a session that is resumed gets over: it joins again.
+  leave(name: string, now: i64, done: bool = false): i64 {
     // A cloud session that leaves has ended its work (the claude.ai session stays until archived there).
     for (const cs of this.s.cloudStarts ?? []) {
       if (cs.agent === name && (cs.status === "joined" || cs.status === "stopping" || cs.status === "started")) {
+        if (done || cs.status === "stopping") {
+          this.closeCloud(cs, name, "it left the crew", now);
+        }
         cs.status = "left";
         cs.updated = now;
         this.emit(now, "cloud", name, cs.by, cs.task, `${cs.id} (${name}) left the crew: its work is over; archive it on claude.ai when you are done with it`);
@@ -1264,6 +1332,11 @@ export function inGroup(a: Agent, to: string): bool {
 export const COORDINATOR = "coordinator";
 
 // A Claude Code cloud session crew starts through a runner's profile (cloudstart.velt).
+// A cloud session that is done: it left, was stopped, went silent for a day or was taken off the
+// hub (its record may be gone). claude.ai can't be told, so the session may wake and try to go on:
+// the hub refuses it and says that it is done (closedCloud below). `crew say` opens it again.
+export type ClosedCloud = { id: string; agent: string; session: string; why: string; at: i64 };
+
 export type CloudStart = {
   id: string; // c<n>
   by: string;

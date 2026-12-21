@@ -459,7 +459,7 @@ export function cloudAsSession(c: CloudStart): Session {
     const status = c.status === 'left' ? 'exited' : c.status === 'joined' ? 'cloud' : c.status === 'started' || c.status === 'queued' ? 'starting' : c.status;
     return {
         id: c.id, runner: c.runner, os: 'cloud', dir: c.repo, by: c.by, title: c.title, mode: '', model: c.model, profile: c.profile,
-        agent: c.agent, status, claudeId: c.session, cost: 0, turns: 0, steps: 0, exit: c.status === 'left' ? 'Left the crew' : c.error,
+        agent: c.agent, status, claudeId: c.session, cost: 0, turns: 0, steps: 0, exit: c.error || (c.status === 'left' ? 'Left the crew' : ''),
         created: c.at, updated: c.updated, lines: [], nextLine: 1, role: 'cloud', project: c.project,
     } as Session;
 }
