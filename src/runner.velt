@@ -18,6 +18,7 @@ import { claudeArgs, userFrame, interruptFrame, modelFrame, parseFrame, splitLin
 import { VERSION } from "./version";
 import { remember, forget, endLeftovers } from "./leftovers";
 import { exit } from "velt/process";
+import { Holding, holding, heldIds, holdPreview, runPreview, endPreview, endOldPreviews, PREVIEW_HOURS } from "./preview";
 import { RESTART_CODE, HEALTHY_AFTER_MS, versionDirOf, supervised, onTrial, markGood, readRole, writeRole, fetchFromHub, stage, exeIn, versionOf, validName } from "./update";
 
 // ---- updating this runner (update.velt, hubupdate.velt) ----
@@ -368,7 +369,7 @@ async function reaper(child: ChildProcess): Promise<void> {
 export const MSYS_NOTE = "Your shell is Git Bash with MSYS_NO_PATHCONV=1 and MSYS2_ARG_CONV_EXCL=*: it does not turn /c/... paths into C:/... for native programs (git -C /c/x fails with \"cannot change to\"). Give native programs Windows paths (C:/Dev/x), or run `cygpath -w <path>` first.\n\n";
 
 function intro(c: Command, runnerName: string): string {
-  return `[crew] crew started you on ${runnerName} for ${c.by}. Your crew name is ${c.agent}: every crew command in your shell acts as you. ${c.by} reads your replies, so end each turn with a short report of what you did and found (with PR and issue numbers). \`crew help\` lists how to delegate to and message other sessions.\n\nWhen you need a person to decide something, don't ask in your reply and stop: run \`crew ask "<question>" "<option>: <why>" "<option>: <why>" ... --recommend <n>\` (add \`--decide-after 8h\` when your recommendation may be taken if nobody answers). It goes first to the session that started you, which answers or passes it to a person on the dashboard, maybe hours later; carry on with work that doesn't depend on it, and the answer arrives on your watch as ANSWER q<n>. REMIND lines on your watch list your loose ends (crew todo shows them; crew todo done <key> "<why>" for one you handled otherwise); check crew todo after a long task. On GitHub, end every comment and review you post with <!-- crew --> on its own line: that is how crew tells your replies from people's. A QUESTION on your watch from a session you started is yours to decide first: answer what you can (\`crew answer <id> <n|text>\`), and pass on what needs the person, with what you know (\`crew escalate <id> "<note>"\`).\n\n`;
+  return `[crew] crew started you on ${runnerName} for ${c.by}. Your crew name is ${c.agent}: every crew command in your shell acts as you. ${c.by} reads your replies, so end each turn with a short report of what you did and found (with PR and issue numbers). \`crew help\` lists how to delegate to and message other sessions.\n\nWhen you need a person to decide something, don't ask in your reply and stop: run \`crew ask "<question>" "<option>: <why>" "<option>: <why>" ... --recommend <n>\` (add \`--decide-after 8h\` when your recommendation may be taken if nobody answers). It goes first to the session that started you, which answers or passes it to a person on the dashboard, maybe hours later; carry on with work that doesn't depend on it, and the answer arrives on your watch as ANSWER q<n>. REMIND lines on your watch list your loose ends (crew todo shows them; crew todo done <key> "<why>" for one you handled otherwise); check crew todo after a long task. On GitHub, end every comment and review you post with <!-- crew --> on its own line: that is how crew tells your replies from people's. A QUESTION on your watch from a session you started is yours to decide first: answer what you can (\`crew answer <id> <n|text>\`), and pass on what needs the person, with what you know (\`crew escalate <id> "<note>"\`).\n\nWhen you start a web server the person should look at, run \`crew preview <port>\`: they are often away from this machine, and it lets them open it from the dashboard. Give them the address it prints; keep the server running (in the background) while they look.\n\n`;
 }
 
 async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer): Promise<void> {
@@ -615,7 +616,21 @@ async function machineLoop(o: RunnerOptions, procs: Procs): Promise<void> {
 // How often the runner checks its profiles' usage by itself (it costs nothing).
 const USAGE_EVERY_MS: i64 = 600000;
 
-async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer, auth: Auth, logins: Logins): Promise<void> {
+async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer, auth: Auth, logins: Logins, previews: Holding): Promise<void> {
+  if (c.kind === "preview") {
+    const id = c.session.clone();
+    const parts = c.text.split(" ");
+    const port = (parseInt(parts[0], 10) || 0) as i64;
+    const hours = parts.length > 1 ? ((parseInt(parts[1], 10) || 0) as i64) : PREVIEW_HOURS;
+    if (holdPreview(previews, id)) {
+      spawn(runPreview(previews, o.name, o.log, o.crewHome, id, port, hours));
+    }
+    return;
+  }
+  if (c.kind === "preview-close") {
+    endPreview(previews, c.session, "closed");
+    return;
+  }
   if (c.kind === "login") {
     spawn(loginFlow(o, c, now, auth.clone(), logins.clone()));
     return;
@@ -677,6 +692,8 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
   const procs: Procs = shared(new Mutex<Map<string, ChildProcess>>(new Map<string, ChildProcess>()));
   const auth: Auth = shared(new Mutex<Map<string, AuthStatus>>(new Map<string, AuthStatus>()));
   const logins: Logins = shared(new Mutex<Map<string, ChildProcess>>(new Map<string, ChildProcess>()));
+  const previews = holding();
+  await endOldPreviews(o.crewHome, o.name);
   let joined = false;
   let failures = 0;
   let offered = "";
@@ -716,7 +733,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
           }
           return ids;
         });
-        await call({ op: "runner-join", as: o.name, host: hostname(), os: platform(), roots: o.roots, bypass: o.bypass, ids: live, profileInfo: now.info, version: VERSION, build: versionDirOf(o.self), supervised: supervised("runner") });
+        await call({ op: "runner-join", as: o.name, host: hostname(), os: platform(), roots: o.roots, bypass: o.bypass, ids: live, profileInfo: now.info, version: VERSION, build: versionDirOf(o.self), supervised: supervised("runner"), previews: heldIds(previews) });
         joined = true;
         offered = key;
         tell(o.log, `crew runner ${o.name}: on the hub at ${hub}`);
@@ -742,7 +759,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
           waitingSaid = "";
           continue;
         }
-        await act(o, c, procs.clone(), hub, offer(o, auth), auth.clone(), logins.clone());
+        await act(o, c, procs.clone(), hub, offer(o, auth), auth.clone(), logins.clone(), previews);
       }
       // A version on trial that has run a minute, joined and polling: it keeps itself.
       if (!trialDone && (Date.now() as i64) - startedAt >= HEALTHY_AFTER_MS) {

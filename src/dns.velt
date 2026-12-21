@@ -1,0 +1,69 @@
+// Whether a name exists yet, asked of the zone's own name server. A resolver won't do for a name
+// about to appear: one asked too early remembers its "no" (for a minute, for trycloudflare.com).
+
+import { bindUdp } from "velt/net/udp";
+import { AbortSignal, timeout } from "velt/task";
+
+// A query for `name`'s IPv4 addresses.
+export function query(id: i64, name: string): u8[] {
+  const out: u8[] = [(id / 256) as u8, (id % 256) as u8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+  for (const label of name.split(".")) {
+    out.push(label.length as u8);
+    for (let i = 0; i < label.length; i++) {
+      out.push(label.charCodeAt(i) as u8);
+    }
+  }
+  for (const b of [0, 0, 1, 0, 1]) {
+    out.push(b as u8);
+  }
+  return out;
+}
+
+// Whether `b` answers query `id` with at least one record.
+export function answered(id: i64, b: u8[]): bool {
+  if (b.length < 12) {
+    return false;
+  }
+  const isReply = (b[2] as i64) >= 128;
+  const code = (b[3] as i64) % 16;
+  return (b[0] as i64) * 256 + (b[1] as i64) === id && isReply && code === 0 && (b[6] as i64) * 256 + (b[7] as i64) > 0;
+}
+
+type DohRecord = { type?: i64; data?: string };
+type DohReply = { Answer?: DohRecord[] };
+
+async function lookup(name: string, type: string): Promise<string> {
+  const res = await fetch(`https://cloudflare-dns.com/dns-query?name=${name}&type=${type}`, {
+    headers: { accept: "application/dns-json" }, signal: AbortSignal.timeout(4000),
+  });
+  const r = JSON.parse<DohReply>(await res.text());
+  const all = r.Answer ?? [];
+  return all.length > 0 ? all[0].data ?? "" : "";
+}
+
+// The IPv4 address of a name server of `zone`, or "".
+export async function nameServer(zone: string): Promise<string> {
+  try {
+    const ns = (await lookup(zone, "NS")).replace(/\.$/, "");
+    return ns === "" ? "" : await lookup(ns, "A");
+  } catch (e) {
+    return "";
+  }
+}
+
+// Whether name server `at` (an address) has an address for `name` now.
+export async function exists(at: string, name: string): Promise<bool> {
+  const id = ((Date.now() as i64) % 65535) + 1;
+  try {
+    const sock = await bindUdp("0.0.0.0:0");
+    try {
+      await sock.sendTo(query(id, name), `${at}:53`);
+      const d = await timeout(sock.recvFrom(1500), 1500);
+      return answered(id, d.data);
+    } finally {
+      sock.close();
+    }
+  } catch (e) {
+    return false;
+  }
+}

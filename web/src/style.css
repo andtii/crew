@@ -494,6 +494,10 @@ input.full { width: 100%; }
 .page-tabs { border-bottom: 1px solid var(--line-soft); margin-top: -8px; }
 .mini-row { display: flex; align-items: center; gap: 10px; min-width: 0; font-size: 13px; }
 .mini-row .meter { grid-template-columns: 74px 90px 40px; }
+.preview-row { flex-wrap: wrap; }
+.preview-note { flex: 1 1 70px; min-width: 0; overflow-wrap: anywhere; }
+.preview-form { display: flex; flex-direction: column; gap: 10px; }
+.preview-port { width: 150px; }
 .link-row { padding: 4px 6px; margin: 0 -6px; border-radius: 6px; color: var(--text); }
 .link-row:hover { background: var(--hover); text-decoration: none; }
 .member-row { grid-template-columns: minmax(0, 1.2fr) minmax(0, 2.2fr) minmax(0, 1fr) 140px; }

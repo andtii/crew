@@ -6,6 +6,7 @@ import { about, ago, osLabel, money, liveness } from '../util';
 import { Icon, Header, ProjectField, Tile, Chip, Seg, To } from '../ui';
 import { tileOf, ownOf, sessionTone, startMemories, memoryName, chars, short, NO_PROJECT, type Tile as TileInfo } from '../derive';
 import { Markdown } from '../markdown';
+import { PreviewRow, PreviewForm, previewOver, portsIn } from '../previews';
 
 const STATUS_TEXT: Record<string, string> = {
     queued: 'Queued',
@@ -788,8 +789,10 @@ function Detail(cur: Session, workers: Session[]) {
     ];
     const handoffs = st.handoffs.filter((h) => h.toSession === cur.id);
     const running = workers.filter((w) => !ended(w));
+    const previews = st.previews.filter((p) => p.session === cur.id);
+    const openPreviews = previews.filter((p) => !previewOver(p)).length;
     // A tab this session doesn't have (it started no workers, took over from nobody): its chat.
-    const tab: SessTab = (ui.sessTab === 'workers' && workers.length === 0) || (ui.sessTab === 'handoffs' && handoffs.length === 0) ? 'chat' : ui.sessTab;
+    const tab: SessTab = (ui.sessTab === 'workers' && workers.length === 0) || (ui.sessTab === 'handoffs' && handoffs.length === 0) || (ui.sessTab === 'preview' && cloud) ? 'chat' : ui.sessTab;
     const TabBtn = (id: SessTab, label: string) => (
         <button key={id} role="tab" aria-selected={tab === id ? 'true' : 'false'} class={tab === id ? 'on' : ''} onClick={() => { ui.sessTab = id; if (id === 'chat') toBottom(); }}>
             {label}
@@ -882,6 +885,7 @@ function Detail(cur: Session, workers: Session[]) {
                 ])}
                 <nav class="tabs" role="tablist" aria-label="Session">
                     {TabBtn('chat', 'Chat')}
+                    {!cloud && TabBtn('preview', openPreviews > 0 ? `Preview ${openPreviews}` : 'Preview')}
                     {TabBtn('details', 'Details')}
                     {workers.length > 0 && TabBtn('workers', `Workers ${running.length}${workers.length > running.length ? `/${workers.length}` : ''}`)}
                     {handoffs.length > 0 && TabBtn('handoffs', `Handoffs ${handoffs.length}`)}
@@ -894,6 +898,14 @@ function Detail(cur: Session, workers: Session[]) {
                 <div class="chat">
                     {Transcript(cur)}
                     {Composer(cur, live, winding)}
+                </div>
+            )}
+
+            {tab === 'preview' && (
+                <div class="tab-body">
+                    <div class="muted sm">Open a web server this session runs on {cur.runner}, from any device. Only browsers that open it from here get in.</div>
+                    {previews.map(PreviewRow)}
+                    {PreviewForm(cur.runner, cur.id, portsIn(tr.id === cur.id ? tr.lines.map((l) => l.text) : []))}
                 </div>
             )}
 
