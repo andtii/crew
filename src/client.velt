@@ -105,6 +105,9 @@ export async function http(url: string, body: string | null, token: string, secs
 
 export class UsageError extends Error {}
 
+// The hub's 410: this cloud session is done for the crew. Nothing to retry.
+export class ClosedError extends UsageError {}
+
 // `crew hub` starts a hub and takes options only. A word after it (crew hub info) is somebody
 // looking for something else, who must not get an empty hub of their own for it.
 export function onlyOptions(positionals: string[]): void {
@@ -452,6 +455,9 @@ export async function call(rpc: Rpc): Promise<string> {
       msg = JSON.parse<{ error: string }>(text).error;
     } catch (e) {
       // not our JSON; show it as it is
+    }
+    if (res.status === 410) {
+      throw new ClosedError(msg);
     }
     throw new UsageError(msg);
   }

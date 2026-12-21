@@ -4,7 +4,7 @@
 import { computed } from 'sigx';
 import { ended, OPERATOR, type Agent, type Alert, type CloudStart, type CrewEvent, type Memory, type PrRow, type Question, type Runner, type Session } from './api';
 import { st, now, projectOf, openProjects, prsOf, coordinatorOf, unackedAlerts, repoOf, liveRunners } from './store';
-import { liveness, usagePct } from './util';
+import { about, liveness, usagePct } from './util';
 
 /** ok = green, warn = amber, bad = red, info = blue, off = grey. */
 export type Tone = 'ok' | 'warn' | 'bad' | 'info' | 'off';
@@ -56,7 +56,7 @@ export const sessionTone = (s: Session): Tone => (ended(s) ? (s.status === 'exit
 
 /** What a session says it is doing: its crew status, else its title. */
 export function doing(s: Session): string {
-    return agentOf(s.agent)?.status || (s.role === 'coordinator' ? '' : s.title);
+    return agentOf(s.agent)?.status || (s.role === 'coordinator' ? '' : about(s.title));
 }
 
 /** Cloud sessions that are there or on their way (started by crew, or joined on their own). */
@@ -75,13 +75,13 @@ export function ownOf(project: string): Agent[] {
 
 export function peopleOf(project: string): Person[] {
     const out: Person[] = st.sessions.filter((s) => (s.project ?? '') === project && !ended(s)).map((s) => ({
-        key: s.id, name: s.id, kind: 'session', where: OS_SHORT[s.os] ?? s.os, machine: s.runner, title: s.role === 'coordinator' ? 'Coordinator' : s.title, text: doing(s), tone: sessionTone(s), at: s.updated,
+        key: s.id, name: s.id, kind: 'session', where: OS_SHORT[s.os] ?? s.os, machine: s.runner, title: s.role === 'coordinator' ? 'Coordinator' : about(s.title), text: doing(s), tone: sessionTone(s), at: s.updated,
     }));
     for (const c of cloudsOf(project)) {
         const live = c.agent ? liveness(c.agent, now.value) === 'live' : true;
         out.push({
-            key: c.id, name: c.agent?.name ?? c.id, kind: 'cloud', where: 'Cloud', machine: '', title: c.start?.title || c.agent?.name || c.id,
-            text: c.agent?.status || (c.start ? (c.start.status === 'joined' ? c.start.title : `${c.start.status}: ${c.start.title}`) : 'idle'), tone: live ? 'ok' : 'warn', at: c.agent?.lastSeen ?? c.start?.updated ?? 0,
+            key: c.id, name: c.agent?.name ?? c.id, kind: 'cloud', where: 'Cloud', machine: '', title: about(c.start?.title ?? '') || c.agent?.name || c.id,
+            text: c.agent?.status || (c.start ? (c.start.status === 'joined' ? about(c.start.title) : `${c.start.status}: ${about(c.start.title)}`) : 'idle'), tone: live ? 'ok' : 'warn', at: c.agent?.lastSeen ?? c.start?.updated ?? 0,
         });
     }
     for (const a of ownOf(project)) {

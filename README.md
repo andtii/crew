@@ -579,6 +579,8 @@ at start and every hour:
   failed without ever running (a successor whose folder wasn't there) after an hour. *Clear
   ended* on the Sessions page removes every ended one at once;
 - titles that are a pasted handover header ("#8 28s ago: a (s4) -> b ...") get a readable one;
+- cloud sessions not heard from for a day count as ended; ended ones go after `CREW_KEEP_DAYS`
+  (default 14), or sooner when there are more than 100;
 - finished tasks (done, failed, cancelled) after `CREW_KEEP_DAYS`, and beyond the newest 500;
 - agents not seen for 3 days that no live session or open task refers to.
 
@@ -705,7 +707,13 @@ any session:
   <session>` under the same profile.
 - **Stop.** `crew stop c<n>` (the page's menu) asks it to finish or undo its step, push, report
   and `crew leave`; once it has left it shows as ended. `crew remove c<n>` (or *Clear ended*)
-  takes it off the hub.
+  takes it off the hub. `crew cloud` lists those that still run, `--all` the ended ones too.
+- **Going quiet.** Most cloud sessions just finish and say nothing. One not heard from for a day
+  counts as ended, and so does one that never joined; the tasks it had claimed are open again.
+- **Closed is closed.** An ended cloud session that wakes and tries to go on is refused: the hub
+  tells it that its work is done, its watch stops (`CLOSED`) and it doesn't try again. Writing to it
+  (`crew say c<n> <text>`, or its page) opens it again. A session whose container restarted in the
+  middle of its work is not closed: it joins again and goes on.
 - **Archive.** Only claude.ai can archive a cloud session (its page, ⋯, Archive): the dashboard
   links there, and says so once the session has ended.
 

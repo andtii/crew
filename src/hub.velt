@@ -9,7 +9,7 @@ import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe, repoOf } from "./github";
 import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow, MachineStats, Session } from "./store";
-import { LineIn, runner, forgetRunner, profileRows, applyUsage, setSessionEffort, setDefaultEffort, stallCheck, setDefaultModel, cloudOf, cloudAsSession, cloudBrief2, cloudSay, cloudStop, cloudLines, cloudNote, removeClouds, wakeIdle, clearLimit, setUsagePolicy, policyText, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, readMemory, setMemory, moveMemory, setupOf, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask, spawnCloud, cloudReport, cloudStarted } from "./fleet";
+import { LineIn, closedText, runner, forgetRunner, profileRows, applyUsage, setSessionEffort, setDefaultEffort, stallCheck, setDefaultModel, cloudOf, cloudAsSession, cloudBrief2, cloudSay, cloudStop, cloudLines, cloudNote, removeClouds, wakeIdle, clearLimit, setUsagePolicy, policyText, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, readMemory, setMemory, moveMemory, setupOf, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask, spawnCloud, cloudReport, cloudStarted } from "./fleet";
 import { say } from "./log";
 import { runTunnel } from "./tunnel";
 import { cloudScript, extraCa } from "./cloud";
@@ -53,6 +53,7 @@ export type Rpc = {
   since?: i64;
   wait?: i64;
   all?: bool;
+  done?: bool; // leave: its work is over (crew leave), not only its container (the SessionEnd hook)
   // sessions and runners
   session?: string;
   on?: string;
@@ -171,13 +172,22 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
   // A runner is not an agent: its requests don't put it on the crew.
   const byRunner = r.op.startsWith("runner-") || r.op === "session-out" || r.op === "profile-usage" || r.op === "login-report";
   if (me !== "" && me !== OPERATOR && r.op !== "leave" && !byRunner) {
-    st.touch(me, now);
+    const closed = st.closedCloud(me, r.op === "join" ? r.link ?? "" : "");
+    if (closed == null) {
+      st.touch(me, now);
+    } else if (r.op !== "cloud-lines") { // the last it said, after it left: its chat gets it
+      if (st.agent(me) == null) {
+        // Known by its page, under a new name: its next commands give only that.
+        closed.agent = me.split("").join("");
+      }
+      throw new CrewError(410, closedText(closed));
+    }
   }
   switch (r.op) {
     case "join":
       return ok(st.join(need(r.as, "name"), r.host ?? "", r.os ?? "", r.tags ?? [], r.dir ?? "", now, r.profile ?? "", r.link ?? "", r.repo ?? ""));
     case "leave":
-      return ok({ released: st.leave(need(r.as, "name"), now) });
+      return ok({ released: st.leave(need(r.as, "name"), now, r.done ?? false) });
     case "status": {
       st.touch(need(r.as, "name"), now).status = r.status ?? "";
       return ok({ ok: true });
@@ -984,6 +994,15 @@ export async function startHub(port: number, dataPath: string, token: string, gh
       });
       try {
         while (true) {
+          // At every look: a cloud session closed while its watch runs must not be put back on
+          // the crew by it.
+          const refused: string = store.with((s) => {
+            const closed = me !== "" && me !== OPERATOR ? s.closedCloud(me, "") : null;
+            return closed != null ? JSON.stringify({ error: closedText(closed) }) : "";
+          });
+          if (refused !== "") {
+            return jsonResponse(refused, 410);
+          }
           // Serialized inside the lock, as above: the events share their text with the state's.
           const out: string = store.with((s) => {
             if (me !== "" && me !== OPERATOR) {
@@ -1186,7 +1205,7 @@ async function watchdog(store: shared<Mutex<Store>>, logPath: string): Promise<v
         return t;
       });
       if (done !== "") {
-        say(logPath, `housekeeping: dropped ${done}`);
+        say(logPath, `housekeeping: ${done}`);
       }
     }
     const urls = setting("CREW_ALERT_WEBHOOK").split(",").map((u) => u.trim()).filter((u) => u !== "");

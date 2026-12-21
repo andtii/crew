@@ -7,7 +7,7 @@ import { readAll, stdin } from "velt/process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "velt/fs";
 import { platform, hostname } from "velt/os";
 import { timeout } from "velt/task";
-import { call, chosenName, hubUrl, sessionName, setting, tagsSetting, profileName, readWatch, forgetWatch, WatchBeat, home } from "./client";
+import { call, ClosedError, chosenName, hubUrl, sessionName, setting, tagsSetting, profileName, readWatch, forgetWatch, WatchBeat, home } from "./client";
 import { transcriptLines } from "./claude";
 import { LineIn } from "./fleet";
 import { cloudSessionId, cloudLink, checkoutRepo } from "./cloud";
@@ -104,6 +104,11 @@ export async function sessionStart(): Promise<void> {
     console.log("");
     console.log(GUIDE);
   } catch (e) {
+    if (e instanceof ClosedError) {
+      forgetWatch(name);
+      console.log(`Crew: ${e.message}`);
+      return;
+    }
     // No hub: say so in one line and get out of the way.
     console.log(`Crew: no hub reachable (${e.message}); crew commands will fail until one is up.`);
   }

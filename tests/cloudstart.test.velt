@@ -1,5 +1,6 @@
 import { emptyState, Store, OPERATOR, ProfileInfo, COORDINATOR, Command } from "../src/store";
-import { runnerJoin, runnerSeen, takeCommands, spawnCloud, cloudReport, cloudStarted, cloudLines, cloudSay, cloudStop, removeClouds, cloudAsSession, cloudOf } from "../src/fleet";
+import { runnerJoin, runnerSeen, takeCommands, spawnCloud, cloudReport, cloudStarted, cloudLines, cloudSay, cloudStop, removeClouds, cloudAsSession, cloudOf, endSilentClouds, closedText } from "../src/fleet";
+import { tidy, tidiedText } from "../src/housekeeping";
 import { transcriptLines } from "../src/claude";
 import { sentOk, cloudSayArgs } from "../src/runner";
 import { instructions, parseOutcome, createBody, uuidFrom, cloudBrief } from "../src/cloudstart";
@@ -139,4 +140,153 @@ export function test_cloud_say_args() {
   const args = cloudSayArgs(["/c", "claude.cmd"], c);
   assertEq(args.join("|"), `/c|claude.cmd|-p|${"hello ".repeat(20)}|--cloud|session_x|--output-format|json`);
   assertEq(c.text, "hello ".repeat(20));
+}
+
+const HOUR: i64 = 60 * MIN;
+const DAY: i64 = 24 * HOUR;
+
+// A cloud session that joined as `name`, for the tests below.
+function joined(st: Store, name: string, at: i64): string {
+  runnerSeen(st, "pc", at);
+  const cs = spawnCloud(st, OPERATOR, `work of ${name}`, 0, "opus", "claude2", REPO, at);
+  takeCommands(st, "pc");
+  cloudReport(st, "pc", cs.id, "started", `cse_${name}`, "", at);
+  st.join(name, "vm", "linux", ["cloud"], "/x", at);
+  cloudStarted(st, name, cs.id, at);
+  return cs.id.clone();
+}
+
+// One that goes quiet without `crew leave` counts as ended after a day, and can be removed; one
+// that is still heard from stays, and so does one that waits for its runner.
+export function test_silent_cloud_sessions_end() {
+  const st = setUp();
+  const quiet = joined(st, "cloud-a", 1 * MIN);
+  const here = joined(st, "cloud-b", 1 * MIN);
+  const never = spawnCloud(st, OPERATOR, "never came", 0, "opus", "claude2", REPO, 1 * MIN).id.clone();
+  takeCommands(st, "pc");
+  cloudReport(st, "pc", never, "started", "cse_never", "", 1 * MIN);
+  const waits = spawnCloud(st, OPERATOR, "waits", 0, "opus", "claude2", REPO, 1 * MIN).id.clone();
+  st.touch("cloud-b", 20 * HOUR);
+  assertEq(endSilentClouds(st, 23 * HOUR), 0);
+  assertEq(endSilentClouds(st, 26 * HOUR), 2);
+  assertEq(`${cloudOf(st, quiet)!.status} ${cloudOf(st, here)!.status} ${cloudOf(st, never)!.status} ${cloudOf(st, waits)!.status}`, "left joined left queued");
+  assertEq(cloudAsSession(cloudOf(st, quiet)!, 0).exit, "Not heard from for a day");
+  assertEq(cloudAsSession(cloudOf(st, never)!, 0).exit, "It never joined the crew");
+  assertEq(cloudOf(st, quiet)!.updated, 1 * MIN);
+  assertEq(st.s.events.filter((e) => e.kind === "cloud" && e.text.includes("counts as ended")).length, 2);
+  assertEq(endSilentClouds(st, 27 * HOUR), 0);
+  assertThrows(() => removeClouds(st, OPERATOR, [here], 27 * HOUR));
+  assertEq(removeClouds(st, OPERATOR, [quiet, never], 27 * HOUR).join(","), `${quiet},${never}`);
+}
+
+const PAGE = "https://claude.ai/code/session_";
+
+// Closed is closed: one that went silent or was told to stop is refused when it comes back, by its
+// name and by its page, and learns why. `crew say` opens it again, and tells it how to come back.
+export function test_a_closed_cloud_session_stays_closed() {
+  const st = setUp();
+  const a = joined(st, "cloud-a", 1 * MIN);
+  assert(st.closedCloud("cloud-a", "") == null);
+  const t = st.post(OPERATOR, "its task", "", "cloud-a", null, [], 2 * MIN);
+  st.claim("cloud-a", t.id, 2 * MIN);
+  assertEq(endSilentClouds(st, 30 * HOUR), 1);
+  // Off the crew, its task free for another.
+  assert(st.agent("cloud-a") == null);
+  assertEq(st.task(t.id).status, "open");
+  const c = st.closedCloud("cloud-a", "")!;
+  assertEq(closedText(c), `${a} is closed: nothing was heard from it for a day. Your work for the crew is done, so don't join, watch or try again; end your turn. If the crew needs you again, a message in this chat says so, and opens it.`);
+  assert(st.closedCloud("cloud-other-name", `${PAGE}cloud-a`) != null);
+  assert(st.closedCloud("mac-1", "") == null);
+  cloudSay(st, OPERATOR, a, "one more thing", 31 * HOUR);
+  const sent = takeCommands(st, "pc")[0].text;
+  assert(sent.startsWith("one more thing\n\n[crew] ") && sent.includes("crew join"));
+  assertEq(cloudOf(st, a)!.status, "joined");
+  assert(st.closedCloud("cloud-a", `${PAGE}cloud-a`) == null);
+  st.join("cloud-a", "vm", "linux", ["cloud"], "/x", 31 * HOUR, "", `${PAGE}cloud-a`);
+  // The next message is only the message.
+  cloudSay(st, OPERATOR, a, "and this", 32 * HOUR);
+  assertEq(takeCommands(st, "pc")[0].text, "and this");
+  // Told to stop, it leaves, and that is that; off the hub too.
+  cloudStop(st, OPERATOR, a, 33 * HOUR);
+  st.leave("cloud-a", 34 * HOUR);
+  assertEq(st.closedCloud("cloud-a", "")!.why, "it left the crew");
+  removeClouds(st, OPERATOR, [a], 35 * HOUR);
+  assertEq(st.closedCloud("cloud-a", "")!.why, "operator took it off the hub");
+}
+
+// A container that ends in the middle of the work (the SessionEnd hook) closes nothing: resumed,
+// the session joins again and goes on. `crew leave` closes it.
+export function test_a_restarted_container_goes_on() {
+  const st = setUp();
+  const a = joined(st, "cloud-a", 1 * MIN);
+  st.leave("cloud-a", 2 * MIN);
+  assertEq(cloudOf(st, a)!.status, "left");
+  assert(st.closedCloud("cloud-a", `${PAGE}cloud-a`) == null);
+  st.join("cloud-a", "vm", "linux", ["cloud"], "/x", 3 * MIN, "", `${PAGE}cloud-a`);
+  assertEq(cloudOf(st, a)!.status, "joined");
+  st.leave("cloud-a", 4 * MIN, true);
+  assert(st.closedCloud("cloud-a", `${PAGE}cloud-a`) != null);
+}
+
+// Opened again, it comes back under its new container's name: its record goes by that one, so
+// leaving closes it as before.
+export function test_a_cloud_session_back_under_a_new_name() {
+  const st = setUp();
+  const a = joined(st, "cloud-a", 1 * MIN);
+  st.leave("cloud-a", 2 * MIN, true);
+  cloudSay(st, OPERATOR, a, "more", 3 * MIN);
+  st.join("cloud-b", "vm2", "linux", ["cloud"], "/x", 4 * MIN, "", `${PAGE}cloud-a`);
+  assertEq(cloudOf(st, a)!.agent, "cloud-b");
+  st.leave("cloud-b", 5 * MIN, true);
+  assertEq(cloudOf(st, a)!.status, "left");
+  assert(st.closedCloud("cloud-b", "") != null);
+}
+
+// Crew names are the first 4 of an id: another session with a closed one's name is let in, the
+// closed one is still known by its page.
+export function test_a_name_shared_with_a_closed_one() {
+  const st = setUp();
+  joined(st, "cloud-a", 1 * MIN);
+  st.leave("cloud-a", 2 * MIN, true);
+  assert(st.closedCloud("cloud-a", `${PAGE}other`) == null);
+  st.join("cloud-a", "vm2", "linux", ["cloud"], "/x", 3 * MIN, "", `${PAGE}other`);
+  assert(st.closedCloud("cloud-a", "") == null);
+  st.leave("cloud-a", 4 * MIN);
+  assert(st.closedCloud("cloud-a", "") == null);
+  assert(st.closedCloud("cloud-a", `${PAGE}cloud-a`) != null);
+}
+
+// One that joined without `crew started` is known by its claude.ai page.
+export function test_a_cloud_session_known_by_its_page() {
+  const st = setUp();
+  runnerSeen(st, "pc", 1 * MIN);
+  const cs = spawnCloud(st, OPERATOR, "x", 0, "opus", "claude2", REPO, 1 * MIN);
+  takeCommands(st, "pc");
+  cloudReport(st, "pc", cs.id, "started", "cse_77", "", 1 * MIN);
+  st.join("cloud-z", "vm", "linux", ["cloud"], "/x", 2 * MIN, "", "https://claude.ai/code/session_77");
+  st.touch("cloud-z", 40 * HOUR);
+  assertEq(endSilentClouds(st, 41 * HOUR), 0);
+  assertEq(endSilentClouds(st, 70 * HOUR), 1);
+}
+
+// Many that went quiet long ago (the first look after an update): ended, and nobody is told of
+// each. The ones past the keep time go; at 100 a new one pushes out an ended one, not a running one.
+export function test_old_cloud_records_go() {
+  const st = setUp();
+  const first = joined(st, "cloud-0", 1 * MIN);
+  for (let i = 1; i < 100; i++) {
+    joined(st, `cloud-${i}`, 1 * MIN);
+  }
+  st.touch("cloud-0", 10 * DAY);
+  const t = tidy(st, 10 * DAY, 14, 1);
+  assertEq(`${t.silent ?? 0} ${t.clouds ?? 0}`, "99 0");
+  assertEq(tidiedText(t).includes("99 silent cloud session(s) count as ended now"), true);
+  assertEq(st.s.events.filter((e) => e.kind === "cloud" && e.text.includes("counts as ended")).length, 0);
+  joined(st, "cloud-new", 10 * DAY);
+  assertEq((st.s.cloudStarts ?? []).length, 100);
+  assert(cloudOf(st, first) != null);
+  st.touch("cloud-0", 15 * DAY);
+  st.touch("cloud-new", 15 * DAY);
+  assertEq(tidy(st, 15 * DAY, 14, 1).clouds ?? 0, 98);
+  assertEq((st.s.cloudStarts ?? []).map((c) => c.status).join(","), "joined,joined");
 }

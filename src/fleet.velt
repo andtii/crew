@@ -7,7 +7,7 @@ import { modelFor, modelOutUntil, familyOf, scopedFamily, modelLabel, plainModel
 import { cloudBrief, sessionUrl } from "./cloudstart";
 import { ImageIn, checkImages, validEffort, effortsText } from "./claude";
 import { shareRefusal, useGrant, askShare, askBack } from "./shares";
-import { CloudStart, Store, Runner, Session, Command, Line, CrewError, OPERATOR, COORDINATOR, UsagePolicy, ProfileInfo, UsageWindow, Task, Agent, LoginRecord, Memory, CoordinatorSetup } from "./store";
+import { CloudStart, ClosedCloud, Store, Runner, Session, Command, Line, CrewError, OPERATOR, COORDINATOR, UsagePolicy, ProfileInfo, UsageWindow, Task, Agent, LoginRecord, Memory, CoordinatorSetup } from "./store";
 
 // Claude Code's permission modes a session can run in. bypassPermissions (the default) only on
 // a runner that allows it: every runner does unless started with --no-bypass.
@@ -1951,7 +1951,12 @@ export function spawnCloud(st: Store, by: string, text: string, task: i64, model
   }
   const list = st.s.cloudStarts ?? [];
   list.push(cs);
-  st.s.cloudStarts = list.length > 100 ? list.slice(list.length - 100) : list;
+  // At most 100: the oldest ended one goes first, a running one only when none has ended.
+  if (list.length > 100) {
+    const over = list.findIndex((x) => x.status === "left" || x.status === "failed");
+    list.splice(over >= 0 ? over : 0, 1);
+  }
+  st.s.cloudStarts = list;
   const c = st.s.nextCommand ?? 1;
   st.s.nextCommand = c + 1;
   st.commands.push({ n: c, runner: runnerName, session: id, kind: "cloud", text: cloudBrief(id, by, task, body, getMemory(st, "owner")?.text ?? "", (getMemory(st, "delegate", project) ?? getMemory(st, "delegate"))?.text ?? "", cloudProjectText(st, project)), dir: ownCopy(repo), mode: "", model: ownCopy(m), resume: "", profile: prof, agent: "", by });
@@ -2051,9 +2056,17 @@ export function cloudSay(st: Store, who: string, id: string, text: string, now: 
   if (text.trim() === "") {
     throw new CrewError(400, "nothing to say");
   }
+  // Someone wants more of one that was done: it may come back, and is told how.
+  let sent = ownCopy(text);
+  if (cs.status === "left") {
+    st.openCloud(cs.id);
+    cs.status = cs.agent !== "" ? "joined" : "started";
+    cs.error = "";
+    sent = `${text}\n\n[crew] You were done and off the crew; this message brings you back as ${cs.id}. Run \`crew join\`, start \`crew watch\` again, and when this is done report and run \`crew leave\`.`;
+  }
   const c = st.s.nextCommand ?? 1;
   st.s.nextCommand = c + 1;
-  st.commands.push({ n: c, runner: cs.runner, session: cs.id, kind: "cloud-say", text: ownCopy(text), dir: "", mode: "", model: "", resume: ownCopy(cs.session), profile: ownCopy(cs.profile), agent: "", by: ownCopy(who) });
+  st.commands.push({ n: c, runner: cs.runner, session: cs.id, kind: "cloud-say", text: sent, dir: "", mode: "", model: "", resume: ownCopy(cs.session), profile: ownCopy(cs.profile), agent: "", by: ownCopy(who) });
   cloudLine(cs, now, "user", `${who === cs.by || who === OPERATOR ? "" : `(${who}) `}${text}`);
   cs.updated = now;
   return cs;
@@ -2097,6 +2110,59 @@ export function cloudNote(st: Store, runnerName: string, id: string, text: strin
   st.emit(now, "cloud", "crew", cs.by, cs.task, `${cs.id}: ${text}`);
 }
 
+const CLOUD_SILENT: i64 = 86400000;
+
+// What a closed cloud session is told when it comes back: written for the session, which has to
+// stop by itself (nobody can stop it from outside).
+export function closedText(c: ClosedCloud): string {
+  return `${c.id} is closed: ${c.why}. Your work for the crew is done, so don't join, watch or try again; end your turn. If the crew needs you again, a message in this chat says so, and opens it.`;
+}
+
+// A cloud session says that it ends (crew leave), but most just finish and go quiet, and some
+// never join: claude.ai tells nobody. One not heard from for a day is closed (ClosedCloud in
+// store.velt): it is off the crew, its claimed tasks are open again, and it is refused if it wakes,
+// until `crew say` opens it. One that waits for its runner (queued) is left alone. Whoever started
+// it hears it, but not of those that went quiet long ago (the first look after an update finds
+// many). Returns how many ended.
+export function endSilentClouds(st: Store, now: i64): i64 {
+  let n: i64 = 0;
+  for (const cs of st.s.cloudStarts ?? []) {
+    if (cs.status !== "joined" && cs.status !== "stopping" && cs.status !== "started" && cs.status !== "starting") {
+      continue;
+    }
+    const page = sessionUrl(cs.session);
+    let heard = cs.updated;
+    let name = ownCopy(cs.agent);
+    for (const a of st.s.agents) {
+      // By its page too: one that joined without `crew started` is there all the same.
+      if ((a.name === cs.agent || (page !== "" && (a.link ?? "") === page))) {
+        heard = a.lastSeen > heard ? a.lastSeen : heard;
+        name = ownCopy(a.name);
+      }
+    }
+    if (now - heard <= CLOUD_SILENT) {
+      continue;
+    }
+    const joined = name !== "";
+    cs.status = "left";
+    cs.updated = heard;
+    cs.error = joined ? "Not heard from for a day" : "It never joined the crew";
+    n++;
+    if (now - heard <= 2 * CLOUD_SILENT) {
+      st.emit(now, "cloud", "crew", cs.by, cs.task, `${cs.id}${joined ? ` (${name}) has not been heard from for a day` : " never joined the crew"}: it counts as ended (crew say ${cs.id} ... opens it again)`, cs.project ?? "");
+    }
+    st.closeCloud(cs, name, joined ? "nothing was heard from it for a day" : "it never joined the crew", now);
+    if (joined && st.agent(name) != null) {
+      try {
+        st.leave(name, now);
+      } catch (e) {
+        // a task of its that can't be opened again stays as it is
+      }
+    }
+  }
+  return n;
+}
+
 // Cloud records off the hub: ended ones (left, failed), or one whose session is gone from the crew.
 export function removeClouds(st: Store, who: string, ids: string[], now: i64): string[] {
   const gone: string[] = [];
@@ -2115,6 +2181,11 @@ export function removeClouds(st: Store, who: string, ids: string[], now: i64): s
     gone.push(cs.id.clone());
   }
   if (gone.length > 0) {
+    for (const cs of st.s.cloudStarts ?? []) {
+      if (gone.includes(cs.id)) {
+        st.closeCloud(cs, cs.agent, `${who} took it off the hub`, now);
+      }
+    }
     st.s.cloudStarts = (st.s.cloudStarts ?? []).filter((x) => !gone.includes(x.id));
     st.setCommands(st.commands.filter((c) => !gone.includes(c.session)));
   }
@@ -2128,7 +2199,7 @@ export function cloudAsSession(cs: CloudStart, since: i64): Session {
     id: ownCopy(cs.id), runner: ownCopy(cs.runner), os: "cloud", dir: ownCopy(cs.repo), by: ownCopy(cs.by), title: ownCopy(cs.title), mode: "",
     model: ownCopy(cs.model), profile: ownCopy(cs.profile), agent: ownCopy(cs.agent), status, claudeId: ownCopy(cs.session), cost: 0.0,
     turns: 0, steps: 0, context: 0, tokensOut: 0, tokensSpent: 0, runModel: "", wantModel: "",
-    exit: ownCopy(cs.status === "left" ? "Left the crew" : cs.error), created: cs.at, updated: cs.updated,
+    exit: ownCopy(cs.status === "left" && cs.error === "" ? "Left the crew" : cs.error), created: cs.at, updated: cs.updated,
     lines: (cs.lines ?? []).filter((l) => l.n > since), nextLine: cs.nextLine ?? 1,
     continues: "", relievedAt: 0, role: "cloud", tags: [], project: ownCopy(cs.project ?? ""),
   };
@@ -2150,6 +2221,7 @@ export function cloudStarted(st: Store, who: string, id: string, now: i64): Clou
   }
   cs.agent = ownCopy(who);
   cs.status = "joined";
+  cs.error = "";
   cs.updated = now;
   // It works where it was started for, whatever its checkout's folder said when it joined.
   const me = st.agent(who);

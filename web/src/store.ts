@@ -341,8 +341,10 @@ export function go(view: View, arg = '', project = ui.project) {
 
 // ---------- talking to the hub ----------
 
+let refreshedAt = 0;
 export async function refresh() {
     const s = await rpc<Snapshot>('snapshot');
+    refreshedAt = Date.now();
     st.agents = s.agents;
     st.tasks = s.tasks;
     st.events = s.events;
@@ -387,10 +389,10 @@ async function loop() {
             st.connected = true;
             st.error = '';
             const p = await rpc<{ events: CrewEvent[]; last: number }>('feed', { since: last, wait: 25 });
-            if (p.events.length > 0) {
-                notifyAlerts(p.events);
-                last = await refresh();
-            }
+            if (p.events.length > 0) notifyAlerts(p.events);
+            // With nothing happening too: who is there goes by when they were last seen, so a page
+            // that keeps an old list calls every machine and session gone after a while.
+            if (p.events.length > 0 || Date.now() - refreshedAt > 40000) last = await refresh();
         } catch (e) {
             st.connected = false;
             st.error = (e as Error).message;

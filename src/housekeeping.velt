@@ -5,12 +5,14 @@
 //   - a session that failed without ever running (a successor whose folder wasn't there) after
 //     an hour: it has nothing to read, and a coordinator's worker list filled up with them;
 //   - titles that are a pasted handover header ("#8 28s ago: a (s4) -> b ...") get a readable one;
+//   - a cloud session not heard from for a day counts as ended; ended ones go after CREW_KEEP_DAYS
+//     (their record holds the link to the claude.ai page, the only place to archive them);
 //   - finished tasks (done, failed, cancelled) after CREW_KEEP_DAYS, and beyond the newest 500;
 //   - agents not seen for 3 days that no live session or open task refers to, with their
 //     reminder and loose-end records.
 
 import { Store } from "./store";
-import { ended, fixTitles } from "./fleet";
+import { ended, endSilentClouds, fixTitles } from "./fleet";
 
 const DAY: i64 = 86400000;
 const NEVER_RAN: i64 = 3600000;
@@ -19,7 +21,7 @@ const TRIM_TO: i64 = 100;
 const AGENT_GONE: i64 = 3 * DAY;
 const MAX_FINISHED: i64 = 500;
 
-export type Tidied = { sessions: i64; trimmed: i64; tasks: i64; agents: i64; titles?: i64 };
+export type Tidied = { sessions: i64; trimmed: i64; tasks: i64; agents: i64; titles?: i64; silent?: i64; clouds?: i64 };
 
 function finished(status: string): bool {
   return status === "done" || status === "failed" || status === "cancelled";
@@ -45,6 +47,15 @@ export function tidy(st: Store, now: i64, keepDays: i64, sessionDays: i64 = 0): 
     st.setSessions(kept);
     st.s.handoffs = (st.s.handoffs ?? []).filter((h) => ids.includes(h.toSession) || now - h.at <= keep);
     out.sessions = (before - kept.length) as i64;
+  }
+
+  // Cloud sessions: before the agents, whose last sign of life counts.
+  out.silent = endSilentClouds(st, now);
+  const clouds = st.s.cloudStarts ?? [];
+  const cloudsKept = clouds.filter((c) => !((c.status === "left" || c.status === "failed") && now - c.updated > keep));
+  if (cloudsKept.length < clouds.length) {
+    out.clouds = (clouds.length - cloudsKept.length) as i64;
+    st.s.cloudStarts = cloudsKept;
   }
 
   // Tasks: finished ones after `keep`, and beyond the newest MAX_FINISHED finished.
@@ -91,7 +102,11 @@ export function tidiedText(t: Tidied): string {
   if (t.sessions > 0) parts.push(`${t.sessions} ended session(s)`);
   if ((t.titles ?? 0) > 0) parts.push(`${t.titles} handover header title(s) made readable`);
   if (t.trimmed > 0) parts.push(`${t.trimmed} transcript(s) cut to their last ${TRIM_TO} lines`);
+  if ((t.clouds ?? 0) > 0) parts.push(`${t.clouds} ended cloud session(s)`);
   if (t.tasks > 0) parts.push(`${t.tasks} finished task(s)`);
   if (t.agents > 0) parts.push(`${t.agents} agent(s) gone for days`);
-  return parts.join(", ");
+  const said: string[] = [];
+  if (parts.length > 0) said.push(`dropped ${parts.join(", ")}`);
+  if ((t.silent ?? 0) > 0) said.push(`${t.silent} silent cloud session(s) count as ended now`);
+  return said.join("; ");
 }
