@@ -2,7 +2,8 @@ import { emptyState, Store, Session, ProfileInfo, OPERATOR } from "../src/store"
 import { stallCheck, wakeIdle, runnerJoin, takeCommands, spawnSession, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory, plausibleDir, mayControlSession, folderFor, removeSessions } from "../src/fleet";
 import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, writeSystemPrompt, usageRequestFrame, parseUsageAnswer, checkImages } from "../src/claude";
 import { readFileSync } from "velt/fs";
-import { tmpdir } from "velt/os";
+import { tmpdir, platform } from "velt/os";
+import { goFirst } from "../src/machine";
 import { quickUrl, tunnelArgs } from "../src/tunnel";
 import { sessionPath, loginUrl } from "../src/runner";
 
@@ -1031,4 +1032,9 @@ export function test_stall_and_name_clash() {
   assertEq(st.s.events.filter((e) => e.text.startsWith("two sessions use the crew name")).length, 0);
   st.join("mac-x", "pc", "win32", ["windows"], "/y", 20000);
   assertEq(st.s.events.filter((e) => e.text.startsWith("two sessions use the crew name mac-x")).length, 1);
+}
+
+// Windows: the process goes before the builds; elsewhere nothing is done.
+export async function test_the_hub_and_runner_go_first_on_windows() {
+  assertEq(await goFirst(), platform() === "win32" ? "priority: above normal" : "");
 }
