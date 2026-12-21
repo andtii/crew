@@ -1,7 +1,7 @@
 // The sidebar: Home, each project with its pages, and what all of them share. On tablets and phones
 // the same choices are a bar on top (a project picker and its pages) and, on phones, tabs below.
 
-import { st, ui, now, agents, openProjects, tasks, activeSessions, toggleNotify, type View } from './store';
+import { st, ui, now, agents, openProjects, tasks, activeSessions, toggleNotify, placeIn, navOpen, expandProject, type View } from './store';
 import { tileOf, pulse, needs, needsOf, loose, peopleOf, cloudsOf, prNote, fleetFull, memoriesOf, NO_PROJECT, type Tile as TileInfo } from './derive';
 import { liveness } from './util';
 import { Icon, Tile, To } from './ui';
@@ -77,18 +77,31 @@ export function Nav() {
             </div>
             {!some && <div class="nav-none dim sm">None yet</div>}
             {openProjects.value.map(({ row }) => {
-                const open = ui.project === row.id;
+                const here = ui.project === row.id;
+                const open = navOpen.ids.includes(row.id);
                 const n = needsOf(row.id).length;
                 return (
                     <div key={row.id} class="nav-project">
-                        {To(
-                            { view: 'overview', project: row.id, class: `nav-item ${open ? 'open' : ''}` },
-                            <>
-                                {Tile(tileOf(row.id))}
-                                <span class="grow ellipsis">{row.name}</span>
-                                {!open && n > 0 ? <span class="chip c-bad" title="Need you here">{n}</span> : <span class="xs dim">{pulse(row.id)}</span>}
-                            </>,
-                        )}
+                        <div class="nav-project-row">
+                            {To(
+                                // Another project opens where you left it; the one you are in goes to its overview.
+                                { ...(here ? { view: 'overview' as View, arg: '' } : placeIn(row.id)), project: row.id, class: `nav-item grow ${here ? 'open' : ''}` },
+                                <>
+                                    {Tile(tileOf(row.id))}
+                                    <span class="grow ellipsis">{row.name}</span>
+                                    {!here && n > 0 ? <span class="chip c-bad" title="Need you here">{n}</span> : <span class="xs dim">{pulse(row.id)}</span>}
+                                </>,
+                            )}
+                            <button
+                                class={`nav-fold ${open ? 'open' : ''}`}
+                                aria-expanded={open ? 'true' : 'false'}
+                                aria-label={`${open ? 'Hide' : 'Show'} ${row.name}'s pages`}
+                                title={`${open ? 'Hide' : 'Show'} its pages`}
+                                onClick={() => expandProject(row.id, !open)}
+                            >
+                                {Icon('chevron', 14)}
+                            </button>
+                        </div>
                         {open && (
                             <div class="nav-pages" style={`border-color:${tileOf(row.id).color}`}>
                                 {pages(row.id).map((p) => PageLink(p, row.id))}
@@ -207,9 +220,9 @@ export function BottomTabs() {
 
 export function Sheet() {
     if (!ui.sheet) return null;
-    const row = (view: View, project: string, mark: any, name: string, note: string, n: number, on: boolean) =>
+    const row = (view: View, project: string, mark: any, name: string, note: string, n: number, on: boolean, arg = '') =>
         To(
-            { view, project, class: `sheet-row ${on ? 'on' : ''}`, current: on },
+            { view, arg, project, class: `sheet-row ${on ? 'on' : ''}`, current: on },
             <>
                 {mark}
                 <span class="grow">
@@ -234,7 +247,10 @@ export function Sheet() {
                 {ui.sheet === 'projects' ? (
                     <>
                         {row('home', '', mark('home'), 'Home', needs.value.length > 0 ? 'What needs you, in any project' : 'Nothing needs you', needs.value.length, ui.view === 'home')}
-                        {openProjects.value.map(({ row: p }) => row('overview', p.id, Tile(tileOf(p.id), 30), p.name, note(p.id), needsOf(p.id).length, ui.project === p.id))}
+                        {openProjects.value.map(({ row: p }) => {
+                            const at = placeIn(p.id);
+                            return row(at.view, p.id, Tile(tileOf(p.id), 30), p.name, note(p.id), needsOf(p.id).length, ui.project === p.id, at.arg);
+                        })}
                         {(st.projects.length === 0 || loose.value.length > 0) && row('setup', '', Tile(NO_PROJECT, 30), 'No project', st.projects.length === 0 ? 'Sort what is here into projects' : `${loose.value.length} to place`, 0, ui.view === 'setup')}
                         {row('fleet', '', mark('fleet'), 'Fleet', `Machines and subscriptions${fleetFull.value ? ', full' : `, ${live} live`}`, 0, ui.view === 'fleet')}
                         {row('new', '', mark('plus'), 'New project', '', 0, ui.view === 'new')}

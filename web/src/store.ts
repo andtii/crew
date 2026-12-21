@@ -291,6 +291,7 @@ function readHash() {
     if (!project && (view === 'overview' || view === 'settings')) view = 'home';
     if (ui.project !== project) {
         ui.project = project;
+        if (project) expandProject(project, true);
         co.open = false;
         mem.editing = '';
         ui.memory = '';
@@ -299,12 +300,14 @@ function readHash() {
         ui.spawning = false;
         form.to = 'coordinator';
         pmsg.to = 'coordinator';
-        if (view === 'sessions' && !arg) ui.session = '';
+        // The last project's session isn't this one's: the page picks again (enter).
+        if (!(view === 'sessions' && arg)) ui.session = '';
         if (ui.sessScope === 'working') ui.sessScope = 'one';
     }
     ui.sheet = '';
     ui.moving = false;
     ui.view = view;
+    if (project && PAGES.includes(view)) rememberPlace(project, view, arg);
     if (view === 'sessions' && arg) pickSession(arg, true);
     if (view === 'tasks') ui.task = Number(arg) || 0;
     if (view === 'memory' && arg) ui.memory = arg;
@@ -322,10 +325,18 @@ function enter() {
             ui.project = of;
         }
     }
-    // Wide screens show the list and one session: the coordinator, until another is picked.
+    // A session of another project (moved, or a stale pick) isn't shown here.
+    if (ui.view === 'sessions' && ui.session && st.projects.length > 0) {
+        const of = projectOfWho(ui.session);
+        if (of !== undefined && of !== ui.project) ui.session = '';
+    }
+    // Wide screens show the list and one session: the one last open in this project while it is
+    // still there, else the coordinator.
     if (ui.view === 'sessions' && !ui.session && !ui.spawning && window.innerWidth >= 900) {
+        const last = lastSession()[ui.project] ?? '';
         const lead = coordinatorOf(ui.project);
-        if (lead) pickSession(lead.id, true);
+        if (last && projectOfWho(last) === ui.project) pickSession(last, true);
+        else if (lead) pickSession(lead.id, true);
     }
     if (ui.view === 'settings') openSettings();
     if (ui.view === 'setup') loadSetup();
@@ -610,7 +621,66 @@ export function backToSessions() {
     go('sessions');
 }
 
+// Where you were in each project, kept in the browser: the page and what was open on it, and
+// the session last open there. Going to a project brings you back to it.
+type Place = { view: View; arg: string };
+
+function stored<T>(key: string): Record<string, T> {
+    try {
+        const v = JSON.parse(load(key) || '{}');
+        return v && typeof v === 'object' ? (v as Record<string, T>) : {};
+    } catch {
+        return {};
+    }
+}
+
+const lastSession = () => stored<string>('crew.lastSession');
+
+function rememberSession(id: string) {
+    const of = projectOfWho(id);
+    if (of === undefined) return;
+    const m = lastSession();
+    if (m[of] === id) return;
+    m[of] = id;
+    save('crew.lastSession', JSON.stringify(m));
+}
+
+// The sidebar's projects that show their pages: several can be open at once, kept in the
+// browser; the project you go to opens there too.
+export const navOpen = signal({ ids: (() => { try { const v = JSON.parse(load('crew.navOpen') || '[]'); return Array.isArray(v) ? (v as string[]) : []; } catch { return [] as string[]; } })() });
+
+export function expandProject(id: string, open: boolean) {
+    if (navOpen.ids.includes(id) === open) return;
+    navOpen.ids = open ? [...navOpen.ids, id] : navOpen.ids.filter((x) => x !== id);
+    save('crew.navOpen', JSON.stringify(navOpen.ids));
+}
+
+function rememberPlace(project: string, view: View, arg: string) {
+    const m = stored<Place>('crew.lastPlace');
+    const was = m[project];
+    if (was && was.view === view && was.arg === arg) return;
+    m[project] = { view, arg };
+    save('crew.lastPlace', JSON.stringify(m));
+}
+
+/** Where going to `project` takes you: the page you were last on there, with what was open on it
+ *  while it is still there (its session, its task); its overview the first time. */
+export function placeIn(project: string): Place {
+    const p = stored<Place>('crew.lastPlace')[project];
+    if (!p || !PAGES.includes(p.view)) return { view: 'overview', arg: '' };
+    if (p.view === 'sessions') {
+        const id = p.arg || lastSession()[project] || '';
+        return { view: 'sessions', arg: id && projectOfWho(id) === project ? id : '' };
+    }
+    if (p.view === 'tasks' && p.arg) {
+        const t = st.tasks.find((x) => String(x.id) === p.arg);
+        return { view: 'tasks', arg: t && (t.project ?? '') === project ? p.arg : '' };
+    }
+    return p;
+}
+
 export function pickSession(id: string, keep = false) {
+    rememberSession(id);
     if (ui.session === id && keep) return;
     ui.session = id;
     ui.spawning = false;

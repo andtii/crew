@@ -583,6 +583,12 @@ a.btn { color: var(--text); } a.btn.primary { color: #fff; }
 .nav-cap { display: flex; align-items: center; min-height: 28px; margin: 14px 0 2px; padding: 0 4px 0 10px; color: var(--dim); font-size: 12px; font-weight: 600; }
 .nav-none { padding: 4px 10px 6px; }
 .nav-project { flex: none; }
+.nav-project-row { display: flex; align-items: center; gap: 2px; }
+.nav-project-row .nav-item { flex: 1; min-width: 0; }
+.nav-fold { flex: none; display: grid; place-items: center; width: 28px; height: 28px; border: 0; border-radius: 6px; background: none; color: var(--muted); cursor: pointer; }
+.nav-fold:hover { background: var(--panel-2); color: var(--text); }
+.nav-fold .ic { transition: transform 0.15s; }
+.nav-fold.open .ic { transform: rotate(90deg); }
 .nav-pages { display: flex; flex-direction: column; gap: 1px; margin: 2px 0 8px 20px; padding-left: 10px; border-left: 2px solid var(--line); }
 .nav-sub { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 10px; border-radius: 7px; color: var(--muted); font-size: 13.5px; }
 .nav-sub:hover { background: var(--panel-2); color: var(--text); text-decoration: none; }
