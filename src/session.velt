@@ -10,7 +10,7 @@ import { timeout } from "velt/task";
 import { call, ClosedError, chosenName, hubUrl, sessionName, setting, tagsSetting, profileName, codexProfileName, readWatch, forgetWatch, WatchBeat, home, readSeq, writeSeq } from "./client";
 import { exec, spawn as spawnChild } from "velt/process/child";
 import { delay } from "velt/time";
-import { existsSync as fileThere, unlinkSync, realpathSync } from "velt/fs";
+import { existsSync as fileThere, removeSync, realpathSync } from "velt/fs";
 import { resolveExe } from "./claude";
 import { CODEX_GUIDE } from "./codex";
 import { eventLine, crewText } from "./events";
@@ -293,7 +293,7 @@ function readRelay(name: string): RelayBeat | null {
 
 function stopRelay(name: string): void {
   try {
-    unlinkSync(relayFile(name));
+    removeSync(relayFile(name));
   } catch (e) {
     // none ran
   }
