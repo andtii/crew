@@ -15,6 +15,26 @@ export type Sample = { stats: MachineStats; ticks: CpuTicks };
 
 const MB: i64 = 1048576;
 
+// Sets the priority of the process that started this PowerShell. Processes it starts later don't
+// inherit it: Windows passes on only the classes below normal.
+const WIN_RAISE = "$p=(Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId; $q=Get-Process -Id $p; $q.PriorityClass='AboveNormal'; \"$($q.ProcessName) $($q.PriorityClass)\"";
+
+// Windows: this process (the hub, a runner) goes before normal ones for the CPU. Builds in the
+// sessions keep every core busy for minutes, and the hub and runner, which need little, had to
+// queue with them: the crew stood still. Returns what to log, "" elsewhere.
+export async function goFirst(): Promise<string> {
+  if (platform() !== "win32") {
+    return "";
+  }
+  try {
+    const r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", WIN_RAISE]);
+    const said = r.stdout.trim();
+    return said.endsWith("AboveNormal") ? "priority: above normal" : `priority not raised: ${said} ${r.stderr.trim().split("\n")[0]}`;
+  } catch (e) {
+    return `priority not raised: ${e.message}`;
+  }
+}
+
 function num(s: string): i64 {
   const n = parseInt(s.trim(), 10);
   return isNaN(n) ? -1 : (n as i64);

@@ -11,6 +11,7 @@ import { verify, describe, repoOf } from "./github";
 import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow, ModelInfo, MachineStats, Session } from "./store";
 import { LineIn, closedText, runner, forgetRunner, profileRows, applyUsage, setSessionEffort, setDefaultEffort, stallCheck, setDefaultModel, cloudOf, cloudAsSession, cloudBrief2, cloudSay, cloudStop, cloudLines, cloudNote, removeClouds, wakeIdle, clearLimit, setUsagePolicy, policyText, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, readMemory, setMemory, moveMemory, setupOf, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask, spawnCloud, cloudReport, cloudStarted } from "./fleet";
 import { say } from "./log";
+import { goFirst } from "./machine";
 import { runTunnel } from "./tunnel";
 import { openPreview, closePreview, getPreview, previewReport, previewsJoined, previewRows } from "./preview";
 import { cloudScript, extraCa } from "./cloud";
@@ -739,6 +740,13 @@ async function saver(store: shared<Mutex<Store>>, path: string, logPath: string)
   }
 }
 
+async function goFirstHub(logPath: string): Promise<void> {
+  const said = await goFirst();
+  if (said !== "") {
+    say(logPath, said);
+  }
+}
+
 // Says in the log when the hub stood still, and why: its process got no time to run (a machine
 // out of CPU or memory, or asleep), or something held the state.
 async function stallLog(store: shared<Mutex<Store>>, logPath: string): Promise<void> {
@@ -1104,6 +1112,7 @@ export async function startHub(port: number, dataPath: string, token: string, gh
   if (trial) {
     return server;
   }
+  spawn(goFirstHub(logPath));
   spawn(watchdog(store.clone(), logPath));
   spawn(prLoop(store.clone(), logPath));
   if (tunnel.mode !== "") {

@@ -9,7 +9,7 @@ import { instructions, parseOutcome, CloudOutcome } from "./cloudstart";
 import { delay } from "velt/time";
 import { call, hubUrl, slug, setting } from "./client";
 import { Command, ProfileInfo, UsageWindow, ModelInfo } from "./store";
-import { sample, CpuTicks } from "./machine";
+import { sample, CpuTicks, goFirst } from "./machine";
 import { timeout } from "velt/task";
 import { Profile, ProfileFile, readProfileFile, findProfiles, pickDefault, profileFor, describe, AuthStatus, parseAuthStatus, withAuth } from "./profiles";
 import { say } from "./log";
@@ -1360,6 +1360,13 @@ async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now:
   }
 }
 
+async function goFirstRunner(o: RunnerOptions): Promise<void> {
+  const said = await goFirst();
+  if (said !== "") {
+    tell(o.log, `crew runner ${o.name}: ${said}`);
+  }
+}
+
 export async function runRunner(o: RunnerOptions): Promise<void> {
   const procs: Procs = shared(new Mutex<Map<string, ChildProcess>>(new Map<string, ChildProcess>()));
   const auth: Auth = shared(new Mutex<Map<string, AuthStatus>>(new Map<string, AuthStatus>()));
@@ -1384,6 +1391,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
   const leftovers = await endLeftovers(o.name, (m: string): void => {
     tell(o.log, `crew runner ${o.name}: ${m}`);
   });
+  spawn(goFirstRunner(o));
   spawn(machineLoop(o, procs.clone()));
   if (leftovers.length > 0) {
     spawn(runnerSays(o, `ended ${leftovers.length} session(s) the runner before this one left running (${leftovers.join(", ")}): crew say resumes each, once`));
