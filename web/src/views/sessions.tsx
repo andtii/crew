@@ -1,10 +1,10 @@
 // Sessions crew started: workers under the coordinator that started them, one open at a time.
 
-import { signal } from 'sigx';
-import { MODES, MODEL_CHOICES, ended, modelLabel, sessionModel, cloudUrl, cloudAsSession, type Session, type Line, type HandoffRecord } from '../api';
-import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage, toBottom, type SessTab, modelChoices, effortChoices } from '../store';
-import { ago, osLabel, money } from '../util';
-import { Icon, Header } from '../ui';
+import { MODES, MODEL_CHOICES, ended, modelLabel, sessionModel, cloudUrl, cloudAsSession, type Agent, type Session, type Line, type HandoffRecord } from '../api';
+import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage, toBottom, type SessTab, modelChoices, effortChoices, openProjects, projectOf, moveWho, coordinatorOf } from '../store';
+import { ago, osLabel, money, liveness } from '../util';
+import { Icon, Header, ProjectField, Tile, Chip, Seg, To } from '../ui';
+import { tileOf, ownOf, sessionTone, startMemories, memoryName, chars, short, NO_PROJECT, type Tile as TileInfo } from '../derive';
 import { Markdown } from '../markdown';
 
 const STATUS_TEXT: Record<string, string> = {
@@ -50,158 +50,279 @@ function tree(list: Session[], handoffs: HandoffRecord[]) {
     return { roots, kids };
 }
 
-function matches(s: Session): boolean {
-    return ui.sessFilter === 'all' || (ui.sessFilter === 'active' ? !ended(s) : ended(s));
+const recent = (a: Session, b: Session) => Number(ended(a)) - Number(ended(b)) || Number(b.role === 'coordinator') - Number(a.role === 'coordinator') || b.updated - a.updated;
+
+/** A session in someone's own terminal, as a row of the list: crew reads and writes messages, no more. */
+function ownAsSession(a: Agent): Session {
+    return {
+        id: a.name, runner: a.host, os: a.os, dir: a.dir, by: '', title: a.status || 'In your own terminal', mode: '', model: '', profile: a.profile, agent: a.name,
+        status: liveness(a, now.value) === 'live' ? 'working' : 'idle', claudeId: '', cost: 0, turns: 0, exit: '', created: a.lastSeen, updated: a.lastSeen, lines: [], nextLine: 1, role: 'own', project: a.project,
+    } as Session;
 }
 
-const recent = (a: Session, b: Session) => Number(ended(a)) - Number(ended(b)) || b.updated - a.updated;
+type Group = { id: string; tile: TileInfo; rows: { s: Session; depth: number }[]; over: Session[]; working: number; idle: number };
+
+/** A project's list: its coordinator, the workers under who started them, and the ended ones apart. */
+function groupOf(id: string, everything: boolean): Group {
+    const mine = (x: { project?: string }) => everything || (x.project ?? '') === id;
+    const all = [...st.sessions.filter(mine), ...st.cloudStarts.filter(mine).map(cloudAsSession)];
+    const own = (everything ? st.projects.length === 0 ? ownOf('') : [] : ownOf(id)).map(ownAsSession);
+    const { roots, kids } = tree(all, st.handoffs);
+    const rows: { s: Session; depth: number }[] = [];
+    const live = (s: Session): boolean => !ended(s) || (kids.get(s.id) ?? []).some(live);
+    // An ended one stays in the tree only where someone it started still runs.
+    const walk = (s: Session, depth: number) => {
+        if (!live(s)) return;
+        const show = !ended(s);
+        if (show) rows.push({ s, depth });
+        for (const k of [...(kids.get(s.id) ?? [])].sort(recent)) walk(k, show ? depth + 1 : depth);
+    };
+    for (const s of [...roots].sort(recent)) walk(s, 0);
+    // Workers sit under the coordinator also when someone else started them.
+    if (rows.some((r) => r.s.role === 'coordinator')) for (const r of rows) if (r.depth === 0 && r.s.role !== 'coordinator') r.depth = 1;
+    rows.push(...own.map((s) => ({ s, depth: 0 })));
+    const working = rows.filter((r) => ['working', 'starting', 'cloud'].includes(r.s.status)).length;
+    return { id, tile: tileOf(id), rows, over: all.filter(ended).sort((a, b) => b.updated - a.updated), working, idle: rows.length - working };
+}
+
+/** Of a session: where it runs, on what, how much it holds or has cost. */
+function metaOf(s: Session): string {
+    if (s.role === 'own') return `${osLabel(s.os)}, your own terminal, ${ago(s.updated, now.value)} ago`;
+    const state = s.status === 'cloud' ? 'joined' : s.status;
+    if (s.role === 'cloud') return [state, 'in the cloud', s.agent].filter(Boolean).join(', ');
+    const size = (s.context ?? 0) >= 100000 ? `${tok(s.context ?? 0)} in context` : s.cost >= 1 ? money(s.cost) : `${s.steps ?? 0} steps`;
+    return [state, s.runner, s.profile || 'default', sessionModel(s) === 'default' ? '' : sessionModel(s), size].filter(Boolean).join(', ');
+}
 
 export function Sessions() {
-    // Cloud sessions crew started sit in the list too, under whoever started them.
-    const all = [...st.sessions, ...st.cloudStarts.map(cloudAsSession)];
-    const { roots, kids } = tree(all, st.handoffs);
-    const succ = new Map(st.handoffs.map((h) => [h.fromSession, h.toSession]));
-    const anyMatch = (s: Session): boolean => matches(s) || (kids.get(s.id) ?? []).some(anyMatch);
-    const shown = roots.filter(anyMatch).sort(recent).slice(0, 60);
-    const active = all.filter((s) => !ended(s)).length;
-    const cur = all.find((s) => s.id === ui.session) ?? null;
-    const today = all.filter((s) => now.value - s.created < 86400000).reduce((n, s) => n + s.cost, 0);
+    const some = st.projects.length > 0;
+    const scope = some && !ui.project ? 'all' : ui.sessScope;
+    const one = groupOf(ui.project, !some);
+    const groups = scope === 'all' && some
+        ? [...openProjects.value.map((p) => groupOf(p.row.id, false)), groupOf('', false)].filter((g) => g.id !== '' || g.rows.length + g.over.length > 0)
+        : [one];
+    const cur = findSession(ui.session);
+    const p = projectOf(ui.project);
+    const total = some ? openProjects.value.reduce((n, x) => n + groupOf(x.row.id, false).rows.length, groupOf('', false).rows.length) : one.rows.length;
+    const today = groups.flatMap((g) => [...g.rows.map((r) => r.s), ...g.over]).filter((s) => now.value - s.created < 86400000).reduce((n, s) => n + s.cost, 0);
+    const over = groups.flatMap((g) => g.over).filter((s) => s.role !== 'cloud');
 
-    const Item = (s: Session, depth: number): any => (
-        <div key={s.id}>
+    const Row = (s: Session, depth: number) => {
+        const lead = s.role === 'coordinator';
+        const on = ui.session === s.id && !ui.spawning;
+        return (
             <button
-                class={`sess ${depth > 0 ? 'child' : ''} ${ui.session === s.id && !ui.spawning ? 'sel' : ''} ${ended(s) ? 'ended' : ''}`}
-                style={depth > 1 ? `padding-left:${16 + depth * 14}px` : ''}
+                key={s.id}
+                class={`sess ${on ? 'sel' : ''} ${ended(s) ? 'ended' : ''}`}
+                style={`padding-left:${16 + Math.min(depth, 3) * 18}px`}
+                aria-pressed={on ? 'true' : 'false'}
                 onClick={() => go('sessions', s.id)}
             >
-                {depth > 0 && <span class="elbow" aria-hidden="true" />}
-                <span class="sid mono">{s.id}</span>
+                <span class={`dot tone-${sessionTone(s)}`} />
+                <span class="sid mono" title={s.agent}>{s.role === 'own' ? '' : s.id}</span>
                 <span class="grow">
-                    <span class="sess-title">
-                        {s.role === 'coordinator' && <span class="pill coord">coordinator</span>}
-                        {s.role === 'cloud' && s.status !== 'cloud' && <span class="pill cloud">cloud</span>} {s.title || '(untitled)'}
-                        {succ.has(s.id) && <span class="dim sm"> → handed over to {succ.get(s.id)}</span>}
-                    </span>
-                    {(s.context ?? 0) > 0 && (
-                        <span class={`ctx-mini ${st.contextLimit > 0 && (s.context ?? 0) >= st.contextLimit * 0.8 ? 'hot' : ''}`} title="Tokens in its context now">
-                            {tok(s.context ?? 0)}
-                        </span>
-                    )}
-                    <span class="sess-meta">
-                        <span class={`chip st-${s.status}`}>{s.status}</span>
-                        {/* Which machine it runs on: workers sit under the session that started them,
-                            so a Mac worker under a PC coordinator would otherwise look like the rest. */}
-                        <span class={`machine os-${s.os}`} title={`Runs on ${s.runner} (${osLabel(s.os)})`}>
-                            {s.runner}
-                        </span>
-                        {depth === 0 && s.by && s.by !== 'operator' && <span title="Started by">by {s.by}</span>}
-                        {s.profile && <span>{s.profile}</span>}
-                        <span class={s.wantModel ? 'warn' : ''} title={s.wantModel ? `Asked ${modelLabel(s.wantModel)}; its week is used up` : 'Model'}>{sessionModel(s)}</span>
-                        {s.cost > 0 && <span>{money(s.cost)}</span>}
-                        {s.role === 'cloud' ? (
-                            s.agent && <span class="mono">as {s.agent}</span>
-                        ) : (
-                            <span>{s.status === 'working' ? `turn ${s.turns + 1}` : `${s.turns} turns`} · {s.steps ?? 0} steps</span>
-                        )}
-                        <span>{ago(s.updated, now.value)}</span>
+                    <span class={`sess-title ${lead ? 'is-lead' : ''}`}>{lead ? 'Coordinator' : s.role === 'own' ? <span class="mono sm">{s.id}</span> : s.title || '(untitled)'}</span>
+                    <span class={`sess-meta ${s.wantModel ? 'warn' : ''}`} title={s.wantModel ? `Asked ${modelLabel(s.wantModel)}; its week is used up` : undefined}>
+                        {metaOf(s)}
                     </span>
                 </span>
             </button>
-            {Children(s, depth)}
-        </div>
-    );
+        );
+    };
 
-    // A session's children: the live ones, then the ended ones folded into one row (all of them
-    // under the Ended filter, or once unfolded, or when the selected session is among them).
-    const Children = (s: Session, depth: number): any => {
-        const list = (kids.get(s.id) ?? []).filter(anyMatch).sort(recent);
-        const done = list.filter((k) => ended(k) && !(kids.get(k.id) ?? []).some((x) => !ended(x)));
-        const open = ui.sessFilter === 'ended' || fold.open.includes(s.id) || done.some((k) => k.id === ui.session) || done.length <= 2;
-        const live = open ? list : list.filter((k) => !done.includes(k));
+    const Over = (g: Group) => {
+        if (g.over.length === 0 || scope === 'working') return null;
+        const open = ui.endedOpen.includes(g.id) || g.over.some((s) => s.id === ui.session);
+        const names = g.over.slice(0, 3).map((s) => s.title || s.id).join(', ');
+        const cost = g.over.reduce((n, s) => n + s.cost, 0);
         return (
             <>
-                {live.map((k) => Item(k, depth + 1))}
-                {!open && (
-                    <button class="sess child fold" style={depth > 0 ? `padding-left:${16 + (depth + 1) * 14}px` : ''} onClick={() => (fold.open = [...fold.open, s.id])}>
-                        <span class="elbow" aria-hidden="true" />
-                        <span class="dim">+ {done.length} ended ({summary(done)})</span>
-                    </button>
-                )}
-                {open && done.length > 2 && fold.open.includes(s.id) && (
-                    <button class="sess child fold" style={depth > 0 ? `padding-left:${16 + (depth + 1) * 14}px` : ''} onClick={() => (fold.open = fold.open.filter((x) => x !== s.id))}>
-                        <span class="elbow" aria-hidden="true" />
-                        <span class="dim">fold the ended ones</span>
-                    </button>
-                )}
+                <button class="sess-over" aria-expanded={open ? 'true' : 'false'} onClick={() => (ui.endedOpen = open ? ui.endedOpen.filter((x) => x !== g.id) : [...ui.endedOpen, g.id])}>
+                    {open ? 'Fold' : '+'} {g.over.length} ended{open ? '' : `: ${names}${g.over.length > 3 ? '…' : ''}`}{cost > 0 ? ` (${money(cost)})` : ''}
+                </button>
+                {open && g.over.slice(0, 60).map((s) => Row(s, 1))}
             </>
         );
     };
 
+    const head = scope === 'all' && some ? 'Sessions in every project' : p ? `${p.name} sessions` : 'Sessions';
+    const lead = coordinatorOf(ui.project);
+    const sub = scope === 'all' && some ? 'Grouped by project. Pick one to read and steer it.' : one.rows.length === 0 ? 'Nobody works here right now.' : lead ? `Workers sit under the coordinator${p ? ' of this project' : ''}.` : `${one.rows.length === 1 ? 'One session' : `${one.rows.length} sessions`}, no coordinator.`;
     return (
-        <div class="sess-page">
+        <div class={`sess-page ${ui.spawning || cur ? 'has-sel' : ''}`}>
+            {Header(
+                head,
+                sub,
+                <>
+                    {Seg(
+                        'Which sessions',
+                        some && !p ? [['all', `All projects ${total}`]] : [['one', `${p?.name ?? 'All'} ${one.rows.length}`], ['working', `Working ${one.working}`], ...(some ? ([['all', `All projects ${total}`]] as ['all', string][]) : [])],
+                        scope,
+                        (v) => (ui.sessScope = v),
+                    )}
+                    <button class="btn primary" onClick={() => (ui.spawning = true)} title="Start a session on one of the machines, or in the cloud">
+                        {Icon('plus', 16)} New session{p ? ` in ${p.name}` : ''}
+                    </button>
+                </>,
+                p ? { of: tileOf(p.id) } : undefined,
+            )}
             <div class={`split sess-split ${ui.spawning || cur ? 'has-sel' : ''}`}>
                 <section class="card list-pane" aria-label="Session list">
-                    {/* What the page header held, at the top of the list (as Claude's sidebar has New chat). */}
-                    <div class="list-top">
-                        <div class="list-title-row">
-                            <h1 class="list-title">Sessions</h1>
-                            <button class="btn primary sm" onClick={() => (ui.spawning = true)} title="Start a session on a runner">
-                                {Icon('plus', 16)} New
-                            </button>
-                        </div>
-                        <div class="seg seg-full" role="group" aria-label="Filter sessions">
-                            {(['active', 'ended', 'all'] as const).map((f) => (
-                                <button key={f} aria-pressed={ui.sessFilter === f ? 'true' : 'false'} class={ui.sessFilter === f ? 'on' : ''} onClick={() => (ui.sessFilter = f)}>
-                                    {f === 'all' ? `All ${all.length}` : f === 'active' ? `Active ${active}` : `Ended ${all.length - active}`}
-                                </button>
-                            ))}
-                        </div>
-                    </div>
                     <div class="list-scroll">
-                    {all.length === 0 && (
-                        <div class="empty-row">
-                            {st.runners.length === 0 ? 'No runners yet. On a machine: crew runner --root ~/code' : 'No sessions yet.'}
-                        </div>
-                    )}
-                    {all.length > 0 && shown.length === 0 && <div class="empty-row">No {ui.sessFilter} sessions.</div>}
-                    {shown.map((s) => (
-                        <div key={s.id} class="sess-group">
-                            {Item(s, 0)}
-                        </div>
-                    ))}
+                        {groups.map((g) => (
+                            <div key={g.id || 'none'}>
+                                {groups.length > 1 && (
+                                    <div class="sess-head" style={`border-top-color:${g.tile.color}`}>
+                                        {Tile(g.tile)}
+                                        <span class="strong grow">{g.tile.name}</span>
+                                        <span class="xs dim">{g.rows.length === 0 ? 'nobody' : `${g.working} working, ${g.idle} idle`}</span>
+                                    </div>
+                                )}
+                                {g.rows.filter((r) => scope !== 'working' || ['working', 'starting', 'cloud'].includes(r.s.status)).map((r) => Row(r.s, r.depth))}
+                                {g.rows.length === 0 && groups.length === 1 && (
+                                    <div class="empty-row">{st.runners.length === 0 ? 'No machines yet. On one: crew runner --root ~/code' : `No sessions${p ? ` in ${p.name}` : ''} yet.`}</div>
+                                )}
+                                {Over(g)}
+                            </div>
+                        ))}
                     </div>
-                    <div class="list-foot dim sm">
+                    <div class="list-foot dim xs">
                         <span>
-                            {liveRunners.value.length} runner{liveRunners.value.length === 1 ? '' : 's'} · {money(today)} today
+                            {liveRunners.value.length} machine{liveRunners.value.length === 1 ? '' : 's'}, {money(today)} today
                         </span>
-                        {all.length - active > 0 && (
+                        {over.length > 0 && (
                             <button
                                 class="btn sm ghost"
                                 title="Take every ended session (failed, exited, lost) off the hub"
                                 onClick={() => {
-                                    const ids = st.sessions.filter((x) => ended(x)).map((x) => x.id);
-                                    if (confirm(`Remove ${ids.length} ended session${ids.length === 1 ? '' : 's'}? Their transcripts go; handover notes stay.`)) act('session-remove', { ids }).then(refresh);
+                                    const ids = over.map((x) => x.id);
+                                    if (confirm(`Remove ${ids.length} ended session${ids.length === 1 ? '' : 's'}${p && scope !== 'all' ? ` of ${p.name}` : ''}? Their transcripts go; handover notes stay.`)) act('session-remove', { ids }).then(refresh);
                                 }}
                             >
-                                Clear {all.length - active} ended
+                                Clear {over.length} ended
                             </button>
                         )}
                     </div>
                 </section>
 
                 <section class="card detail-pane" aria-label="Session">
-                    {ui.spawning || !cur ? SpawnOrEmpty(!ui.spawning) : Detail(cur, kids.get(cur.id) ?? [])}
+                    {ui.spawning || !cur ? SpawnOrEmpty(!ui.spawning) : cur.role === 'own' ? Own(cur) : Detail(cur, workersOf(cur))}
                 </section>
             </div>
         </div>
     );
 }
 
+function findSession(id: string): Session | null {
+    if (!id) return null;
+    const s = st.sessions.find((x) => x.id === id);
+    if (s) return s;
+    const c = st.cloudStarts.find((x) => x.id === id);
+    if (c) return cloudAsSession(c);
+    const a = st.agents.find((x) => x.name === id);
+    if (!a) return null;
+    // A session's own crew name opens the session.
+    const by = st.sessions.find((x) => x.agent === id) ?? null;
+    return by ?? ownAsSession(a);
+}
+
+function workersOf(s: Session): Session[] {
+    return tree([...st.sessions, ...st.cloudStarts.map(cloudAsSession)], st.handoffs).kids.get(s.id) ?? [];
+}
+
+/** Whose session it is, what it was told, and the way into another project. */
+function ProjectStrip(cur: Session) {
+    if (st.projects.length === 0) return null;
+    const p = projectOf(cur.project);
+    const names = p ? startMemories(p.id) : [];
+    const size = names.reduce((n, m) => n + m.text.length, 0);
+    const own = names.filter((m) => m.project).map(memoryName);
+    const read = [names.some((m) => !m.project) ? 'owner' : '', own.length > 0 ? `${p?.name}’s memories` : ''].filter(Boolean).join(' and ');
+    const others = openProjects.value.filter((x) => x.row.id !== cur.project);
+    return (
+        <div class="strip">
+            {Tile(p ? tileOf(p.id) : NO_PROJECT)}
+            <span class="sm strip-text">
+                {p ? (
+                    <>
+                        <b>{p.name}</b> <span class="muted">session. {read ? `${cur.role === 'cloud' ? 'It was given' : cur.role === 'own' ? 'It can read' : 'It read'} ${read} (${chars(size)} characters) and hears` : 'It hears'} only {p.name}.</span>
+                    </>
+                ) : (
+                    <>
+                        <b>No project.</b> <span class="muted">No messages and no memories reach it until you place it.</span>
+                    </>
+                )}
+            </span>
+            {others.length > 0 &&
+                (ui.moving ? (
+                    <span class="row-gap">
+                        <select class="btn-select" aria-label="Move it to" value="" onChange={(e: Event) => moveWho(cur.agent || cur.id, (e.target as HTMLSelectElement).value)}>
+                            <option value="">Move it, and what it started, to…</option>
+                            {others.map((x) => <option key={x.row.id} value={x.row.id}>{x.row.name}</option>)}
+                        </select>
+                        <button class="btn sm ghost" onClick={() => (ui.moving = false)}>Cancel</button>
+                    </span>
+                ) : (
+                    <button class="btn sm" onClick={() => (ui.moving = true)}>{p ? 'Move to another project' : 'Put it in a project'}</button>
+                ))}
+        </div>
+    );
+}
+
+/** A session in someone's own terminal: what it says it does, and a message to it. */
+function Own(cur: Session) {
+    const a = st.agents.find((x) => x.name === cur.id);
+    return (
+        <div class="detail">
+            <div class="detail-top own">
+                <div class="top-row">
+                    <button class="btn sm ghost back" onClick={backToSessions} aria-label="All sessions">←</button>
+                    <h2 class="detail-title mono">{cur.id}</h2>
+                    {Chip(sessionTone(cur), cur.status === 'working' ? 'there' : 'quiet')}
+                </div>
+                {Facts([['Machine', `${cur.runner} (${osLabel(cur.os)})`], ['Folder', cur.dir || 'not said'], ['Subscription', cur.profile || 'default'], ['Tags', a?.tags.join(', ') || 'none'], ['Last seen', `${ago(cur.updated, now.value)} ago`]])}
+            </div>
+            {ProjectStrip(cur)}
+            <div class="tab-body grow">
+                <div>
+                    <div class="xs dim">It says</div>
+                    <div>{a?.status || 'Nothing yet.'}</div>
+                </div>
+                <div class="muted sm">It runs in a terminal of your own, so its chat isn’t here. It hears messages while its crew watch runs.</div>
+            </div>
+            <div class="composer-wrap">
+                <form
+                    class="composer"
+                    onSubmit={async (e: Event) => {
+                        e.preventDefault();
+                        if (talk.text.trim() && (await act('send', { to: cur.id, text: talk.text }))) talk.text = '';
+                    }}
+                >
+                    <label class="sr-only" for="own-box">Message to {cur.id}</label>
+                    <textarea id="own-box" rows={1} placeholder={`Message to ${cur.id}`} model={() => talk.text} onInput={(e: Event) => grow(e.target as HTMLTextAreaElement)} />
+                    <button class="send" type="submit" disabled={!talk.text.trim()} aria-label="Send">{Icon('arrow', 18)}</button>
+                </form>
+            </div>
+        </div>
+    );
+}
+
+const Facts = (list: [string, string][]) => (
+    <dl class="facts">
+        {list.map(([k, v]) => (
+            <div key={k}>
+                <dt>{k}</dt>
+                <dd title={v}>{v}</dd>
+            </div>
+        ))}
+    </dl>
+);
+
 function SpawnOrEmpty(empty: boolean) {
     if (empty) {
         return (
             <div class="empty-pane">
-                <p>Select a session to follow it, talk to it, or stop it.</p>
+                <p>Pick a session to follow it, talk to it, or stop it.</p>
                 <button class="btn" onClick={() => (ui.spawning = true)}>
                     {Icon('plus', 16)} Start a new session
                 </button>
@@ -216,7 +337,8 @@ function SpawnOrEmpty(empty: boolean) {
                 ← All sessions
             </button>
             <div class="pane-title">
-                <h2>New session</h2>
+                {ui.project && Tile(tileOf(ui.project))}
+                <h2>New session{ui.project ? ` in ${projectOf(ui.project)?.name ?? ''}` : ''}</h2>
                 <button type="button" class="icon-btn" aria-label="Close" onClick={() => (ui.spawning = false)}>
                     {Icon('x', 16)}
                 </button>
@@ -226,8 +348,9 @@ function SpawnOrEmpty(empty: boolean) {
                 <textarea rows={6} placeholder="Goal, what's ruled out, files to look at, and when it counts as done." model={() => sp.prompt} />
             </label>
             <div class="fields">
+                {ProjectField(() => sp.project)}
                 <label class="field">
-                    Runner
+                    Machine
                     <select model={() => sp.on}>
                         <option value="">{liveRunners.value.length === 1 ? liveRunners.value[0].name : 'Choose…'}</option>
                         {st.runners.map((r) => (
@@ -235,13 +358,13 @@ function SpawnOrEmpty(empty: boolean) {
                                 {r.name} ({osLabel(r.os)})
                             </option>
                         ))}
-                        <option value={CLOUD}>Claude Code cloud (started by a runner)</option>
+                        <option value={CLOUD}>In the cloud (Claude Code on the web)</option>
                     </select>
                 </label>
                 <label class="field">
-                    Profile
-                    <select model={() => sp.profile} title="Claude Code profile (subscription)">
-                        <option value="">Runner's default</option>
+                    Subscription
+                    <select model={() => sp.profile}>
+                        <option value="">The machine's default</option>
                         <option value="any">Any ready (most usage left)</option>
                         {profiles.map((p) => (
                             <option key={`${p.runner}/${p.name}`} value={p.name} disabled={p.state !== 'ready'}>
@@ -253,8 +376,8 @@ function SpawnOrEmpty(empty: boolean) {
                 <label class="field">
                     Permission mode
                     <select model={() => sp.mode}>
-                        <option value="">bypassPermissions (default)</option>
-                        {MODES.filter((m) => m !== 'bypassPermissions').map((m) => (
+                        <option value="">{projectOf(ui.project)?.mode ? `Project default (${projectOf(ui.project)?.mode})` : 'Default (bypassPermissions)'}</option>
+                        {MODES.map((m) => (
                             <option key={m} value={m}>
                                 {m}
                             </option>
@@ -279,12 +402,12 @@ function SpawnOrEmpty(empty: boolean) {
             {sp.on === CLOUD ? (
                 <label class="field">
                     Repository
-                    <input placeholder="Default: the hub's (CREW_CLOUD_REPO or its PR ledger repo)" model={() => sp.repo} />
+                    <input placeholder={projectOf(ui.project) ? `Default: ${projectOf(ui.project)?.cloudRepo || projectOf(ui.project)?.repo || 'none set'}` : "Default: the project's"} model={() => sp.repo} />
                 </label>
             ) : (
                 <label class="field">
-                    Directory
-                    <input placeholder="Default: the runner's first root" model={() => sp.dir} />
+                    Folder
+                    <input class="mono" placeholder={projectOf(ui.project)?.dirs.length ? `One of ${projectOf(ui.project)?.name}'s folders, e.g. ${projectOf(ui.project)?.dirs[0]}` : "Default: the machine's first root"} model={() => sp.dir} />
                 </label>
             )}
             <div>
@@ -589,6 +712,13 @@ function SubagentStrip(cur: Session) {
     );
 }
 
+/** "you", or the session that started it and what it is. */
+function whoStarted(s: Session): string {
+    if (!s.by || s.by === 'operator') return 'you';
+    const boss = st.sessions.find((x) => x.agent === s.by);
+    return `${short(s.by)}${boss?.role === 'coordinator' ? ' (coordinator)' : ''}`;
+}
+
 function Detail(cur: Session, workers: Session[]) {
     const live = !ended(cur);
     // Asked to wind down and hand over, and it hasn't (nor been told otherwise since): shown for
@@ -658,7 +788,6 @@ function Detail(cur: Session, workers: Session[]) {
             {label}
         </button>
     );
-    const relieve = () => act('relieve', { session: cur.id });
     const handOver = () => confirm(live ? `Hand ${cur.id} over now, from its transcript?` : `Continue ${cur.id}'s work in a new session?`) && act('relieve', { session: cur.id, force: true }).then(refresh);
     return (
         <div class="detail">
@@ -669,15 +798,10 @@ function Detail(cur: Session, workers: Session[]) {
                     </button>
                     <span class="mono dim">{cur.id}</span>
                     <h2 class="detail-title" title={cur.title}>
-                        {cur.title || '(untitled)'}
+                        {cur.role === 'coordinator' ? `${projectOf(cur.project)?.name ?? ''} coordinator`.trim().replace(/^c/, 'C') : cur.title || '(untitled)'}
                     </h2>
                     <span class={`chip st-${cur.status}`}>{STATUS_TEXT[cur.status] ?? cur.status}</span>
                     <span class="top-actions">
-                        {cur.status === 'working' && (
-                            <button class="btn sm" onClick={() => act('interrupt', { session: cur.id })} title="Stop the current turn; the session stays">
-                                Interrupt
-                            </button>
-                        )}
                         <details class="menu">
                             <summary class="btn sm ghost" aria-label="More actions">
                                 {Icon('menu', 16)}
@@ -707,22 +831,17 @@ function Detail(cur: Session, workers: Session[]) {
                             </div>
                             ) : (
                             <div class="menu-list" role="menu">
-                                {live && (
-                                    <button role="menuitem" title="Ask it to wind down: commit, write notes, hand over to a fresh session" onClick={relieve}>
-                                        Relieve (it hands over)
+                                {cur.continues && (
+                                    <button role="menuitem" onClick={() => go('sessions', cur.continues as string)}>
+                                        Open {cur.continues}, which it continues
                                     </button>
                                 )}
                                 <button role="menuitem" onClick={handOver}>
                                     {live ? 'Hand over now, from its transcript' : 'Continue in a new session'}
                                 </button>
-                                {live && (
-                                    <button role="menuitem" onClick={() => confirm(`Stop ${cur.id}?`) && act('stop', { session: cur.id })}>
-                                        Stop
-                                    </button>
-                                )}
-                                {live && (
-                                    <button role="menuitem" class="danger" onClick={() => confirm(`Kill ${cur.id} now?`) && act('kill', { session: cur.id })}>
-                                        Kill now, mid-step
+                                {live && cur.role !== 'coordinator' && !coordinatorOf(cur.project ?? '') && (
+                                    <button role="menuitem" title="What is sent to the coordinator reaches it" onClick={() => act('coordinator-set', { session: cur.id }).then(refresh)}>
+                                        Make it the coordinator
                                     </button>
                                 )}
                                 {!live && (
@@ -739,25 +858,21 @@ function Detail(cur: Session, workers: Session[]) {
                         </details>
                     </span>
                 </div>
-                <div class="top-facts dim sm">
-                    {cloud && <span class="pill cloud">cloud</span>}
-                    {cloud && cur.agent && <span class="mono">as {cur.agent}</span>}
-                    <span>{cur.runner}</span>
-                    <span>{cur.profile || 'default'}</span>
-                    <span>{cloud ? (cur.model ? modelLabel(cur.model) : 'default model') : sessionModel(cur)}</span>
-                    {!cloud && <span>{money(cur.cost)}</span>}
-                    {page && (
-                        <a href={page} target="_blank" rel="noreferrer">
-                            open on claude.ai {Icon('external', 11)}
-                        </a>
-                    )}
-                    {(cur.context ?? 0) > 0 && <span>{tok(cur.context ?? 0)} context</span>}
-                    {cur.continues && (
-                        <a href={`#/sessions/${cur.continues}`} onClick={(e: Event) => { e.preventDefault(); go('sessions', cur.continues as string); }}>
-                            continues {cur.continues}
-                        </a>
-                    )}
-                </div>
+                {Facts(cloud ? [
+                    ['Runs', 'in the cloud'],
+                    ['Repository', cur.dir],
+                    ['Subscription', cur.profile || 'default'],
+                    ['Model', cur.model ? modelLabel(cur.model) : 'the routine’s default'],
+                    ['Started by', whoStarted(cur)],
+                    ['Crew name', cur.agent || 'not joined yet'],
+                ] : [
+                    ['Machine', cur.runner],
+                    ['Subscription', cur.profile || 'default'],
+                    ['Model', sessionModel(cur)],
+                    ['Started by', whoStarted(cur)],
+                    ['So far', (cur.context ?? 0) > 0 ? `${money(cur.cost)}, ${tok(cur.context ?? 0)} in context` : money(cur.cost)],
+                    ['Permission mode', cur.mode || 'default'],
+                ])}
                 <nav class="tabs" role="tablist" aria-label="Session">
                     {TabBtn('chat', 'Chat')}
                     {TabBtn('details', 'Details')}
@@ -765,6 +880,8 @@ function Detail(cur: Session, workers: Session[]) {
                     {handoffs.length > 0 && TabBtn('handoffs', `Handoffs ${handoffs.length}`)}
                 </nav>
             </div>
+
+            {ProjectStrip(cur)}
 
             {tab === 'chat' && (
                 <div class="chat">
@@ -905,7 +1022,7 @@ function Composer(cur: Session, live: boolean, winding: boolean) {
                 <textarea
                     id="say-box"
                     rows={1}
-                    placeholder={live ? `Reply to ${cur.id}…` : `Say something to resume ${cur.id}…`}
+                    placeholder={live ? `Message to ${cur.id}${cur.project ? ` in ${projectOf(cur.project)?.name ?? ''}` : ''}` : `Say something to resume ${cur.id}`}
                     model={() => talk.text}
                     onPaste={onPaste}
                     onInput={(e: Event) => grow(e.target as HTMLTextAreaElement)}
@@ -923,6 +1040,14 @@ function Composer(cur: Session, live: boolean, winding: boolean) {
             {talk.error && (
                 <div class="err send-err" role="alert">
                     Not sent: {talk.error}. Your message is still in the box; Enter tries again.
+                </div>
+            )}
+            {live && (
+                <div class="controls steer">
+                    <button class="btn sm" disabled={cur.status !== 'working'} onClick={() => act('interrupt', { session: cur.id })} title="Stops the turn it is on; the session stays">Interrupt</button>
+                    <button class="btn sm" onClick={() => confirm(`Stop ${cur.id}? A message resumes it later.`) && act('stop', { session: cur.id }).then(refresh)}>Stop</button>
+                    <button class="btn sm" title="It winds down: commits, writes notes, and a fresh session takes over" onClick={() => act('relieve', { session: cur.id }).then(refresh)}>Hand over</button>
+                    <button class="btn sm danger push" title="Ends it at once, mid-step" onClick={() => confirm(`Kill ${cur.id} now, mid-step?`) && act('kill', { session: cur.id }).then(refresh)}>Kill session</button>
                 </div>
             )}
             <div class="composer-foot dim sm">
@@ -964,9 +1089,6 @@ function grow(el: HTMLTextAreaElement) {
 }
 
 
-
-// Which ended groups are unfolded (by parent session id).
-const fold = signal({ open: [] as string[] });
 
 function summary(list: Session[]): string {
     const n = new Map<string, number>();

@@ -4,7 +4,7 @@
 // the asker said so, decided after a while with its recommendation. The answer reaches the asker as
 // an ANSWER line on its watch, which wakes a session that is waiting.
 
-import { Store, Question, QuestionOption, CrewError, OPERATOR } from "./store";
+import { Store, Question, QuestionOption, CrewError, OPERATOR, Relay } from "./store";
 import { coordinatorOf, ended } from "./fleet";
 
 // How long the first decider (a coordinator) has before a question goes to a person by itself.
@@ -62,7 +62,7 @@ export function firstDecider(st: Store, who: string, toPerson: bool): string {
   if (me != null && me.by !== OPERATOR && me.by !== "" && me.by !== who) {
     return me.by;
   }
-  const c = coordinatorOf(st);
+  const c = coordinatorOf(st, st.projectOf(who));
   if (c != null && c.agent !== who && (me == null || (me.role ?? "") !== "coordinator")) {
     return c.agent;
   }
@@ -89,6 +89,10 @@ export function ask(st: Store, who: string, question: string, options: QuestionO
     decideAt: decideAfterMs > 0 ? now + decideAfterMs : 0,
     status: "open", answer: "", choice: 0, answeredBy: "", answeredAt: 0,
   };
+  const of = st.projectOf(who);
+  if (of !== "") {
+    q.project = of;
+  }
   const all = st.s.questions ?? [];
   all.push(q);
   // Keep the open ones and the last 50 answered.
@@ -109,6 +113,14 @@ export function ask(st: Store, who: string, question: string, options: QuestionO
   return q;
 }
 
+// A message to another project whose rules say "ask me first" (Project.between): a person allows it.
+export function askRelay(st: Store, r: Relay, now: i64): Question {
+  const text = `May this go to the ${st.projectName(r.project)} project's coordinator? ${r.text}`;
+  const q = ask(st, r.from, text, [{ label: "Send it", description: "" }, { label: "Don't send it", description: "" }], 0, 0, now, true);
+  q.relay = r;
+  return q;
+}
+
 export function getQuestion(st: Store, id: i64): Question {
   const q = (st.s.questions ?? []).find((x) => x.id === id);
   if (q == null) {
@@ -126,6 +138,17 @@ export function answer(st: Store, who: string, id: i64, choice: i64, text: strin
   if (choice < 0 || choice > q.options.length) {
     throw new CrewError(400, `q${id} has options 1 to ${q.options.length}`);
   }
+  const relay = q.relay;
+  if (relay != null && (!st.manages(who) || who === q.from)) {
+    throw new CrewError(403, `q${id} asks a person whether a message may leave its project: the operator answers it`);
+  }
+  if (st.projectOf(who) !== st.projectOf(q.from) && who !== (q.to ?? "") && !st.manages(who)) {
+    throw new CrewError(403, `q${id} is from ${st.projectName(st.projectOf(q.from))}; you work in ${st.projectName(st.projectOf(who))}`);
+  }
+  const share = q.share;
+  if (share != null && (!st.manages(who) || who === q.from)) {
+    throw new CrewError(403, `q${id} asks a person for more of a machine than the project's share: the operator answers it`);
+  }
   const said = choice > 0 ? `${q.options[choice - 1].label}${text.trim() !== "" ? ` (${text.trim()})` : ""}` : text.trim();
   if (said === "") {
     throw new CrewError(400, "which option, or what answer?");
@@ -136,6 +159,17 @@ export function answer(st: Store, who: string, id: i64, choice: i64, text: strin
   q.answeredBy = who;
   q.answeredAt = now;
   st.emit(now, "answer", who, q.from, 0, `q${id} (${q.question}): ${said}`);
+  if (relay != null && choice === 1) {
+    st.deliver(relay, now);
+  }
+  if (share != null && choice === 1) {
+    const p = st.project(share.project);
+    if (p != null) {
+      const all = p.grants ?? [];
+      all.push({ runner: share.runner.clone(), at: now });
+      p.grants = all;
+    }
+  }
   // The coordinator that passed it on hears the answer too.
   const via = q.escalatedBy ?? "";
   if (via !== "" && via !== who && via !== q.from) {
@@ -152,6 +186,9 @@ export function escalate(st: Store, who: string, id: i64, note: string, now: i64
   }
   if ((q.to ?? "") === "") {
     throw new CrewError(409, `q${id} is already with a person`);
+  }
+  if (st.projectOf(who) !== st.projectOf(q.from) && who !== (q.to ?? "") && !st.manages(who)) {
+    throw new CrewError(403, `q${id} is from ${st.projectName(st.projectOf(q.from))}; you work in ${st.projectName(st.projectOf(who))}`);
   }
   toPerson(st, q, who, note.trim(), now);
   return q;

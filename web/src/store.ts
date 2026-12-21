@@ -17,10 +17,14 @@ import { MODEL_CHOICES, EFFORT_CHOICES, modelLabel,
     type Alert,
     type HandoffRecord,
     type LoginRecord,
-    type PrRow, type CoordinatorSetup, type Memory, type Question, type Todo, type CloudStart, type HubInfo , type Stats } from './api';
+    RpcError,
+    type PrRow, type CoordinatorSetup, type Memory, type Question, type Todo, type CloudStart, type HubInfo , type Stats, type Projects, type ProjectRow, type PrSync,
+    type SetupPlan, type SetupDone, type ProjectPatch } from './api';
 
-export type View = 'overview' | 'sessions' | 'tasks' | 'prs' | 'fleet';
-export const VIEWS: View[] = ['overview', 'sessions', 'tasks', 'prs', 'fleet'];
+// A project's own pages, and the ones every project shares.
+export type View = 'home' | 'overview' | 'sessions' | 'tasks' | 'prs' | 'messages' | 'memory' | 'settings' | 'fleet' | 'setup' | 'new';
+export const PAGES: View[] = ['overview', 'sessions', 'tasks', 'prs', 'messages', 'memory', 'settings'];
+export const VIEWS: View[] = ['home', ...PAGES, 'fleet', 'setup', 'new'];
 
 export const st = signal({
     agents: [] as Agent[],
@@ -38,12 +42,15 @@ export const st = signal({
     prs: [] as PrRow[],
     prsSyncedAt: 0,
     prsSyncNote: '',
+    prSyncs: [] as PrSync[],
+    loaded: false, // the first snapshot is in
     coordinatorSetup: null as CoordinatorSetup | null,
     cloudStarts: [] as CloudStart[],
     memories: [] as Memory[],
     questions: [] as Question[],
     contextLimit: 500000,
     coordinatorTodos: [] as Todo[],
+    projects: [] as Projects, // none: the hub works as one
     notify: false, // browser notifications for new alerts
     publicUrl: '',
     defaultModel: '', // the crew's default model ('' = each subscription's)
@@ -67,7 +74,8 @@ export function modelChoices(): [string, string][] {
     const d = st.defaultModel;
     return MODEL_CHOICES.map(([v, l]) => [v, v === '' && d ? `Crew default (${modelLabel(d)})` : l]);
 }
-export type FleetTab = 'machines' | 'members' | 'subs' | 'stats' | 'updates';
+export type FleetTab = 'shares' | 'machines' | 'members' | 'subs' | 'stats' | 'updates';
+export const FLEET_TABS: FleetTab[] = ['shares', 'machines', 'members', 'subs', 'stats', 'updates'];
 
 // Fleet > Stats: the hub's samples and day totals, read when the tab shows (and every minute).
 export const stats = signal({ data: null as Stats | null, at: 0, loading: false });
@@ -85,22 +93,28 @@ export async function loadStats(force = false) {
 }
 
 export const ui = signal({
-    view: 'overview' as View,
+    view: 'home' as View,
+    project: '', // the project whose page is open ('' = Home, Fleet, or a page over all of them)
+    sheet: '' as '' | 'projects' | 'more', // phones and tablets: the sheet that is open
     task: 0, // task id in the Tasks side panel (0: the new-task form)
     filter: '', // agent name the task board is narrowed to
     session: '', // session id in the Sessions detail pane
-    sessFilter: 'active' as 'all' | 'active' | 'ended',
+    sessScope: 'one' as 'one' | 'working' | 'all', // the list: this project, only who works, every project
+    endedOpen: [] as string[], // projects whose ended sessions are unfolded in the list
+    moving: false, // the open session is being moved to another project
     sessTab: 'chat' as SessTab, // the session page's tab: the chat first
-    fleetTab: 'machines' as FleetTab, // the Fleet page's tab
+    fleetTab: 'shares' as FleetTab, // the Fleet page's tab
+    answering: 0, // Home: the question whose answers are open
+    msgFilter: 'all' as 'all' | 'handoff' | 'outside', // Messages: which ones
+    memory: '', // Memory: the one that is open (its ref, velt/crew)
     showGone: false, // Fleet > Members: the agents not seen for half an hour too
     spawning: false, // the Sessions pane shows the start form
     prAll: false, // PRs: every open one, not only what is due
-    prClosed: [] as string[], // PR groups folded away
     compose: false, // narrow screens: the new-task form instead of the board
 });
 
 export const tr = signal({ id: '', lines: [] as Line[], last: 0 });
-export const sp = signal({ on: '', dir: '', mode: '', model: '', effort: '', profile: '', prompt: '', repo: '' });
+export const sp = signal({ on: '', dir: '', mode: '', model: '', effort: '', profile: '', prompt: '', repo: '', project: '' });
 // The message box: its text, and images pasted or dropped into it (sent with the next message).
 export type Pasted = { mediaType: string; data: string; preview: string };
 export const talk = signal({ text: '', images: [] as Pasted[], busy: false, error: '' });
@@ -180,8 +194,10 @@ export async function onDrop(ev: DragEvent) {
         await addImages(files);
     }
 }
-export const form = signal({ title: '', body: '', to: 'coordinator', os: '', tags: '', model: '' });
+export const form = signal({ title: '', body: '', to: 'coordinator', os: '', tags: '', model: '', project: '' });
+// Fleet > Members: to anyone. A project's Messages page: to someone in it.
 export const msg = signal({ to: 'all', text: '' });
+export const pmsg = signal({ to: 'coordinator', text: '', busy: false });
 // Signing a profile in again from here: the runner gets a link without opening a browser,
 // you open it (any device), sign in, and paste the code claude.ai shows.
 export const lg = signal({ key: '', id: '', url: '', status: '', note: '', code: '' });
@@ -191,28 +207,51 @@ export const now = computed(() => clock.now + st.skew);
 
 // ---------- derived ----------
 
-export const agents = computed(() => st.agents.filter((a) => a.name !== OPERATOR));
+// Narrowed to the project picked at the top (everything, without projects or with all of them).
+export const inProject = (x: { project?: string }) => !ui.project || (x.project ?? '') === ui.project;
+export const projectName = (id: string | undefined) => st.projects.find((p) => p.row.id === id)?.row.name ?? id ?? '';
+/** What to label things with when several projects show at once. */
+export const label = (x: { project?: string }) => (st.projects.length > 0 && !ui.project ? projectName(x.project) || 'no project' : '');
+export const projectOf = (id: string | undefined): ProjectRow | undefined => st.projects.find((p) => p.row.id === id)?.row;
+/** Those in use: an archived one is off the sidebar. */
+export const openProjects = computed(() => st.projects.filter((p) => !p.row.archived));
+export const agents = computed(() => st.agents.filter((a) => a.name !== OPERATOR && inProject(a)));
+export const sessions = computed(() => st.sessions.filter(inProject));
+export const cloudStarts = computed(() => st.cloudStarts.filter(inProject));
+export const tasks = computed(() => st.tasks.filter(inProject));
 export const activeAlerts = computed(() => {
     const rank = (a: Alert) => (a.severity === 'critical' ? 2 : a.severity === 'warning' ? 1 : 0);
     return st.alerts.filter((a) => a.resolvedAt === 0).sort((a, b) => Number(a.acked) - Number(b.acked) || rank(b) - rank(a) || b.lastAt - a.lastAt);
 });
 export const unackedAlerts = computed(() => activeAlerts.value.filter((a) => !a.acked));
 export const liveRunners = computed(() => st.runners.filter((r) => now.value - r.lastSeen < 90000));
-export const activeSessions = computed(() => st.sessions.filter((s) => !ended(s)));
-export const duePrs = computed(() => st.prs.filter((p) => p.due));
-export const openTasks = computed(() => st.tasks.filter((t) => t.status === 'open'));
-export const claimedTasks = computed(() => st.tasks.filter((t) => t.status === 'claimed'));
+export const activeSessions = computed(() => sessions.value.filter((s) => !ended(s)));
+/** The repository a project's `#n` means: its own, else the hub's. */
+export const repoOf = (project: string): string => (project ? projectOf(project)?.repo ?? '' : st.repo);
+export const repo = computed(() => repoOf(ui.project));
+/** A project's open pull requests, as far as the hub follows them. */
+export const prsOf = (project: string): PrRow[] => {
+    if (!project) return st.prs;
+    const r = repoOf(project).toLowerCase();
+    return r ? st.prs.filter((p) => (p.repo || st.repo).toLowerCase() === r) : [];
+};
+export const prs = computed(() => prsOf(ui.project));
+export const duePrs = computed(() => prs.value.filter((p) => p.due));
+// What happened in the picked project, and what concerns every one.
+export const events = computed(() => st.events.filter((e) => !e.project || inProject(e)));
+export const openTasks = computed(() => tasks.value.filter((t) => t.status === 'open'));
+export const claimedTasks = computed(() => tasks.value.filter((t) => t.status === 'claimed'));
 export const agentTasks = (name: string) => st.tasks.filter((t) => t.claimedBy === name && t.status === 'claimed');
 
 // Task ids are not PR numbers; a "#n" in a task title could be either. Taken as GitHub refs
 // only when a repo is configured.
-export const ghUrl = (n: number) => (st.repo ? `https://github.com/${st.repo}/issues/${n}` : '');
-export const prUrl = (n: number) => (st.repo ? `https://github.com/${st.repo}/pull/${n}` : '');
+export const ghUrl = (n: number, project = ui.project) => (repoOf(project) ? `https://github.com/${repoOf(project)}/issues/${n}` : '');
+export const prUrl = (p: PrRow) => (p.repo || st.repo ? `https://github.com/${p.repo || st.repo}/pull/${p.number}` : '');
 
 // Latest GitHub line per ref, so an agent's PR shows "PUSH", "MERGED", "QUEUE FAIL"...
 export const ghByRef = computed(() => {
     const m = new Map<number, CrewEvent>();
-    for (const e of st.events) {
+    for (const e of events.value) {
         if (e.kind !== 'gh') continue;
         for (const x of (e.text.match(/#\d+/g) ?? [])) m.set(Number(x.slice(1)), e);
     }
@@ -221,15 +260,80 @@ export const ghByRef = computed(() => {
 
 // ---------- navigation ----------
 
-function readHash() {
-    const [view, arg] = location.hash.replace(/^#\/?/, '').split('/');
-    ui.view = VIEWS.includes(view as View) ? (view as View) : 'overview';
-    if (ui.view === 'sessions' && arg) pickSession(decodeURIComponent(arg), true);
-    if (ui.view === 'tasks') ui.task = Number(arg) || 0;
+// Addresses: #/home, #/p/<project>/<page>[/<what>], #/fleet/<tab>. A hub without projects, or a
+// list over all of them, leaves the project out: #/sessions/s12.
+export function hashFor(view: View, arg = '', project = ui.project): string {
+    let of = PAGES.includes(view) ? project : '';
+    // A session or a task opens in its own project.
+    if (arg && view === 'sessions') of = projectOfWho(arg) ?? of;
+    if (arg && view === 'tasks') of = st.tasks.find((t) => String(t.id) === arg)?.project ?? of;
+    if (view === 'overview' && !of) return '#/home';
+    return `#${of ? `/p/${encodeURIComponent(of)}` : ''}/${view}${arg ? `/${encodeURIComponent(arg)}` : ''}`;
 }
 
-export function go(view: View, arg = '') {
-    const h = `#/${view}${arg ? `/${encodeURIComponent(arg)}` : ''}`;
+/** The project of a session (s12, c3) or an agent's name; undefined when nobody is called that. */
+export function projectOfWho(id: string): string | undefined {
+    const s = st.sessions.find((x) => x.id === id || x.agent === id) ?? st.cloudStarts.find((x) => x.id === id || (x.agent !== '' && x.agent === id)) ?? st.agents.find((x) => x.name === id);
+    return s ? s.project ?? '' : undefined;
+}
+
+function readHash() {
+    const parts = location.hash.replace(/^#\/?/, '').split('/').map((x) => decodeURIComponent(x));
+    let project = '';
+    if (parts[0] === 'p') {
+        project = parts[1] ?? '';
+        parts.splice(0, 2);
+        if (!parts[0]) parts[0] = 'overview';
+    }
+    let view: View = VIEWS.includes(parts[0] as View) ? (parts[0] as View) : 'home';
+    const arg = parts[1] ?? '';
+    if (!PAGES.includes(view)) project = '';
+    if (!project && (view === 'overview' || view === 'settings')) view = 'home';
+    if (ui.project !== project) {
+        ui.project = project;
+        co.open = false;
+        mem.editing = '';
+        ui.memory = '';
+        ui.filter = '';
+        ui.compose = false;
+        ui.spawning = false;
+        form.to = 'coordinator';
+        pmsg.to = 'coordinator';
+        if (view === 'sessions' && !arg) ui.session = '';
+        if (ui.sessScope === 'working') ui.sessScope = 'one';
+    }
+    ui.sheet = '';
+    ui.moving = false;
+    ui.view = view;
+    if (view === 'sessions' && arg) pickSession(arg, true);
+    if (view === 'tasks') ui.task = Number(arg) || 0;
+    if (view === 'memory' && arg) ui.memory = arg;
+    if (view === 'fleet') ui.fleetTab = FLEET_TABS.includes(arg as FleetTab) ? (arg as FleetTab) : 'shares';
+    if (st.loaded) enter();
+}
+
+// What a page needs once the hub's snapshot is in: its own project, its drafts, its messages.
+function enter() {
+    if (ui.project && !projectOf(ui.project)) return go('home');
+    if (!ui.project && st.projects.length > 0) {
+        const of = ui.view === 'sessions' && ui.session ? projectOfWho(ui.session) : ui.view === 'tasks' && ui.task ? st.tasks.find((t) => t.id === ui.task)?.project : '';
+        if (of) {
+            history.replaceState(history.state, '', hashFor(ui.view, ui.view === 'sessions' ? ui.session : String(ui.task), of));
+            ui.project = of;
+        }
+    }
+    // Wide screens show the list and one session: the coordinator, until another is picked.
+    if (ui.view === 'sessions' && !ui.session && !ui.spawning && window.innerWidth >= 900) {
+        const lead = coordinatorOf(ui.project);
+        if (lead) pickSession(lead.id, true);
+    }
+    if (ui.view === 'settings') openSettings();
+    if (ui.view === 'setup') loadSetup();
+    if (['home', 'overview', 'messages'].includes(ui.view)) loadMessages();
+}
+
+export function go(view: View, arg = '', project = ui.project) {
+    const h = hashFor(view, arg, project);
     if (location.hash === h) readHash();
     else location.hash = h;
     window.scrollTo(0, 0);
@@ -258,11 +362,19 @@ export async function refresh() {
     st.questions = s.questions ?? [];
     st.contextLimit = s.contextLimit ?? 500000;
     st.coordinatorTodos = s.coordinatorTodos ?? [];
+    st.projects = s.projects ?? [];
+    st.prSyncs = s.prSyncs ?? [];
     st.publicUrl = s.publicUrl ?? '';
     st.defaultModel = s.defaultModel ?? '';
     st.defaultEffort = s.defaultEffort ?? '';
     st.hub = s.hub ?? null;
     if (st.pageBuild === null && s.hub) st.pageBuild = s.hub.build;
+    if (!st.loaded) {
+        st.loaded = true;
+        enter();
+    } else if (['home', 'overview', 'messages'].includes(ui.view)) {
+        loadMessages();
+    }
     return s.last;
 }
 
@@ -349,20 +461,42 @@ export async function ackAll() {
 
 // ---------- tasks ----------
 
+/** The form's "a new session" choice: the task is posted and a session is started for it. */
+export const NEW_SESSION = '__new__';
+
 export async function post(ev: Event) {
     ev.preventDefault();
     if (!form.title.trim()) return;
-    const ok = await act('post', {
-        title: form.title,
-        body: form.body,
-        to: form.to,
-        os: form.to === 'coordinator' ? '' : form.os,
-        tags: form.to === 'coordinator' ? [] : form.tags.split(',').map((t) => t.trim()).filter(Boolean),
-        model: form.model,
-    });
-    if (ok) {
-        form.$set({ title: '', body: '', to: form.to, os: form.os, tags: form.tags, model: form.model });
+    const fresh = form.to === NEW_SESSION;
+    const lead = form.to === 'coordinator';
+    try {
+        const t = await rpc<Task>('post', {
+            title: form.title,
+            body: form.body,
+            // Yours until the session for it runs, so nobody else takes it meanwhile.
+            to: fresh ? OPERATOR : form.to,
+            os: lead ? '' : form.os,
+            tags: lead || fresh ? [] : form.tags.split(',').map((x) => x.trim()).filter(Boolean),
+            model: form.model,
+            project: ui.project || form.project,
+        });
+        st.error = '';
+        form.title = '';
+        form.body = '';
         ui.compose = false;
+        if (fresh) await startForTask(t);
+        await refresh();
+    } catch (e) {
+        st.error = (e as Error).message;
+    }
+}
+
+/** Starts a session for an open task, on any machine and subscription with room. */
+export async function startForTask(t: Task) {
+    const s = await spawnAsking({ task: t.id, profile: 'any', ...(t.os ? { os: t.os } : {}) });
+    if (s) {
+        await refresh();
+        go('sessions', s.id);
     }
 }
 
@@ -370,6 +504,32 @@ export async function send(ev: Event) {
     ev.preventDefault();
     if (!msg.text.trim()) return;
     if (await act('send', { to: msg.to, text: msg.text })) msg.text = '';
+}
+
+// ---------- a project's messages ----------
+
+export const said = signal({ project: '', list: [] as CrewEvent[], loaded: false });
+
+export async function loadMessages() {
+    const project = ui.project;
+    try {
+        const list = await rpc<CrewEvent[]>('messages', { project: project || 'all' });
+        if (project === ui.project) said.$set({ project, list, loaded: true });
+    } catch {
+        // a hub without this call: the page says there are none
+        if (project === ui.project) said.$set({ project, list: [], loaded: true });
+    }
+}
+
+export async function sendToProject(ev: Event) {
+    ev.preventDefault();
+    if (!pmsg.text.trim() || pmsg.busy) return;
+    pmsg.busy = true;
+    if (await act('send', { to: pmsg.to, text: pmsg.text, project: ui.project })) {
+        pmsg.text = '';
+        await loadMessages();
+    }
+    pmsg.busy = false;
 }
 
 // ---------- sessions ----------
@@ -423,7 +583,8 @@ export async function follow() {
 
 async function followOnce() {
     const id = ui.session;
-    if (!id) return;
+    // Someone's own terminal is in the list too: crew has no transcript of it.
+    if (!id || (st.loaded && !st.sessions.some((s) => s.id === id) && !st.cloudStarts.some((c) => c.id === id))) return;
     if (tr.id !== id) tr.$set({ id, lines: [], last: 0 });
     try {
         const s = await rpc<Session>('session', { session: id, since: tr.last });
@@ -442,8 +603,8 @@ async function followOnce() {
 }
 
 export function backToSessions() {
-    ui.session = '';
     ui.spawning = false;
+    if (window.innerWidth < 900) ui.session = '';
     go('sessions');
 }
 
@@ -451,23 +612,29 @@ export function pickSession(id: string, keep = false) {
     if (ui.session === id && keep) return;
     ui.session = id;
     ui.spawning = false;
+    ui.moving = false;
     tr.$set({ id: '', lines: [], last: 0 });
     follow();
 }
 
 // ---------- the coordinator ----------
 
-// The live coordinator: the newest session with the role that isn't on its way out.
-export const coordinator = computed(() => {
-    const live = st.sessions.filter((s) => s.role === 'coordinator' && !ended(s) && s.status !== 'stopping');
+// The live coordinator (the picked project's): the newest session with the role that isn't on its way out.
+export function coordinatorOf(project: string): Session | null {
+    const live = st.sessions.filter((s) => (s.project ?? '') === project && s.role === 'coordinator' && !ended(s) && s.status !== 'stopping');
     return live.length > 0 ? live[live.length - 1] : null;
-});
+}
+export const coordinator = computed(() => coordinatorOf(ui.project));
+
+// How its last one was started, and what it has not followed up.
+export const coordinatorSetup = computed(() => (ui.project ? st.projects.find((p) => p.row.id === ui.project)?.row.setup ?? null : st.coordinatorSetup));
+export const coordinatorTodos = computed(() => (ui.project ? st.projects.find((p) => p.row.id === ui.project)?.todos ?? [] : st.coordinatorTodos));
 
 // The start form, filled from how the last one was started.
 export const co = signal({ open: false, on: '', dir: '', profile: 'any', model: '', prompt: '', tags: 'maintainer,github', busy: false, keep: true });
 
 export function openCoordinatorForm() {
-    const s = st.coordinatorSetup;
+    const s = coordinatorSetup.value;
     co.on = s?.runner ?? liveRunners.value[0]?.name ?? '';
     // A folder that doesn't look like a path (damaged on the hub) is left empty: the runner's first root.
     co.dir = s?.dir && /^(\/|~|[A-Za-z]:[\\/])/.test(s.dir) ? s.dir : '';
@@ -484,8 +651,8 @@ export async function startCoordinator(ev?: Event) {
     co.busy = true;
     try {
         const s = await rpc<Session>('spawn', {
-            on: co.on, dir: co.dir, profile: co.profile, model: co.model, text: co.prompt, title: 'coordinator',
-            role: 'coordinator', tags: co.tags.split(',').map((t) => t.trim()).filter((t) => t !== ''), force: true, keep: co.keep,
+            on: co.on, force: true, dir: co.dir, profile: co.profile, model: co.model, text: co.prompt, title: 'coordinator',
+            role: 'coordinator', tags: co.tags.split(',').map((t) => t.trim()).filter((t) => t !== ''), keep: co.keep, project: ui.project,
         });
         co.open = false;
         st.error = '';
@@ -507,8 +674,8 @@ export async function restartCoordinator() {
 // ---------- decisions ----------
 
 // For you: open and not with a coordinator. With a coordinator: shown, but not yours yet.
-export const openQuestions = computed(() => st.questions.filter((q) => q.status === 'open' && !q.to).sort((a, b) => a.at - b.at));
-export const withLead = computed(() => st.questions.filter((q) => q.status === 'open' && !!q.to));
+export const openQuestions = computed(() => st.questions.filter((q) => q.status === 'open' && !q.to && inProject(q)).sort((a, b) => a.at - b.at));
+export const withLead = computed(() => st.questions.filter((q) => q.status === 'open' && !!q.to && inProject(q)));
 export const other = signal({ id: 0, text: '', busy: 0 });
 
 export async function answerQuestion(id: number, choice: number, text = '') {
@@ -526,23 +693,195 @@ export async function answerQuestion(id: number, choice: number, text = '') {
 
 // ---------- memories ----------
 
-export const MEMORY_NAMES = ['coordinator', 'crew'];
-export const mem = signal({ editing: '', text: '', busy: false });
+// As the hub names them: velt/crew with projects (shared/owner for the ones all share), crew without.
+export const memoryRef = (m: { name: string; project?: string }) => (st.projects.length === 0 ? m.name : `${m.project || 'shared'}/${m.name}`);
+// The ones to show: each shown project's two, written or not, and what else there is.
+export const memoryRefs = computed(() => {
+    const of = st.projects.length === 0 ? [''] : st.projects.map((p) => p.row.id).filter((id) => !ui.project || id === ui.project);
+    const main = of.flatMap((project) => ['crew', 'coordinator'].map((name) => memoryRef({ name, project })));
+    const rest = st.memories.filter((m) => !m.project || inProject(m)).map(memoryRef).filter((r) => !main.includes(r));
+    return [...main, ...rest];
+});
+export const mem = signal({ editing: '', text: '', busy: false, name: '', copying: false });
+/** The page's "New memory" form. */
+export const NEW_MEMORY = '__new__';
 
 export function editMemory(name: string) {
     mem.editing = name;
-    mem.text = st.memories.find((m) => m.name === name)?.text ?? '';
+    mem.text = st.memories.find((m) => memoryRef(m) === name)?.text ?? '';
 }
 
 export async function saveMemory(ev?: Event) {
     ev?.preventDefault();
     if (!mem.editing || mem.busy) return;
     mem.busy = true;
-    if (await act('memory-set', { title: mem.editing, text: mem.text })) {
+    const fresh = mem.editing === NEW_MEMORY;
+    const title = fresh ? memoryRef({ name: mem.name.trim(), project: ui.project }) : mem.editing;
+    if (fresh && !mem.name.trim()) st.error = 'give the memory a name';
+    else if (fresh && st.memories.some((m) => memoryRef(m) === title)) st.error = `there is a memory ${title} already`;
+    else if (await act('memory-set', { title, text: mem.text })) {
         mem.editing = '';
+        ui.memory = title;
         await refresh();
     }
     mem.busy = false;
+}
+
+export async function copyMemoryTo(m: Memory, to: string) {
+    mem.copying = false;
+    if (to && (await act('memory-copy', { title: m.name, from: m.project ?? '', to }))) await refresh();
+}
+
+// ---------- projects ----------
+
+// The settings page's draft: a copy of the project, saved as a whole.
+export const set = signal({
+    id: '', name: '', repo: '', follow: 'on', dirs: [] as string[], between: 'coordinators', shares: {} as Record<string, number>, some: false, profiles: [] as string[],
+    model: '', mode: '', cloudRepo: '', coOn: '', coDir: '', coProfile: '', coPrompt: '', coKeep: false, busy: false, saved: 0,
+});
+
+export function openSettings() {
+    const p = projectOf(ui.project);
+    if (!p) return;
+    const c = p.setup;
+    set.$set({
+        id: p.id, name: p.name, repo: p.repo, follow: p.follow, dirs: [...p.dirs], between: p.between, shares: Object.fromEntries(p.shares.map((s) => [s.runner, s.max])),
+        some: p.profiles.length > 0, profiles: [...p.profiles], model: p.model, mode: p.mode, cloudRepo: p.cloudRepo,
+        coOn: c?.runner ?? '', coDir: c?.dir ?? '', coProfile: c?.profile ?? '', coPrompt: c?.prompt ?? '', coKeep: c?.keep ?? false, busy: false, saved: 0,
+    });
+}
+
+export async function saveSettings(ev?: Event) {
+    ev?.preventDefault();
+    const p = projectOf(set.id);
+    if (!p || set.busy) return;
+    set.busy = true;
+    const patch: ProjectPatch = {
+        name: set.name, repo: set.repo.trim(), dirs: set.dirs.map((d) => d.trim()).filter(Boolean), between: set.between, follow: set.follow,
+        shares: Object.entries(set.shares).filter(([, max]) => max > 0).map(([runner, max]) => ({ runner, max })),
+        profiles: set.some ? [...set.profiles] : [], model: set.model, mode: set.mode, cloudRepo: set.cloudRepo.trim(),
+    };
+    if (set.coOn && set.coPrompt.trim()) {
+        patch.setup = { ...(p.setup ?? { tags: ['maintainer', 'github'] }), runner: set.coOn, dir: set.coDir.trim(), profile: set.coProfile, prompt: set.coPrompt, keep: set.coKeep } as CoordinatorSetup;
+    }
+    const ok = await act('project-set', { project: set.id, patch });
+    set.busy = false;
+    if (ok) {
+        await refresh();
+        openSettings();
+        set.saved = Date.now();
+    }
+}
+
+export async function archiveProject(id: string, on: boolean) {
+    if (on && !confirm(`Archive ${projectName(id)}? Its coordinator stops and it leaves the sidebar. Its memories, tasks and history stay, and you can bring it back from Fleet.`)) return;
+    if (await act('project-archive', { project: id, keep: on })) {
+        await refresh();
+        go(on ? 'home' : 'overview', '', id);
+    }
+}
+
+export async function moveWho(who: string, to: string) {
+    ui.moving = false;
+    if (!to || !(await act('project-move', { session: who, project: to }))) return;
+    await refresh();
+    if (ui.view === 'sessions') go('sessions', ui.session);
+}
+
+// The New project page.
+export const np = signal({ repo: '', name: '', dirs: {} as Record<string, string>, from: '', lead: false, on: '', prompt: '', busy: false });
+
+export function newProject(repo = '', name = '', dir = '', runner = '') {
+    np.$set({ repo, name, dirs: dir && runner ? { [runner]: dir } : {}, from: '', lead: false, on: '', prompt: '', busy: false });
+    go('new');
+}
+
+/** "velt" from "Velt", as a project's id. */
+export const idFor = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 31);
+
+export async function createProject(ev: Event) {
+    ev.preventDefault();
+    if (np.busy) return;
+    const name = np.name.trim() || np.repo.trim().replace(/\.git$/, '').split('/').pop() || '';
+    const id = idFor(name);
+    if (!id) {
+        st.error = 'a project needs a repository or a name';
+        return;
+    }
+    np.busy = true;
+    const dirs = Object.values(np.dirs).map((d) => d.trim()).filter(Boolean);
+    if (await act('project-add', { title: id, text: np.name.trim() || name, repo: np.repo.trim(), dirs, from: np.from })) {
+        await refresh();
+        if (np.lead) {
+            const on = np.on || Object.keys(np.dirs).find((r) => np.dirs[r].trim()) || liveRunners.value[0]?.name || '';
+            await spawnAsking({
+                on, dir: (np.dirs[on] ?? '').trim(), profile: 'any', role: 'coordinator', title: 'coordinator', tags: ['maintainer', 'github'], keep: true, project: id,
+                text: np.prompt.trim() || defaultLead(np.name.trim() || name),
+            });
+            await refresh();
+        }
+        go('overview', '', id);
+    }
+    np.busy = false;
+}
+
+export const defaultLead = (name: string) =>
+    `You are the coordinator of the ${name} project. Read crew memory coordinator, see what is in flight (crew sessions, crew tasks, crew prs), and carry on.`;
+
+// Sorting a hub that worked as one into projects: the hub suggests, you change it here, it moves
+// everything in one step.
+export const setup = signal({ plan: null as SetupPlan | null, loading: false, error: '', edit: '', done: null as SetupDone | null });
+
+export async function loadSetup() {
+    if (setup.loading) return;
+    setup.loading = true;
+    setup.edit = '';
+    setup.done = null;
+    try {
+        setup.plan = await rpc<SetupPlan>('setup-plan');
+        setup.error = '';
+    } catch (e) {
+        setup.error = (e as Error).message;
+    }
+    setup.loading = false;
+}
+
+export async function applySetup() {
+    const plan = setup.plan;
+    if (!plan || setup.loading) return;
+    setup.loading = true;
+    try {
+        const done = await rpc<SetupDone>('setup-apply', { setup: plan });
+        st.error = '';
+        await refresh();
+        setup.done = done;
+        if (done.problems.length === 0) go('home');
+    } catch (e) {
+        st.error = (e as Error).message;
+    }
+    setup.loading = false;
+}
+
+export async function forgetRunner(name: string) {
+    if (confirm(`Take ${name} off the list? It comes back by itself if its runner starts again.`) && (await act('forget-runner', { on: name }))) await refresh();
+}
+
+/** Starts a session; when the hub refuses for a reason you can override (a share, a full machine), it asks you. */
+export async function spawnAsking(args: Record<string, unknown>): Promise<Session | null> {
+    try {
+        const s = await rpc<Session>('spawn', args);
+        st.error = '';
+        return s;
+    } catch (e) {
+        const why = (e as Error).message;
+        if (e instanceof RpcError && e.status === 409 && why.includes('--force') && !args.force) {
+            const short = why.split(/; (?:start it anyway|crew |--force)/)[0];
+            if (confirm(`${short[0].toUpperCase()}${short.slice(1)}.\n\nStart it anyway?`)) return spawnAsking({ ...args, force: true });
+            return null;
+        }
+        st.error = why;
+        return null;
+    }
 }
 
 export async function spawnSession(ev: Event) {
@@ -551,7 +890,7 @@ export async function spawnSession(ev: Event) {
     if (sp.on === CLOUD) {
         // A Claude Code cloud session: a runner with that profile starts it; it joins the crew.
         try {
-            await rpc<CloudStart>('cloud-spawn', { text: sp.prompt, model: sp.model, profile: sp.profile || 'any', repo: sp.repo });
+            await rpc<CloudStart>('cloud-spawn', { text: sp.prompt, model: sp.model, profile: sp.profile || 'any', repo: sp.repo, project: ui.project || sp.project });
             sp.prompt = '';
             st.error = '';
             await refresh();
@@ -561,15 +900,11 @@ export async function spawnSession(ev: Event) {
         }
         return;
     }
-    try {
-        const s = await rpc<Session>('spawn', { on: sp.on, dir: sp.dir, mode: sp.mode, model: sp.model, effort: sp.effort, profile: sp.profile, text: sp.prompt });
-        sp.prompt = '';
-        st.error = '';
-        await refresh();
-        go('sessions', s.id);
-    } catch (e) {
-        st.error = (e as Error).message;
-    }
+    const s = await spawnAsking({ on: sp.on, dir: sp.dir, mode: sp.mode, model: sp.model, effort: sp.effort, profile: sp.profile, text: sp.prompt, project: ui.project || sp.project });
+    if (!s) return;
+    sp.prompt = '';
+    await refresh();
+    go('sessions', s.id);
 }
 
 export async function sayToSession(ev: Event) {
@@ -710,13 +1045,6 @@ export async function updateRunners(on: string, force = false) {
     }
 }
 
-// ---------- PR groups ----------
-
-export function togglePrGroup(status: string) {
-    ui.prClosed = ui.prClosed.includes(status) ? ui.prClosed.filter((s) => s !== status) : [...ui.prClosed, status];
-    save('crew.prClosed', JSON.stringify(ui.prClosed));
-}
-
 // ---------- lifecycle ----------
 
 let tick: ReturnType<typeof setInterval> | undefined;
@@ -725,11 +1053,6 @@ let tail: ReturnType<typeof setInterval> | undefined;
 export function start() {
     stopped = false;
     st.notify = load('crew.notify') === '1' && typeof Notification !== 'undefined' && Notification.permission === 'granted';
-    try {
-        ui.prClosed = JSON.parse(load('crew.prClosed') || '["WAITING AUTHOR","DRAFT"]');
-    } catch {
-        ui.prClosed = ['WAITING AUTHOR', 'DRAFT'];
-    }
     readHash();
     window.addEventListener('hashchange', readHash);
     loop();

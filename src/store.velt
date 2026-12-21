@@ -12,8 +12,51 @@ export type Agent = {
   lastSeen: i64;
   profile?: string; // the Claude Code profile (CLAUDE_CONFIG_DIR) the session runs under
   link?: string; // a cloud session's page on claude.ai
+  repo?: string; // owner/name of the checkout it works in, when it said
   lastWatch?: i64; // when its `crew watch` last long-polled; 0 or missing: it never ran one
+  project?: string; // the project it works in ("" = none yet)
 };
+
+// A project: its own sessions, tasks, messages, memories and coordinator. Machines and
+// subscriptions are shared by all of them. A hub with no projects works as one (nothing is
+// scoped); from the first one on, what has no project reaches nobody until it is placed.
+export type Project = {
+  id: string; // velt
+  name: string; // Velt
+  repo: string; // owner/name ("" = none)
+  dirs: string[]; // its folders, on any machine: a session that joins from one belongs to it
+  // What may cross to and from other projects' coordinators: "coordinators" | "ask" | "none".
+  between: string;
+  created: i64;
+  coordinator?: CoordinatorSetup; // how its last coordinator was started
+  keeperTries?: i64[]; // when the hub last brought it back (keeper.velt)
+  color?: string; // what the dashboard shows it in
+  // Its open pull requests: "" or "on" (the coordinator is reminded), "quiet" (listed, no
+  // reminders), "off".
+  follow?: string;
+  // How many sessions each machine keeps for it (shares.velt); a machine not listed keeps none.
+  shares?: Share[];
+  profiles?: string[]; // the subscriptions its sessions may use; [] = every one crew may use
+  // What its sessions start with when nobody says; "" = the crew's default.
+  model?: string;
+  mode?: string;
+  cloudRepo?: string; // where its cloud sessions work, when it isn't `repo`
+  archived?: i64; // since when; 0 = it isn't
+  grants?: Grant[]; // sessions a person allowed beyond its share, not started yet
+};
+
+// Sessions a machine keeps for a project.
+export type Share = { runner: string; max: i64 };
+export type Grant = { runner: string; at: i64 };
+
+// Where an agent that has left worked, so it comes back to the same project.
+export type Placed = { name: string; project: string };
+
+// A message to another project's coordinator that waits for a person's yes.
+export type Relay = { from: string; project: string; text: string };
+
+// A session a project wants beyond its share of a machine, that waits for a person's yes.
+export type ShareAsk = { project: string; runner: string };
 
 export type Note = { at: i64; by: string; text: string };
 
@@ -33,6 +76,7 @@ export type Task = {
   updated: i64;
   seenBy?: string[]; // who looked at it (crew show) since it finished: its poster's loose end ends
   model?: string; // the model the session doing it should run ("" = the subscription's default)
+  project?: string; // whose task it is: only that project's sessions see and claim it
 };
 
 // `to` null: every agent sees it (filtered by task match for task.new).
@@ -45,6 +89,8 @@ export type Event = {
   task: i64;
   text: string;
   quiet?: bool; // a broadcast that waits for something else to wake a session (it doesn't wake one itself)
+  project?: string; // who hears it, when it isn't for one agent ("" = see fleetWide)
+  origin?: string; // a message from another project: which
 };
 
 // One of a subscription's usage windows (five_hour, seven_day, ...), as Claude Code reports it
@@ -169,11 +215,15 @@ export type Question = {
   to?: string; // the session that decides first (the asker's coordinator); "" = a person
   escalatedBy?: string; // who passed it on to a person
   escalateAt?: i64; // still with `to` then: it goes to a person by itself
+  project?: string; // the asker's
+  relay?: Relay; // "may this message go to the other project?": yes sends it
+  share?: ShareAsk; // "may it start one session more there?": yes allows one
 };
 
 // A memory: a document the hub keeps for sessions to know across sessions, editable by them and
-// on the dashboard. "coordinator" goes to every coordinator, "crew" to every session crew starts.
-export type Memory = { name: string; text: string; updated: i64; by: string };
+// on the dashboard. "coordinator" goes to every coordinator, "crew" to every session crew starts,
+// each project's to its own; "owner" is shared by every project.
+export type Memory = { name: string; text: string; updated: i64; by: string; project?: string };
 
 // How the last coordinator was started, so the dashboard starts the next one the same way.
 export type CoordinatorSetup = { runner: string; dir: string; profile: string; prompt: string; tags: string[]; keep?: bool; model?: string };
@@ -212,6 +262,7 @@ export type Session = {
   role?: string; // "coordinator": the one session the crew's work runs through
   tags?: string[]; // given to it when it joins (a coordinator: maintainer, github)
   relievedAt?: i64; // when it was asked to wind down and hand over
+  project?: string; // the project it works in: its starter's, unless told otherwise
 };
 
 // A handoff: who passed what to whom, with the notes (crew handoffs).
@@ -248,6 +299,7 @@ export type LoginRecord = {
 // What the hub remembers about one open pull request (prs.velt): enough to tell what is due.
 export type PrState = {
   number: i64;
+  repo?: string; // owner/name in lowercase; missing: the hub's repository (crew hub --repo)
   title: string;
   author: string;
   draft: bool;
@@ -274,6 +326,9 @@ export type PrState = {
   otherText?: string;
   crewAt?: i64;
 };
+
+// How reading another repository's pull requests goes (the hub's own is in the prs* fields).
+export type PrSync = { repo: string; at: i64; note: string; tried: i64; reminded: i64; wanted: bool };
 
 // How the crew spends its subscriptions (crew usage policy).
 export type UsagePolicy = {
@@ -322,6 +377,8 @@ export type State = {
   defaultEffort?: string; // crew effort default: the reasoning effort sessions start with ("" = Claude Code's)
   defaultModel?: string; // crew model default: what a spawn, handover, cloud start or resume runs without a model of its own ("" = the subscription's)
   memories?: Memory[];
+  projects?: Project[]; // projects.velt; none = the hub works as one
+  placed?: Placed[];
   questions?: Question[];
   nextQuestion?: i64;
   todoDone?: TodoDone[]; // loose ends an agent said it handled (todos.velt)
@@ -333,6 +390,7 @@ export type State = {
   prsRemindedAt?: i64; // the last DUE reminder
   prsSyncWanted?: bool; // crew prs --sync asked for one now
   prsSyncTriedAt?: i64; // the last try, failed or not
+  prSyncs?: PrSync[]; // the other projects' repositories
   // Since when crew comments carry the <!-- crew --> marker (the hub's first start with it):
   // older comments can't be told apart, so they count as answered.
   prsMarkerSince?: i64;
@@ -428,8 +486,12 @@ export class Store {
   polls: i64 = 0;
   /// Changed since the last save.
   dirty: bool = false;
+  /// Which project was asked to give a machine's place back, and when (shares.velt): "<runner>/<project>".
+  askedBack: Grant[] = [];
   /// Which crew the hub runs (hubupdate.velt): set at start, shown on the dashboard.
   hubSelf: HubSelf = { version: "", build: "", supervised: false, previous: "", dist: "" };
+  /// The repository of the PR ledger and the webhook (crew hub --repo).
+  hubRepo: string = "";
 
   constructor(s: State) {
     this.s = s;
@@ -476,12 +538,141 @@ export class Store {
     return t;
   }
 
-  emit(now: i64, kind: string, from: string, to: string | null, task: i64, text: string): void {
-    this.s.events.push({ seq: this.s.nextSeq, at: now, kind, from, to, task, text });
+  // ---- projects (projects.velt changes them) ----
+
+  projects(): Project[] {
+    return this.s.projects ?? [];
+  }
+
+  /// With no projects everything has project "", so everything is in scope, as before projects.
+  hasProjects(): bool {
+    return (this.s.projects ?? []).length > 0;
+  }
+
+  project(id: string): Project | null {
+    return this.projects().find((p) => p.id === id) ?? null;
+  }
+
+  projectName(id: string): string {
+    return id === "" ? "no project" : (this.project(id)?.name ?? id).clone();
+  }
+
+  // The project an agent works in ("" = none): its session's, what it joined as, its cloud
+  // start's, else where it worked before it left.
+  projectOf(name: string): string {
+    if (!this.hasProjects() || name === "" || name === OPERATOR) {
+      return "";
+    }
+    for (let i = this.sessions.length - 1; i >= 0; i--) {
+      if (this.sessions[i].agent === name) {
+        return (this.sessions[i].project ?? "").clone();
+      }
+    }
+    const a = this.agent(name);
+    if (a != null && (a.project ?? "") !== "") {
+      return (a.project ?? "").clone();
+    }
+    const cloud = (this.s.cloudStarts ?? []).find((c) => c.agent === name && (c.project ?? "") !== "");
+    if (cloud != null) {
+      return (cloud.project ?? "").clone();
+    }
+    return ((this.s.placed ?? []).find((p) => p.name === name)?.project ?? "").clone();
+  }
+
+  // The project a repository belongs to ("owner/name" or its URL).
+  projectForRepo(repo: string): string {
+    const r = repoKey(repo);
+    return r === "" ? "" : (this.projects().find((p) => repoKey(p.repo) === r)?.id ?? "").clone();
+  }
+
+  // Where someone who joins from `dir` belongs: its folder's project, else its checkout's.
+  projectFor(dir: string, repo: string, cloud: bool): string {
+    const p = this.projectForDir(dir, cloud);
+    return p !== "" ? p : this.projectForRepo(repo);
+  }
+
+  archived(id: string): bool {
+    return (this.project(id)?.archived ?? 0) > 0;
+  }
+
+  // The project whose folder `dir` is in (the deepest one wins). A cloud session's checkout has no
+  // folder of yours: /home/user/<repository name> tells.
+  projectForDir(dir: string, cloud: bool = false): string {
+    const d = dirKey(dir);
+    if (d === "") {
+      return "";
+    }
+    let best = "";
+    let depth: i64 = 0;
+    for (const p of this.projects()) {
+      for (const x of p.dirs) {
+        const k = dirKey(x);
+        if (k !== "" && k.length > depth && (d === k || d.startsWith(`${k}/`))) {
+          best = p.id.clone();
+          depth = k.length;
+        }
+      }
+    }
+    if (best === "" && cloud) {
+      const parts = d.split("/");
+      const named = this.projects().filter((p) => p.repo !== "" && parts.includes(repoKey(p.repo).split("/")[1] ?? ""));
+      return named.length === 1 ? named[0].id.clone() : "";
+    }
+    return best;
+  }
+
+  // Whoever arranges projects: the operator, and a person's own session on a machine of theirs
+  // (tagged trusted or maintainer, not started by crew, not in the cloud).
+  manages(name: string): bool {
+    if (name === OPERATOR) {
+      return true;
+    }
+    const a = this.agent(name);
+    return a != null && (a.tags.includes("trusted") || a.tags.includes("maintainer")) && !a.tags.includes("cloud") && !this.sessions.some((x) => x.agent === name);
+  }
+
+  // A session and whoever started it.
+  related(a: string, b: string): bool {
+    return this.sessions.some((x) => (x.agent === a && x.by === b) || (x.agent === b && x.by === a)) ||
+      (this.s.cloudStarts ?? []).some((c) => (c.agent === a && c.by === b) || (c.agent === b && c.by === a));
+  }
+
+  // An event for a project, or for everyone in the fleet (machines and subscriptions are shared).
+  inScope(e: Event, mine: string): bool {
+    if (!this.hasProjects()) {
+      return true;
+    }
+    const p = e.project ?? "";
+    return p !== "" ? p === mine : fleetWide(e);
+  }
+
+  // `project`: whose event it is; "" works it out from the task, the sender, or the receiver.
+  emit(now: i64, kind: string, from: string, to: string | null, task: i64, text: string, project: string = ""): void {
+    const e: Event = { seq: this.s.nextSeq, at: now, kind, from, to, task, text };
+    if (this.hasProjects()) {
+      const p = project !== "" ? project.clone() : this.eventProject(kind, from, to, task);
+      if (p !== "") {
+        e.project = p;
+      }
+    }
+    this.s.events.push(e);
     this.s.nextSeq++;
     if (this.s.events.length > MAX_EVENTS) {
       this.s.events = this.s.events.slice(this.s.events.length - MAX_EVENTS);
     }
+  }
+
+  private eventProject(kind: string, from: string, to: string | null, task: i64): string {
+    // Shared: every project's coordinator hears of it.
+    if (["usage.low", "profile", "update", "runner"].includes(kind) || (kind === "session.model" && to === COORDINATOR)) {
+      return "";
+    }
+    const t = task > 0 ? this.s.tasks.find((x) => x.id === task) ?? null : null;
+    if (t != null) {
+      return (t.project ?? "").clone();
+    }
+    const p = this.projectOf(from);
+    return p !== "" || to == null || to === COORDINATOR || isGroup(to ?? "") ? p : this.projectOf(to ?? "");
   }
 
   // Every request from an agent refreshes it; join also sets its facts.
@@ -499,13 +690,14 @@ export class Store {
     return a;
   }
 
-  join(name: string, host: string, os: string, tags: string[], dir: string, now: i64, profile: string = "", link: string = ""): Agent {
+  // With projects: an agent keeps the one it has, else it gets the one of the folder it joins from.
+  join(name: string, host: string, os: string, tags: string[], dir: string, now: i64, profile: string = "", link: string = "", repo: string = ""): Agent {
     const was = this.agent(name);
     const isNew = was == null;
     // The same crew name joining from another machine while the first is still live: two sessions
     // act as one (a copy left running, CREW_NAME set twice). The coordinator hears it (crew#48 D1).
     if (was != null && was.host !== "" && host !== "" && was.host !== host && now - was.lastSeen < 120000) {
-      this.emit(now, "msg", "crew", COORDINATOR, 0, `two sessions use the crew name ${name}: one on ${was.host} (seen ${(now - was.lastSeen) / 1000} s ago), one now joining from ${host}. Both get its messages and tasks; stop one, or give it another name (CREW_NAME, crew join <name>)`);
+      this.emit(now, "msg", "crew", COORDINATOR, 0, `two sessions use the crew name ${name}: one on ${was.host} (seen ${(now - was.lastSeen) / 1000} s ago), one now joining from ${host}. Both get its messages and tasks; stop one, or give it another name (CREW_NAME, crew join <name>)`, this.projectOf(name));
     }
     const a = this.touch(name, now);
     a.host = host;
@@ -514,6 +706,13 @@ export class Store {
     a.dir = dir;
     a.profile = profile;
     a.link = link;
+    if (repoKey(repo) !== "") {
+      a.repo = repoKey(repo);
+    }
+    if (this.hasProjects()) {
+      const p = this.projectOf(name);
+      a.project = p !== "" ? p : this.projectFor(dir, a.repo ?? "", tags.includes("cloud"));
+    }
     if (isNew) {
       this.emit(now, "join", name, null, 0, `${name} joined (${os} on ${host})`);
     }
@@ -535,16 +734,29 @@ export class Store {
       this.release(id, name, now, `${name} left`);
       released++;
     }
+    this.rememberPlace(name, this.projectOf(name));
     this.s.agents = this.s.agents.filter((a) => a.name !== name);
     this.rehome(now);
     return released;
   }
 
-  // The current coordinator's crew name ("" when none runs): the newest coordinator session still going.
-  lead(): string {
+  // Keeps where an agent works past its leaving (a resumed session joins again by its name).
+  rememberPlace(name: string, project: string): void {
+    const rest = (this.s.placed ?? []).filter((p) => p.name !== name);
+    if (project !== "") {
+      rest.push({ name: name.clone(), project: project.clone() });
+    }
+    if (rest.length > 0 || this.s.placed != null) {
+      this.s.placed = rest.length > 200 ? rest.slice(rest.length - 200) : rest;
+    }
+  }
+
+  // The current coordinator's crew name ("" when none runs): the project's newest coordinator
+  // session still going.
+  lead(project: string = ""): string {
     let out = "";
     for (const x of this.sessions) {
-      if ((x.role ?? "") === "coordinator" && x.status !== "exited" && x.status !== "failed" && x.status !== "lost" && x.status !== "stopping") {
+      if ((x.role ?? "") === "coordinator" && (x.project ?? "") === project && x.status !== "exited" && x.status !== "failed" && x.status !== "lost" && x.status !== "stopping") {
         out = x.agent;
       }
     }
@@ -553,11 +765,11 @@ export class Store {
 
   // Crew names of coordinator sessions that no longer run (handed over, restarted, stopped), not
   // the one coordinating now: what is addressed to them reaches the coordinator.
-  pastCoordinators(): string[] {
-    const lead = this.lead();
+  pastCoordinators(project: string = ""): string[] {
+    const lead = this.lead(project);
     const out: string[] = [];
     for (const x of this.sessions) {
-      if ((x.role ?? "") !== "coordinator" || x.agent === lead || out.includes(x.agent)) {
+      if ((x.role ?? "") !== "coordinator" || (x.project ?? "") !== project || x.agent === lead || out.includes(x.agent)) {
         continue;
       }
       const name = x.agent;
@@ -568,15 +780,26 @@ export class Store {
     return out;
   }
 
-  // The operator, or whoever coordinates now: the role, not a name, may claim, close, cancel and
-  // reassign any task. Tasks posted by or for an earlier coordinator's name (one that handed
-  // over or was restarted) would otherwise stay open for good (crew#48).
-  overTasks(name: string): bool {
+  // Whether `name` coordinates its project now.
+  isLead(name: string): bool {
+    const lead = this.lead(this.projectOf(name));
+    return lead !== "" && name === lead;
+  }
+
+  // The operator, or whoever coordinates the task's project now: the role, not a name, may claim,
+  // close, cancel and reassign any task. Tasks posted by or for an earlier coordinator's name (one
+  // that handed over or was restarted) would otherwise stay open for good (crew#48).
+  overTasks(name: string, t: Task): bool {
     if (name === OPERATOR) {
       return true;
     }
-    const lead = this.lead();
+    const lead = this.lead(t.project ?? "");
     return lead !== "" && name === lead;
+  }
+
+  // Whether an agent is in the task's project (always, without projects).
+  sameProject(name: string, t: Task): bool {
+    return this.projectOf(name) === (t.project ?? "");
   }
 
   // Whether `name` is still around: joined, or a session crew runs.
@@ -603,9 +826,9 @@ export class Store {
 
   matches(t: Task, a: Agent): bool {
     if (t.to != null) {
-      return t.to === a.name || (t.to === COORDINATOR && a.name === this.lead());
+      return t.to === a.name || (t.to === COORDINATOR && a.name === this.lead(t.project ?? ""));
     }
-    if (t.os != null && t.os !== a.os) {
+    if (!this.sameProject(a.name, t) || (t.os != null && t.os !== a.os)) {
       return false;
     }
     return t.tags.every((tag) => a.tags.includes(tag));
@@ -625,12 +848,19 @@ export class Store {
     return parts.length > 0 ? parts.join(" ") : "anyone";
   }
 
-  post(from: string, title: string, body: string, to: string | null, os: string | null, tags: string[], now: i64, model: string = ""): Task {
+  // `project`: whose task it is, when that isn't the poster's (the operator's has to say, unless
+  // the agent it is for tells).
+  post(from: string, title: string, body: string, to: string | null, os: string | null, tags: string[], now: i64, model: string = "", project: string = ""): Task {
     if (title.trim() === "") {
       throw new CrewError(400, "a task needs a title");
     }
     if (to != null && to !== COORDINATOR && !this.present(to)) {
       throw new CrewError(404, `no agent ${to} (crew who lists them; --to coordinator lets the coordinator pick)`);
+    }
+    const named = to != null && to !== COORDINATOR ? this.projectOf(to ?? "") : "";
+    const p = this.pickProject(from, project, from === OPERATOR ? named : "");
+    if (to != null && to !== COORDINATOR && named !== p) {
+      throw new CrewError(403, `${to} works in ${this.projectName(named)}, this task is ${this.projectName(p)}'s: a task stays in its project`);
     }
     const t: Task = {
       id: this.s.nextTask,
@@ -650,10 +880,43 @@ export class Store {
     if (model !== "") {
       t.model = model;
     }
+    if (p !== "") {
+      t.project = p;
+    }
     this.s.nextTask++;
     this.s.tasks.push(t);
     this.emit(now, "task.new", from, to, t.id, t.title);
     return t;
+  }
+
+  // Which project something `who` starts or posts belongs to: the one asked for, else its own, else
+  // `hint` (what the folder or the receiver says), else the only one there is.
+  pickProject(who: string, asked: string, hint: string = ""): string {
+    const own = this.projectOf(who);
+    if (asked !== "") {
+      const p = this.project(asked);
+      if (p == null) {
+        throw new CrewError(404, `no project ${asked}${this.hasProjects() ? ` (${this.projectIds()})` : ": this hub has none yet (crew project add <id>)"}`);
+      }
+      if (p.id !== own && !this.manages(who)) {
+        throw new CrewError(403, `you work in ${this.projectName(own)}, not in ${p.name}`);
+      }
+      return p.id.clone();
+    }
+    if (own !== "" || !this.hasProjects()) {
+      return own;
+    }
+    if (hint !== "") {
+      return hint.clone();
+    }
+    if (who === OPERATOR && this.projects().length === 1) {
+      return this.projects()[0].id.clone();
+    }
+    throw new CrewError(400, who === OPERATOR ? `which project? (${this.projectIds()})` : `you are in no project yet, so this has none: crew project use <id> (${this.projectIds()}), or --in <id>`);
+  }
+
+  projectIds(): string {
+    return this.projects().map((p) => p.id).join(", ");
   }
 
   // Claims task `id`, or with id 0 the oldest open task that matches the agent.
@@ -671,7 +934,10 @@ export class Store {
         const who = t.claimedBy ?? "nobody";
         throw new CrewError(409, `task #${id} is ${t.status} (by ${who})`);
       }
-      if (!this.matches(t, a) && !this.overTasks(name)) {
+      if (!this.matches(t, a) && !this.overTasks(name, t)) {
+        if (!this.sameProject(name, t)) {
+          throw new CrewError(403, `task #${id} is ${this.projectName(t.project ?? "")}'s; you work in ${this.projectName(this.projectOf(name))}`);
+        }
         throw new CrewError(403, `task #${id} is for ${this.audience(t)}; you are ${a.os} [${a.tags.join(",")}]`);
       }
     }
@@ -685,6 +951,9 @@ export class Store {
 
   note(name: string, id: i64, text: string, now: i64): Task {
     const t = this.task(id);
+    if (!this.sameProject(name, t) && name !== OPERATOR && name !== t.from && name !== t.claimedBy && name !== t.to) {
+      throw new CrewError(403, `task #${id} is ${this.projectName(t.project ?? "")}'s; you work in ${this.projectName(this.projectOf(name))}`);
+    }
     t.notes.push({ at: now, by: name, text });
     t.updated = now;
     // Notes go to the other side: the poster hears from the worker, the worker from the poster.
@@ -699,11 +968,11 @@ export class Store {
       throw new CrewError(409, `task #${id} is already ${t.status}`);
     }
     if (status === "cancelled") {
-      if (name !== t.from && !this.overTasks(name)) {
+      if (name !== t.from && !this.overTasks(name, t)) {
         throw new CrewError(403, `only ${t.from}, the coordinator or the operator can cancel #${id}`);
       }
     } else if (t.claimedBy !== name) {
-      if (!this.overTasks(name)) {
+      if (!this.overTasks(name, t)) {
         throw new CrewError(403, `task #${id} is not claimed by ${name}`);
       }
       // The coordinator closes it for whoever held it (or nobody did).
@@ -742,7 +1011,7 @@ export class Store {
     if (t.status !== "claimed") {
       throw new CrewError(409, `task #${id} is ${t.status}`);
     }
-    if (t.claimedBy !== name && t.from !== name && !this.overTasks(name)) {
+    if (t.claimedBy !== name && t.from !== name && !this.overTasks(name, t)) {
       throw new CrewError(403, `task #${id} is claimed by ${t.claimedBy ?? "nobody"}`);
     }
     this.release(id, name, now, why);
@@ -755,11 +1024,14 @@ export class Store {
     if (t.status !== "open" && t.status !== "claimed") {
       throw new CrewError(409, `task #${id} is ${t.status}`);
     }
-    if (name !== t.from && !this.overTasks(name)) {
+    if (name !== t.from && !this.overTasks(name, t)) {
       throw new CrewError(403, `only ${t.from}, the coordinator or the operator can reassign #${id}`);
     }
     if (to !== "" && to !== COORDINATOR && !this.present(to)) {
       throw new CrewError(404, `no agent ${to}`);
+    }
+    if (to !== "" && to !== COORDINATOR && !this.sameProject(to, t)) {
+      throw new CrewError(403, `${to} works in ${this.projectName(this.projectOf(to))}, #${id} is ${this.projectName(t.project ?? "")}'s: a task stays in its project`);
     }
     if (t.status === "claimed") {
       this.release(id, name, now, to === "" ? "reassigned to anyone" : `reassigned to ${to}`);
@@ -777,47 +1049,129 @@ export class Store {
 
   // A message to one agent, a group (tag:<tag>, machine:<runner>) or all. quiet: a broadcast that
   // doesn't wake anyone by itself (it rides along with the next thing that does).
-  send(from: string, to: string, text: string, now: i64, quiet: bool = false): void {
+  // With projects it stays in the sender's: "coordinator", groups and "all" mean that project's
+  // (the operator's "all" and groups mean everyone, or `project`'s). Another project is reached
+  // only at its coordinator, as <project>:coordinator. Returns a message a person has to allow
+  // first (Project.between), null when it went out.
+  send(from: string, to: string, text: string, now: i64, quiet: bool = false, project: string = ""): Relay | null {
+    const own = this.projectOf(from);
+    let scope = own;
+    const on = this.hasProjects();
+    if (on) {
+      // velt:coordinator, or (the operator) velt:all, velt:tag:mac.
+      const cut = to.indexOf(":");
+      const head = cut > 0 ? to.slice(0, cut) : project;
+      if (head !== "" && !isGroup(to) && (cut > 0 || project !== "")) {
+        if (this.project(head) == null) {
+          throw new CrewError(404, `no project ${head} (${this.projectIds()})`);
+        }
+        if (cut > 0) {
+          to = to.slice(cut + 1);
+        }
+        scope = head;
+      } else if (project !== "") {
+        if (this.project(project) == null) {
+          throw new CrewError(404, `no project ${project} (${this.projectIds()})`);
+        }
+        scope = project;
+      }
+      if (scope !== own && from !== OPERATOR) {
+        if (to !== COORDINATOR) {
+          throw new CrewError(403, `only ${this.projectName(scope)}'s coordinator takes messages from other projects: crew send ${scope}:coordinator "..."`);
+        }
+        return this.cross(from, own, scope, text, now);
+      }
+      if (scope === "" && (to === COORDINATOR || ((to === "all" || isGroup(to)) && from !== OPERATOR))) {
+        const only = from === OPERATOR && this.projects().length === 1;
+        if (!only) {
+          throw new CrewError(409, from === OPERATOR ? `which project's coordinator? ${this.projects().map((p) => `${p.id}:coordinator`).join(", ")}` : `you are in no project yet, so there is nobody to send this to: crew project use <id> (${this.projectIds()})`);
+        }
+        scope = this.projects()[0].id;
+      }
+    }
     if (isGroup(to)) {
       if (groupName(to) === "") {
         throw new CrewError(400, `${to}: name the tag or machine (tag:mac, machine:andii-alien01)`);
       }
-      if (this.s.agents.filter((a) => a.name !== from && inGroup(a, to)).length === 0) {
-        throw new CrewError(404, `nobody in ${to} (crew who lists names, tags and machines)`);
+      if (this.s.agents.filter((a) => a.name !== from && inGroup(a, to) && (!on || scope === "" || this.projectOf(a.name) === scope)).length === 0) {
+        throw new CrewError(404, `nobody in ${to}${on && scope !== "" ? ` in ${this.projectName(scope)}` : ""} (crew who lists names, tags and machines)`);
       }
-    } else if (to !== "all" && to !== COORDINATOR && (this.agent(to) == null || this.pastCoordinators().includes(to))) {
+    } else if (to !== "all" && to !== COORDINATOR) {
+      const theirs = this.projectOf(to);
+      const was = this.pastCoordinators(theirs).includes(to);
+      if (this.agent(to) == null && !was) {
+        throw new CrewError(404, `no agent ${to} (crew who lists them; crew send coordinator reaches whoever coordinates)`);
+      }
+      if (on && from !== OPERATOR && theirs !== own && !this.related(from, to)) {
+        if (theirs !== "" && (was || this.lead(theirs) === to)) {
+          return this.cross(from, own, theirs, text, now);
+        }
+        throw new CrewError(403, `${to} works in ${this.projectName(theirs)}, you in ${this.projectName(own)}: messages stay in their project${theirs !== "" ? ` (${this.projectName(theirs)}'s coordinator takes them: crew send ${theirs}:coordinator "...")` : ""}`);
+      }
       // A coordinator that has handed over or restarted: the message goes to whoever coordinates
       // now, also while the old one's name is still joined (crew#48).
-      if (this.sessions.some((x) => x.agent === to && (x.role ?? "") === "coordinator")) {
-        this.emit(now, "msg", from, COORDINATOR, 0, `(to ${to}, now the coordinator's) ${text}`);
-        return;
+      if (was) {
+        this.emit(now, "msg", from, COORDINATOR, 0, `(to ${to}, now the coordinator's) ${text}`, theirs);
+        return null;
       }
-      throw new CrewError(404, `no agent ${to} (crew who lists them; crew send coordinator reaches whoever coordinates)`);
     }
-    if (to === COORDINATOR && this.lead() === "") {
-      throw new CrewError(409, "no coordinator is running right now");
+    if (to === COORDINATOR && this.lead(scope) === "") {
+      throw new CrewError(409, `no coordinator is running ${on ? `in ${this.projectName(scope)} ` : ""}right now`);
     }
-    this.emit(now, "msg", from, to === "all" ? null : to, 0, text);
+    this.emit(now, "msg", from, to === "all" ? null : to, 0, text, scope);
     if (to === "all" && quiet) {
       this.s.events[this.s.events.length - 1].quiet = true;
     }
+    return null;
   }
 
-  // The events after `since` that `name` should see: addressed to it, or broadcast (new tasks only
-  // when they match it), never its own.
+  // A message into another project: from a coordinator (or a person's own session) to the other
+  // coordinator, if both projects let it.
+  private cross(from: string, own: string, dest: string, text: string, now: i64): Relay | null {
+    if (!this.isLead(from) && !this.manages(from)) {
+      throw new CrewError(403, `only ${own !== "" ? `${this.projectName(own)}'s` : "a project's"} coordinator writes to other projects: tell it (crew send coordinator "...")`);
+    }
+    const rules = [this.project(own)?.between ?? "coordinators", this.project(dest)?.between ?? "coordinators"];
+    if (rules.includes("none")) {
+      throw new CrewError(403, `${this.projectName(rules[0] === "none" ? own : dest)} takes part in no messages between projects (crew project set <id> --between coordinators changes that)`);
+    }
+    if (this.lead(dest) === "") {
+      throw new CrewError(409, `no coordinator is running in ${this.projectName(dest)} right now`);
+    }
+    const r: Relay = { from: from.clone(), project: dest.clone(), text: text.clone() };
+    if (rules.includes("ask")) {
+      return r;
+    }
+    this.deliver(r, now);
+    return null;
+  }
+
+  // The message itself, saying where it comes from (older crews print only its text).
+  deliver(r: Relay, now: i64): void {
+    const own = this.projectOf(r.from);
+    this.emit(now, "msg", r.from, COORDINATOR, 0, `[from ${own !== "" ? `the ${this.projectName(own)} project` : "outside your project"}] ${r.text}`, r.project);
+    this.s.events[this.s.events.length - 1].origin = own;
+  }
+
+  // The events after `since` that `name` should see: addressed to it, or broadcast in its project
+  // (new tasks only when they match it), never its own.
   eventsFor(name: string, since: i64): Event[] {
     const a = this.agent(name);
-    const leads = name === this.lead();
+    const mine = this.projectOf(name);
+    const leads = name === this.lead(mine);
     // Results and notes for a coordinator that has gone reach the one coordinating now (crew#48).
-    const past = leads ? this.pastCoordinators() : [];
+    const past = leads ? this.pastCoordinators(mine) : [];
     return this.s.events.filter((e) => {
       if (e.seq <= since || e.from === name) {
         return false;
       }
       if (e.to != null) {
-        return e.to === name || (leads && (e.to === COORDINATOR || past.includes(e.to ?? ""))) || (a != null && isGroup(e.to ?? "") && inGroup(a, e.to ?? ""));
+        return e.to === name || (leads && ((e.to === COORDINATOR && this.inScope(e, mine)) || past.includes(e.to ?? ""))) || (a != null && isGroup(e.to ?? "") && inGroup(a, e.to ?? "") && this.inScope(e, mine));
       }
       if (e.kind.startsWith("session.")) {
+        return false;
+      }
+      if (name !== OPERATOR && !this.inScope(e, mine)) {
         return false;
       }
       if (e.kind === "gh") {
@@ -838,9 +1192,49 @@ export class Store {
     });
   }
 
+  // What was said in a project ("" = in all of them), and what crossed into or out of it, for the
+  // dashboard's Messages: messages and handovers, crew's own notices left out.
+  messagesOf(project: string, max: i64): Event[] {
+    const all = this.s.events.filter((e) => (e.kind === "msg" || e.kind === "handoff") && e.from !== "crew"
+      && (project === "" || (e.project ?? "") === project || (e.origin ?? "") === project));
+    return all.slice(all.length > max ? all.length - max : 0);
+  }
+
   lastSeq(): i64 {
     return this.s.nextSeq - 1;
   }
+}
+
+// An event of no project that still concerns every project: the machines, the subscriptions, crew's
+// own updates, and what the operator says to everyone. Anything else without a project (a session
+// not placed yet) reaches nobody.
+export function fleetWide(e: Event): bool {
+  return ["runner", "usage.low", "profile", "session.model", "update"].includes(e.kind) || (e.kind === "msg" && e.from === OPERATOR);
+}
+
+// "velt-lang/velt" from a repository's name or URL, to compare them.
+export function repoKey(repo: string): string {
+  return repoName(repo).toLowerCase();
+}
+
+// The same as written (links keep its case). No regular expressions: those can throw, and this
+// runs under the hub's lock.
+export function repoName(repo: string): string {
+  let r = repo.trim();
+  if (r.endsWith(".git")) {
+    r = r.slice(0, r.length - 4);
+  }
+  const parts = r.split("/").filter((x) => x !== "");
+  return parts.length < 2 ? "" : `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+}
+
+// A folder to compare: one kind of slash, lower case (Windows and macOS don't tell cases apart).
+export function dirKey(dir: string): string {
+  let d = dir.trim().split("\\").join("/").toLowerCase();
+  while (d.endsWith("/")) {
+    d = d.slice(0, d.length - 1);
+  }
+  return d;
 }
 
 // tag:<tag> or machine:<runner>: a message to a group of agents.
@@ -885,6 +1279,7 @@ export type CloudStart = {
   session: string; // the cloud session's id (cse_...)
   agent: string; // the crew name it joined as
   error: string;
+  project?: string;
   // Its chat, as its own Stop hook forwards it (crew can't read a cloud session from outside),
   // and what was sent to it from crew.
   lines?: Line[];

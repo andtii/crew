@@ -6,7 +6,7 @@
 // hour; the alerts say when there has been no coordinator for a while.
 
 import { Store, Session, OPERATOR } from "./store";
-import { coordinatorOf, ended, say, spawnSession, runner } from "./fleet";
+import { coordinatorOf, setupOf, ended, say, spawnSession, runner } from "./fleet";
 
 const HOUR: i64 = 3600000;
 const RUNNER_LIVE_MS: i64 = 90000;
@@ -14,14 +14,27 @@ const MAX_TRIES: i64 = 3;
 
 export const RESUME_TEXT = "[crew] The machine or runner restarted and crew resumed you as the coordinator. Start crew watch with the Monitor tool again, run crew todo for what you still have to follow up, check what your workers are doing (crew sessions), and carry on.";
 
-function lastCoordinator(st: Store): Session | null {
+function lastCoordinator(st: Store, project: string): Session | null {
   let out: Session | null = null;
   for (const s of st.sessions) {
-    if ((s.role ?? "") === "coordinator") {
+    if ((s.role ?? "") === "coordinator" && (s.project ?? "") === project) {
       out = s;
     }
   }
   return out;
+}
+
+function triesOf(st: Store, project: string): i64[] {
+  return (project === "" ? st.s.keeperTries : st.project(project)?.keeperTries) ?? [];
+}
+
+function saveTries(st: Store, project: string, tries: i64[]): void {
+  const p = project === "" ? null : st.project(project);
+  if (p != null) {
+    p.keeperTries = tries;
+  } else {
+    st.s.keeperTries = tries;
+  }
 }
 
 function runnerUp(st: Store, name: string, now: i64): bool {
@@ -29,13 +42,24 @@ function runnerUp(st: Store, name: string, now: i64): bool {
   return r != null && now - r.lastSeen < RUNNER_LIVE_MS;
 }
 
-// Every 30 s. Returns what it did ("" = nothing).
+// Every 30 s, each project's own. Returns what it did ("" = nothing).
 export function keepCoordinator(st: Store, now: i64): string {
-  const setup = st.s.coordinator;
-  if (setup == null || !(setup.keep ?? false) || coordinatorOf(st) != null) {
+  const did: string[] = [];
+  for (const id of [""].concat(st.projects().map((p) => p.id.clone()))) {
+    const d = keepOne(st, id, now);
+    if (d !== "") {
+      did.push(d);
+    }
+  }
+  return did.join("; ");
+}
+
+function keepOne(st: Store, project: string, now: i64): string {
+  const setup = setupOf(st, project);
+  if (setup == null || !(setup.keep ?? false) || coordinatorOf(st, project) != null) {
     return "";
   }
-  const last = lastCoordinator(st);
+  const last = lastCoordinator(st, project);
   // Stopped on purpose (crew stop, the dashboard's Stop): it stays stopped.
   if (last != null && last.status === "exited" && last.exit === "stopped") {
     return "";
@@ -44,18 +68,18 @@ export function keepCoordinator(st: Store, now: i64): string {
   if (last != null && !ended(last)) {
     return "";
   }
-  const tries = (st.s.keeperTries ?? []).filter((t) => now - t < HOUR);
+  const tries = triesOf(st, project).filter((t) => now - t < HOUR);
   if (tries.length >= MAX_TRIES) {
-    st.s.keeperTries = tries;
+    saveTries(st, project, tries);
     return "";
   }
   // Resume the last one where it ran, once its runner is back: same conversation, same context.
   if (last != null && last.claudeId !== "" && runnerUp(st, last.runner, now)) {
     tries.push(now);
-    st.s.keeperTries = tries;
+    saveTries(st, project, tries);
     try {
       say(st, OPERATOR, last.id, RESUME_TEXT, now);
-      st.emit(now, "coordinator", "crew", null, 0, `resumed the coordinator ${last.id} (${last.agent}) on ${last.runner}: it had ${last.status}${last.exit !== "" ? ` (${last.exit})` : ""}`);
+      st.emit(now, "coordinator", "crew", null, 0, `resumed the coordinator ${last.id} (${last.agent}) on ${last.runner}: it had ${last.status}${last.exit !== "" ? ` (${last.exit})` : ""}`, project);
       return `resumed ${last.id}`;
     } catch (e) {
       // can't resume it: a fresh one below
@@ -66,10 +90,10 @@ export function keepCoordinator(st: Store, now: i64): string {
     return "";
   }
   tries.push(now);
-  st.s.keeperTries = tries;
+  saveTries(st, project, tries);
   try {
     // What the coordinators before it left running: it takes them over, as in a handover.
-    const olds = st.sessions.filter((x) => (x.role ?? "") === "coordinator" && ended(x)).map((x) => x.agent);
+    const olds = st.sessions.filter((x) => (x.role ?? "") === "coordinator" && (x.project ?? "") === project && ended(x)).map((x) => x.agent);
     const kids = st.sessions.filter((x) => olds.includes(x.by) && !ended(x));
     const posted = st.s.tasks.filter((t) => olds.includes(t.from) && (t.status === "open" || t.status === "claimed"));
     const held = st.s.tasks.filter((t) => t.status === "claimed" && t.claimedBy != null && olds.includes(t.claimedBy ?? ""));
@@ -81,7 +105,7 @@ export function keepCoordinator(st: Store, now: i64): string {
       lines.push(`- task #${t.id} (${t.status}${t.claimedBy != null ? ` by ${t.claimedBy}` : ""}): ${t.title}`);
     }
     const inherit = lines.length > 0 ? `\n\n[crew] You start fresh: the coordinator before you (${last != null ? `${last.id}, ${last.status}` : "gone"}) could not be resumed. You take over what it left (crew sessions, crew tasks; crew memory coordinator-live has its notes):\n${lines.join("\n")}` : "";
-    const s = spawnSession(st, OPERATOR, setup.runner, null, setup.dir, `${setup.prompt}${inherit}`, "", setup.model ?? "", "coordinator", now, setup.profile, true, "coordinator", setup.tags, "", true);
+    const s = spawnSession(st, OPERATOR, setup.runner, null, setup.dir, `${setup.prompt}${inherit}`, "", setup.model ?? "", "coordinator", now, setup.profile, true, "coordinator", setup.tags, "", true, "", project);
     for (const x of kids) {
       x.by = s.agent;
     }
@@ -103,21 +127,21 @@ export function keepCoordinator(st: Store, now: i64): string {
       });
       st.s.handoffs = records.length > 100 ? records.slice(records.length - 100) : records;
     }
-    st.emit(now, "coordinator", "crew", null, 0, `started a new coordinator ${s.id} on ${s.runner}: none was running${last != null ? ` (${last.id} ${last.status})` : ""}; it takes over ${kids.length} session(s), ${posted.length + held.length} task(s)`);
+    st.emit(now, "coordinator", "crew", null, 0, `started a new coordinator ${s.id} on ${s.runner}: none was running${last != null ? ` (${last.id} ${last.status})` : ""}; it takes over ${kids.length} session(s), ${posted.length + held.length} task(s)`, project);
     return `started ${s.id}`;
   } catch (e) {
-    st.emit(now, "coordinator", "crew", null, 0, `could not start a coordinator: ${e.message}`);
+    st.emit(now, "coordinator", "crew", null, 0, `could not start a coordinator: ${e.message}`, project);
     return `failed: ${e.message}`;
   }
 }
 
 // For the alerts: kept, but none running for this long (ms), else 0.
-export function coordinatorDownFor(st: Store, now: i64): i64 {
-  const setup = st.s.coordinator;
-  if (setup == null || !(setup.keep ?? false) || coordinatorOf(st) != null) {
+export function coordinatorDownFor(st: Store, now: i64, project: string = ""): i64 {
+  const setup = setupOf(st, project);
+  if (setup == null || !(setup.keep ?? false) || coordinatorOf(st, project) != null) {
     return 0;
   }
-  const last = lastCoordinator(st);
+  const last = lastCoordinator(st, project);
   if (last != null && last.status === "exited" && last.exit === "stopped") {
     return 0;
   }

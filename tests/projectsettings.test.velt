@@ -1,0 +1,387 @@
+import { emptyState, Store, Session, OPERATOR, ProfileInfo, MachineStats, PrState } from "../src/store";
+import { runnerJoin, forgetRunner, spawnSession, setMemory, getMemory, coordinatorOf, handoff, spawnCloud, setDefaultModel } from "../src/fleet";
+import { addProject, patchProject, archiveProject, copyMemory, copyStart, projectRows } from "../src/projects";
+import { answer } from "../src/questions";
+import { planSetup, applySetup } from "../src/setup";
+import { followed, ledgerRepo, ledgerEvent, mergeSync, prRows, markPr, dueText, dropUnfollowed, syncOf, wantSync } from "../src/prs";
+import { todosFor } from "../src/todos";
+
+function refused(f: () => void throws Error): string {
+  try {
+    f();
+  } catch (e) {
+    return e.message;
+  }
+  return "";
+}
+
+function profile(name: string): ProfileInfo {
+  return { name, note: "", account: name, loggedIn: true, limitedUntil: 0, limit: "" };
+}
+
+function machine(at: i64, room: i64): MachineStats {
+  return { at, cores: 8, load1: 0.0, cpu: 0.1, memTotal: 100, memAvail: 50, diskTotal: 100, diskAvail: 50, sessions: 0, sessionsRss: 0, room, maxSessions: 0 };
+}
+
+function setRoom(st: Store, name: string, at: i64, room: i64): void {
+  const r = st.runners.find((x) => x.name === name);
+  if (r != null) {
+    r.machine = machine(at, room);
+    r.lastSeen = at;
+  }
+}
+
+// Velt and Elmhood on one PC with two subscriptions; the PC keeps 2 sessions for Velt, 1 for Elmhood.
+function two(): Store {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "pc", "win32", ["C:/Dev"], true, [], 0, ["work", "home"], [profile("work"), profile("home")]);
+  addProject(st, OPERATOR, "velt", "Velt", "velt-lang/velt", ["C:\\Dev\\velt"], "", 1);
+  addProject(st, OPERATOR, "elmhood", "Elmhood", "elmhood/app", ["C:\\Dev\\elmhood"], "", 1);
+  patchProject(st, OPERATOR, "velt", { shares: [{ runner: "pc", max: 2 }] });
+  patchProject(st, OPERATOR, "elmhood", { shares: [{ runner: "pc", max: 1 }] });
+  return st;
+}
+
+function start(st: Store, by: string, project: string, now: i64, role: string = "", force: bool = false): Session {
+  const s = spawnSession(st, by, "pc", null, "", "work", "", "", "", now, "work", force, role, [], "", false, "", project);
+  st.join(s.agent, "pc", "win32", [], "", now);
+  return s;
+}
+
+export function test_a_share_is_kept_for_its_project() {
+  const st = two();
+  setRoom(st, "pc", 1, 3);
+  start(st, OPERATOR, "velt", 2);
+  start(st, OPERATOR, "velt", 2);
+  // One place left, and it is Elmhood's: a Velt session is told so and the operator is asked, once.
+  setRoom(st, "pc", 2, 1);
+  const no = refused(() => { start(st, "pc-s1", "velt", 3); });
+  assert(no.includes("its share is 2") && no.includes("kept for Elmhood (1)") && no.includes("q1"));
+  assert(refused(() => { start(st, "pc-s2", "velt", 3); }).includes("q1"));
+  assertEq((st.s.questions ?? []).length, 1);
+  // Not something a session may allow itself.
+  assert(refused(() => { answer(st, "pc-s1", 1, 1, "", 4); }).includes("the operator answers"));
+  // The operator hears it without a question, and may start it anyway.
+  assert(refused(() => { start(st, OPERATOR, "velt", 4); }).includes("--force"));
+  assertEq((st.s.questions ?? []).length, 1);
+  // Elmhood itself starts in its place.
+  const e = start(st, OPERATOR, "elmhood", 5);
+  assertEq(e.project ?? "", "elmhood");
+}
+
+export function test_allow_once_is_for_one_session() {
+  const st = two();
+  setRoom(st, "pc", 1, 3);
+  start(st, OPERATOR, "velt", 2);
+  start(st, OPERATOR, "velt", 2);
+  setRoom(st, "pc", 2, 1);
+  assert(refused(() => { start(st, "pc-s1", "velt", 3); }) !== "");
+  answer(st, OPERATOR, 1, 1, "", 4);
+  start(st, "pc-s1", "velt", 5);
+  setRoom(st, "pc", 5, 1);
+  // The next one asks again.
+  assert(refused(() => { start(st, "pc-s1", "velt", 6); }).includes("q2"));
+  answer(st, OPERATOR, 2, 2, "", 7);
+  assert(refused(() => { start(st, "pc-s1", "velt", 8); }).includes("q3"));
+}
+
+export function test_borrowing_and_giving_back() {
+  const st = two();
+  setRoom(st, "pc", 1, 4);
+  start(st, OPERATOR, "velt", 2, "coordinator");
+  start(st, OPERATOR, "velt", 2);
+  // 4 fit, 1 is kept for Elmhood: Velt borrows a third.
+  setRoom(st, "pc", 2, 2);
+  start(st, "pc-s1", "velt", 3);
+  // Now the machine is full, and Elmhood wants its place: Velt's coordinator is asked, not Elmhood refused silently.
+  setRoom(st, "pc", 3, 0);
+  const no = refused(() => { start(st, OPERATOR, "elmhood", 4); });
+  assert(no.includes("no room") && no.includes("Velt runs 3 there"));
+  const told = st.eventsFor("pc-s1", 0).filter((e) => e.text.includes("needs its place on pc back"));
+  assertEq(told.length, 1);
+  assert(told[0].text.includes("s3"));
+  // Not again right after.
+  assert(refused(() => { start(st, OPERATOR, "elmhood", 5); }).includes("was asked"));
+  assertEq(st.eventsFor("pc-s1", 0).filter((e) => e.text.includes("needs its place")).length, 1);
+}
+
+export function test_a_coordinator_and_a_successor_need_no_share() {
+  const st = two();
+  setRoom(st, "pc", 1, 1);
+  start(st, OPERATOR, "velt", 2, "coordinator");
+  start(st, OPERATOR, "velt", 2, "", true);
+  setRoom(st, "pc", 2, 1);
+  const h = handoff(st, "pc-s2", "notes", null, null, "work", "", "", "", false, 3);
+  assertEq(h.successor.project ?? "", "velt");
+  assertEq((st.s.questions ?? []).length, 0);
+}
+
+export function test_without_shares_nothing_changes() {
+  const st = two();
+  patchProject(st, OPERATOR, "velt", { shares: [] });
+  patchProject(st, OPERATOR, "elmhood", { shares: [{ runner: "pc", max: 0 }] });
+  setRoom(st, "pc", 1, 1);
+  start(st, OPERATOR, "velt", 2);
+  assertEq(projectRows(st)[1].shares.length, 0);
+}
+
+export function test_a_project_has_its_own_defaults() {
+  const st = two();
+  setDefaultModel(st, OPERATOR, "opus", 1);
+  patchProject(st, OPERATOR, "elmhood", { model: "sonnet", mode: "acceptEdits", profiles: ["home"], cloudRepo: "https://github.com/elmhood/site" });
+  const v = start(st, OPERATOR, "velt", 2);
+  assertEq(v.model, "opus");
+  assertEq(v.mode, "bypassPermissions");
+  // Its sessions run on its own subscriptions: named, or picked when nobody says.
+  assert(refused(() => { start(st, OPERATOR, "elmhood", 2); }).includes("run on home, not on work"));
+  const e = spawnSession(st, OPERATOR, "pc", null, "", "work", "", "", "", 3, "", false, "", [], "", false, "", "elmhood");
+  assertEq(e.model, "sonnet");
+  assertEq(e.mode, "acceptEdits");
+  assertEq(e.profile ?? "", "home");
+  const c = spawnCloud(st, OPERATOR, "look", 0, "", "any", "https://github.com/elmhood/site", 3, null, "elmhood");
+  assertEq(c.model, "sonnet");
+  assertEq(c.profile, "home");
+  // "" goes back to the crew's.
+  patchProject(st, OPERATOR, "elmhood", { model: "", mode: "", profiles: [] });
+  assertEq(spawnSession(st, OPERATOR, "pc", null, "", "work", "", "", "", 4, "work", false, "", [], "", false, "", "elmhood").model, "opus");
+}
+
+export function test_settings_are_all_or_nothing() {
+  const st = two();
+  assert(refused(() => { patchProject(st, OPERATOR, "velt", { name: "X", model: "not a model!" }); }).includes("not a model"));
+  assertEq(projectRows(st)[0].name, "Velt");
+  assert(refused(() => { patchProject(st, OPERATOR, "velt", { repo: "elmhood/app" }); }).includes("Elmhood's already"));
+  assert(refused(() => { patchProject(st, OPERATOR, "velt", { follow: "maybe" }); }).includes("--prs"));
+  assert(refused(() => { patchProject(st, OPERATOR, "velt", { color: "red" }); }).includes("#rrggbb"));
+  assert(refused(() => { patchProject(st, OPERATOR, "velt", { mode: "yolo" }); }).includes("unknown mode"));
+  start(st, OPERATOR, "velt", 2);
+  assert(refused(() => { patchProject(st, "pc-s1", "velt", { shares: [{ runner: "pc", max: 9 }] }); }).includes("only the operator"));
+  // Two projects, two colours.
+  const rows = projectRows(st);
+  assert(rows[0].color !== "" && rows[0].color !== rows[1].color);
+  patchProject(st, OPERATOR, "velt", { dirs: ["/a", "/b", "/a"] });
+  assertEq(projectRows(st)[0].dirs.join(","), "/a,/b");
+}
+
+export function test_archiving_stops_the_coordinator_and_keeps_the_rest() {
+  const st = two();
+  st.hubRepo = "velt-lang/velt";
+  start(st, OPERATOR, "elmhood", 2, "coordinator");
+  setMemory(st, OPERATOR, "elmhood/crew", "rules", false, 2);
+  archiveProject(st, OPERATOR, "elmhood", true, 3);
+  assert(coordinatorOf(st, "elmhood") == null);
+  assert(!(st.project("elmhood")?.coordinator?.keep ?? true));
+  assertEq(getMemory(st, "crew", "elmhood")?.text ?? "", "rules");
+  assertEq(followed(st).join(","), "");
+  assertEq(followed(st).length, 1);
+  assert(refused(() => { start(st, OPERATOR, "elmhood", 4); }).includes("archived"));
+  assert(refused(() => { spawnCloud(st, OPERATOR, "x", 0, "", "any", "https://github.com/elmhood/app", 4, null, "elmhood"); }).includes("archived"));
+  archiveProject(st, OPERATOR, "elmhood", false, 5);
+  start(st, OPERATOR, "elmhood", 6);
+  assertEq(followed(st).join(","), ",elmhood/app");
+}
+
+export function test_memories_are_copied() {
+  const st = two();
+  setMemory(st, OPERATOR, "velt/crew", "velt rules", false, 2);
+  setMemory(st, OPERATOR, "velt/coordinator", "lead", false, 2);
+  setMemory(st, OPERATOR, "velt/notes", "n", false, 2);
+  setMemory(st, OPERATOR, "elmhood/crew", "own", false, 2);
+  copyMemory(st, OPERATOR, "notes", "velt", "elmhood", 3);
+  assertEq(getMemory(st, "notes", "elmhood")?.text ?? "", "n");
+  setMemory(st, OPERATOR, "elmhood/notes", "changed", false, 4);
+  assertEq(getMemory(st, "notes", "velt")?.text ?? "", "n");
+  // One already there is left alone.
+  assert(refused(() => { copyMemory(st, OPERATOR, "crew", "velt", "elmhood", 5); }).includes("already"));
+  assertEq(copyStart(st, OPERATOR, "velt", "elmhood", 6).join(","), "coordinator");
+  assertEq(getMemory(st, "crew", "elmhood")?.text ?? "", "own");
+}
+
+function opened(n: i64, title: string): string {
+  return `{"action":"opened","number":${n},"pull_request":{"number":${n},"title":"${title}","draft":false,"user":{"login":"dev"},"head":{"sha":"a"},"created_at":"2026-11-20T10:00:00Z"}}`;
+}
+
+const H: i64 = 3600000;
+
+// The same number in two repositories is two pull requests.
+export function test_pull_requests_are_kept_per_repository() {
+  const st = two();
+  st.hubRepo = "Velt-Lang/velt";
+  assertEq(ledgerRepo(st, "https://github.com/velt-lang/velt"), "");
+  const app = ledgerRepo(st, "Elmhood/app");
+  assertEq(app, "elmhood/app");
+  const t0 = Date.parse("2026-11-20T10:00:00Z") as i64;
+  ledgerEvent(st, "pull_request", opened(5, "velt five"), t0);
+  ledgerEvent(st, "pull_request", opened(5, "app five"), t0, "", app);
+  assertEq(prRows(st, false).length, 2);
+  assertEq(prRows(st, false, "").map((r) => `${r.repo} ${r.title}`).join(","), "Velt-Lang/velt velt five");
+  assertEq(prRows(st, false, app)[0].title, "app five");
+  markPr(st, "x", 5, "held", t0, app);
+  assertEq(prRows(st, false, "")[0].mark, "");
+  assert(dueText(st, t0 + 3 * H, H, "").includes("#5"));
+  assertEq(dueText(st, t0 + 3 * H, H, app), "");
+  // A full read of one repository closes only that one's.
+  const none: PrState[] = [];
+  mergeSync(st, none, t0 + H, true, app);
+  assertEq(prRows(st, false).map((r) => r.title).join(","), "velt five");
+  // An unknown one is marked and read: its own repository, not the hub's.
+  markPr(st, "x", 9, "held", t0, app);
+  assert(syncOf(st, app).wanted && !syncOf(st, "").wanted);
+  wantSync(st, "");
+  assert(st.s.prsSyncWanted ?? false);
+}
+
+export function test_a_project_can_stop_following() {
+  const st = two();
+  st.hubRepo = "velt-lang/velt";
+  const t0 = Date.parse("2026-11-20T10:00:00Z") as i64;
+  ledgerEvent(st, "pull_request", opened(1, "a"), t0);
+  ledgerEvent(st, "pull_request", opened(2, "b"), t0, "", "elmhood/app");
+  assertEq(dropUnfollowed(st), 0);
+  patchProject(st, OPERATOR, "elmhood", { follow: "off" });
+  assertEq(dropUnfollowed(st), 1);
+  assertEq(prRows(st, false).length, 1);
+  patchProject(st, OPERATOR, "velt", { follow: "off" });
+  assertEq(followed(st).length, 0);
+  // Listed without reminders is still followed.
+  patchProject(st, OPERATOR, "elmhood", { follow: "quiet" });
+  assertEq(followed(st).join(","), "elmhood/app");
+}
+
+// Comments on Elmhood's pull requests are Elmhood's coordinator's to answer.
+export function test_comments_go_to_the_repositorys_coordinator() {
+  const st = two();
+  st.hubRepo = "velt-lang/velt";
+  start(st, OPERATOR, "velt", 2, "coordinator");
+  start(st, OPERATOR, "elmhood", 2, "coordinator");
+  const t0 = Date.parse("2026-11-20T10:00:00Z") as i64;
+  const say = `{"action":"created","issue":{"number":7,"title":"t","user":{"login":"d"},"pull_request":{"url":"x"}},"comment":{"user":{"login":"rev"},"body":"why?","created_at":"2026-11-20T10:00:00Z"}}`;
+  ledgerEvent(st, "issue_comment", say, t0, "", "elmhood/app");
+  assertEq(todosFor(st, "pc-s1", t0 + 5 * H).filter((t) => t.key.startsWith("prc:")).length, 0);
+  assertEq(todosFor(st, "pc-s2", t0 + 5 * H).filter((t) => t.key.startsWith("prc:")).length, 1);
+}
+
+// A hub as it runs today: Velt's and Elmhood's sessions mixed, one coordinator role, one set of memories.
+function mixed(): Store {
+  const st = new Store(emptyState());
+  st.hubRepo = "velt-lang/velt";
+  runnerJoin(st, "pc", "pc", "win32", ["C:/Dev"], true, [], 0);
+  const lead = spawnSession(st, OPERATOR, "pc", null, "C:\\Dev\\velt\\main", "lead velt", "", "", "", 1, "", true, "coordinator");
+  spawnSession(st, lead.agent, "pc", null, "C:\\Dev\\velt-wt\\a", "fix", "", "", "", 1, "", true);
+  const e = spawnSession(st, OPERATOR, "pc", null, "C:\\Dev\\elmhood", "lead", "", "", "Elmhood coordinator", 1, "", true);
+  spawnSession(st, e.agent, "pc", null, "C:\\tmp", "help", "", "", "", 1, "", true);
+  for (const x of st.sessions.map((s) => [s.agent, s.dir])) {
+    st.join(x[0], "pc", "win32", [], x[1], 2);
+  }
+  st.join("mac-1", "mac", "darwin", ["trusted"], "/Users/a/dev/elmhood", 2);
+  st.join("mac-2", "mac", "darwin", ["trusted"], "/Users/a/dev/other", 2);
+  st.join("mac-3", "mac", "darwin", ["trusted"], "/Users/a/work", 2, "", "", "me/thing");
+  st.join("cloud-1", "x", "linux", ["cloud"], "/home/user/elmhood", 2);
+  spawnCloud0(st, e.agent, "https://github.com/me/elmhood");
+  for (const m of ["owner", "crew", "coordinator", "coordinator-hub", "elmhood", "elmhood-art", "odd"]) {
+    setMemory(st, OPERATOR, m, `about ${m}`, false, 2);
+  }
+  return st;
+}
+
+function spawnCloud0(st: Store, by: string, repo: string): void {
+  st.s.cloudStarts = [{ id: "c1", by, runner: "pc", profile: "x", model: "", repo, task: 0, title: "t", status: "started", at: 2, updated: 2, session: "", agent: "", error: "" }];
+}
+
+export function test_setup_suggests_projects() {
+  const st = mixed();
+  const plan = planSetup(st, 3);
+  assertEq(plan.projects.map((p) => `${p.id}:${p.repo}`).join(" "), "velt:velt-lang/velt elmhood:me/elmhood thing:me/thing");
+  const [v, e] = plan.projects;
+  assertEq(v.agents.join(","), "pc-s1,pc-s2");
+  assertEq(v.dirs.join(","), "C:\\Dev\\velt,C:\\Dev\\velt-wt");
+  assertEq(v.lead, "pc-s1");
+  // s4 works in no known folder: it goes with s3, who started it.
+  assertEq(e.agents.toSorted().join(","), "c1,cloud-1,mac-1,pc-s3,pc-s4");
+  assertEq(e.lead, "pc-s3");
+  assertEq(e.dirs.join(","), "C:\\Dev\\elmhood,/Users/a/dev/elmhood");
+  assertEq(e.memories.map((m) => `${m.from}>${m.to}`).join(","), "elmhood>crew,elmhood-art>art");
+  assertEq(v.memories.map((m) => m.to).join(","), "crew,coordinator,coordinator-hub");
+  assertEq(plan.asks.map((a) => `${a.kind} ${a.name}`).join(","), "agent mac-2,memory odd");
+  assertEq(plan.shared.join(","), "owner");
+  // Looking changes nothing.
+  assert(!st.hasProjects());
+}
+
+export function test_setup_moves_everything_in_one_step() {
+  const st = mixed();
+  const plan = planSetup(st, 3);
+  const running = st.sessions.map((s) => s.status).join(",");
+  const r = applySetup(st, OPERATOR, plan, 4);
+  assertEq(r.problems.join("|"), "");
+  assertEq(r.projects.join(","), "velt,elmhood,thing");
+  assertEq(r.left.join(","), "mac-2,odd");
+  assertEq(st.sessions.map((s) => s.project ?? "").join(","), "velt,velt,elmhood,elmhood");
+  assertEq(["mac-1", "mac-2", "mac-3", "cloud-1", "c1"].map((n) => (n === "c1" ? st.s.cloudStarts?.[0].project ?? "" : st.projectOf(n))).join(","), "elmhood,,thing,elmhood,elmhood");
+  assertEq(st.lead("velt"), "pc-s1");
+  assertEq(st.lead("elmhood"), "pc-s3");
+  assertEq(getMemory(st, "crew", "velt")?.text ?? "", "about crew");
+  assertEq(getMemory(st, "crew", "elmhood")?.text ?? "", "about elmhood");
+  assertEq(getMemory(st, "art", "elmhood")?.text ?? "", "about elmhood-art");
+  assertEq(getMemory(st, "owner")?.text ?? "", "about owner");
+  assertEq(getMemory(st, "odd")?.text ?? "", "about odd");
+  // No session stopped.
+  assertEq(st.sessions.map((s) => s.status).join(","), running);
+  // What was left is asked about again, and can be placed then.
+  const again = planSetup(st, 5);
+  assertEq(again.projects.length, 0);
+  assertEq(again.asks.map((a) => a.name).join(","), "mac-2,odd");
+  again.asks[0].project = "velt";
+  again.asks[1].project = "elmhood";
+  applySetup(st, OPERATOR, again, 6);
+  assertEq(st.projectOf("mac-2"), "velt");
+  assertEq(getMemory(st, "odd", "elmhood")?.text ?? "", "about odd");
+}
+
+export function test_setup_checks_before_it_moves() {
+  const st = mixed();
+  const plan = planSetup(st, 3);
+  plan.projects[2].id = "Not An Id";
+  assert(refused(() => { applySetup(st, OPERATOR, plan, 4); }).includes("short word"));
+  assert(!st.hasProjects());
+  const same = planSetup(st, 3);
+  same.projects[1].repo = "velt-lang/velt";
+  assert(refused(() => { applySetup(st, OPERATOR, same, 4); }).includes("the same"));
+  assert(!st.hasProjects());
+  assert(refused(() => { applySetup(st, "pc-s1", planSetup(st, 3), 4); }).includes("only the operator"));
+}
+
+// A session that joins from a folder nobody named is placed by its checkout's repository.
+export function test_joining_by_repository() {
+  const st = two();
+  st.join("m", "mac", "darwin", [], "/tmp/wt-12", 5, "", "", "Elmhood/app");
+  assertEq(st.projectOf("m"), "elmhood");
+}
+
+export function test_a_machine_that_is_gone_can_be_forgotten() {
+  const st = two();
+  const s = start(st, OPERATOR, "velt", 2);
+  assert(refused(() => { forgetRunner(st, "pc", 3); }).includes("is running"));
+  assert(refused(() => { forgetRunner(st, "mac", 3); }).includes("no runner mac"));
+  const later: i64 = 600000;
+  assert(refused(() => { forgetRunner(st, "pc", later); }).includes("still has sessions"));
+  s.status = "exited";
+  assert(forgetRunner(st, "pc", later) === "pc");
+  assert(st.runners.length === 0 && (st.project("velt")?.shares ?? []).length === 0);
+}
+
+export function test_messages_of_a_project_and_what_crossed_into_it() {
+  const st = two();
+  const v = start(st, OPERATOR, "velt", 2, "coordinator");
+  const w = start(st, v.agent, "velt", 3);
+  const e = start(st, OPERATOR, "elmhood", 4, "coordinator");
+  st.send(w.agent, "coordinator", "done with it", 5);
+  st.send(e.agent, "velt:coordinator", "may I build?", 6);
+  st.send(OPERATOR, "all", "hello Elmhood", 7, false, "elmhood");
+  const velt = st.messagesOf("velt", 100).map((x) => x.text);
+  assert(velt.length === 2 && velt[0] === "done with it" && velt[1].includes("may I build?"));
+  // Elmhood sees what its own coordinator wrote to Velt, not what Velt says to itself.
+  const elm = st.messagesOf("elmhood", 100).map((x) => x.text);
+  assert(elm.length === 2 && elm[0].includes("may I build?") && elm[1] === "hello Elmhood");
+  assert(st.messagesOf("", 1).length === 1 && st.messagesOf("", 100).length === 3);
+}

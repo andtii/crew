@@ -6,6 +6,8 @@
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync, realpathSync } from "velt/fs";
 import { platform } from "velt/os";
+import { exec } from "velt/process/child";
+import { timeout } from "velt/task";
 
 // A Claude Code cloud session: its remote id (cse_...), or "".
 export function cloudSessionId(): string {
@@ -219,4 +221,16 @@ export function githubRepo(url: string): string {
   // github.com as the host: at the start, or after "//" or "@" (not notgithub.com).
   const m = url.trim().match(/(?:^|\/\/|@)github\.com[:/]([^/\s]+)\/([^/\s]+?)(\.git)?\/?$/);
   return m != null ? `${m[1]}/${m[2]}` : "";
+}
+
+// owner/name of the GitHub repository a folder is a checkout of, or "": how the hub knows which
+// project a session in a folder it has never heard of belongs to. Only that much of the remote's
+// address, never one with a token in it.
+export async function checkoutRepo(dir: string): Promise<string> {
+  try {
+    const o = await timeout(exec("git", ["-C", dir !== "" ? dir : ".", "remote", "get-url", "origin"]), 2000);
+    return o.ok ? githubRepo(o.stdout) : "";
+  } catch (e) {
+    return ""; // no git, not a checkout, or it took too long
+  }
 }

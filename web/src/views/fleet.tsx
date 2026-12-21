@@ -1,4 +1,4 @@
-// Where the crew works: machines (runners) with what runs on them, the members (agents) by machine,
+// What every project shares: how the machines and subscriptions are split, then machines (runners) with what runs on them, the members (agents) by machine,
 // the subscriptions (profiles), the hub's graphs, and updates; one tab at a time.
 
 import type { Runner, ProfileRow, UsageWindow, Agent, Session, StatSample, DayStat } from '../api';
@@ -7,6 +7,7 @@ import { st, ui, msg, lg, now, agents, agentTasks, liveRunners, checking, send, 
 import { ago, liveness, LIVENESS_TEXT, refsIn, osLabel, gb, windowLabel, usagePct, money } from '../util';
 import { Icon, Ref, Meter, Card, Header } from '../ui';
 import { Updates, RunnerUpdate } from './updates';
+import { Shares } from './shares';
 import { LineChart, ColumnChart, niceMax, type Series } from '../charts';
 
 const HOUR = 3600000;
@@ -25,14 +26,16 @@ export function Fleet() {
     );
     return (
         <div class="stack">
-            {Header('Fleet', 'The machines the crew runs on, who is on them, the subscriptions they use, and how it has gone.')}
+            {Header('Fleet', st.projects.length > 0 ? 'Machines and subscriptions belong to you, not to a project. Here you share them out.' : 'The machines the crew runs on, who is on them, the subscriptions they use, and how it has gone.')}
             <nav class="tabs page-tabs" role="tablist" aria-label="Fleet">
+                {TabBtn('shares', st.projects.length > 0 ? 'Shares' : 'At a glance')}
                 {TabBtn('machines', `Machines ${liveRunners.value.length}/${st.runners.length}`)}
                 {TabBtn('members', `Members ${live} live`)}
                 {TabBtn('subs', `Subscriptions ${ready}/${st.profiles.length}`)}
                 {TabBtn('stats', 'Stats')}
-                {TabBtn('updates', behind > 0 ? `Updates · ${behind} behind` : 'Updates')}
+                {TabBtn('updates', behind > 0 ? `Updates, ${behind} behind` : 'Updates')}
             </nav>
+            {tab === 'shares' && Shares()}
             {tab === 'machines' && Machines()}
             {tab === 'members' && Members(list)}
             {tab === 'subs' && Subscriptions()}

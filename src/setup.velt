@@ -1,0 +1,375 @@
+// Setup: a hub that ran without projects (or has members that belong to none) looks at the
+// repositories, folders and memories it knows and suggests how to sort them (`planSetup`). Nothing
+// moves until a person says so; then everything goes in one step (`applySetup`), no session stops.
+
+import { Store, Agent, CrewError, repoKey, repoName, dirKey } from "./store";
+import { ended, getMemory } from "./fleet";
+import { addProject, moveOne, makeCoordinator, checkNew } from "./projects";
+import { prRows, ledgerRepo } from "./prs";
+
+export type SetupMemory = { from: string; to: string; chars: i64 };
+
+export type SetupProject = {
+  id: string;
+  name: string;
+  repo: string;
+  dirs: string[];
+  agents: string[]; // crew names that go there
+  running: i64; // of them: sessions crew started, still running
+  over: i64; // and ended
+  cloud: i64;
+  own: i64; // people's own sessions
+  memories: SetupMemory[];
+  prs: i64; // open, as far as the hub knows (-1 = not followed until now)
+  lead: string; // the session that leads it now, by role or by what it is called ("" = none)
+};
+
+// Something only a person can place. kind: agent | memory.
+export type SetupAsk = { kind: string; name: string; text: string; folder: string; project: string };
+
+export type SetupPlan = { projects: SetupProject[]; asks: SetupAsk[]; shared: string[] };
+
+const SEEN_MS: i64 = 3 * 86400000;
+
+// "velt" from "velt-lang/velt", as a project's id.
+export function idFor(name: string): string {
+  const cs = name.toLowerCase().split("").map((c) => ("abcdefghijklmnopqrstuvwxyz0123456789".includes(c) ? c : "-"));
+  let out = cs.join("");
+  while (out.startsWith("-")) {
+    out = out.slice(1);
+  }
+  return out.slice(0, 31);
+}
+
+function titled(name: string): string {
+  return name === "" ? "" : `${name.slice(0, 1).toUpperCase()}${name.slice(1)}`;
+}
+
+function lastPart(path: string): string {
+  const parts = path.split("\\").join("/").split("/").filter((x) => x !== "");
+  return parts.length > 0 ? parts[parts.length - 1] : "";
+}
+
+// The part of `dir` that is the checkout (or a worktree beside it) of the repository called
+// `word`: the path up to that folder, or "".
+function checkoutOf(dir: string, word: string, exact: bool): string {
+  const slash = dir.includes("\\") ? "\\" : "/";
+  const parts = dir.split("\\").join("/").split("/");
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i].toLowerCase();
+    if (p === word || (!exact && (p.startsWith(`${word}-`) || p.startsWith(`${word}_`) || p.startsWith(`${word}.`)))) {
+      return parts.slice(0, i + 1).join(slash);
+    }
+  }
+  return "";
+}
+
+type Known = { project: SetupProject; word: string };
+
+function hear(st: Store, repos: string[], r: string): void {
+  const k = repoKey(r);
+  if (k !== "" && st.projectForRepo(r) === "" && !repos.some((x) => repoKey(x) === k)) {
+    repos.push(repoName(r));
+  }
+}
+
+function put(p: SetupProject, name: string, dir: string): void {
+  if (!p.agents.includes(name)) {
+    p.agents.push(name.clone());
+  }
+  if (dir !== "" && !p.dirs.some((d) => dirKey(d) === dirKey(dir))) {
+    p.dirs.push(dir.clone());
+  }
+}
+
+function placedAt(known: Known[], name: string): i64 {
+  return known.findIndex((k) => k.project.agents.includes(name)) as i64;
+}
+
+// Moves one to its project; what stands in the way goes to `out.problems`.
+function place(st: Store, out: SetupDone, name: string, to: string, now: i64): void {
+  try {
+    out.moved += moveOne(st, name, to, now, true).length as i64;
+  } catch (e) {
+    out.problems.push(`${name}: ${e.message}`);
+  }
+}
+
+// Gives the memory `from` (the first project has it, or nobody) its place.
+function giveMemory(st: Store, out: SetupDone, main: string, from: string, project: string, to: string): void {
+  const m = getMemory(st, from, main) ?? getMemory(st, from);
+  if (m == null || ((m.project ?? "") === project && m.name === to)) {
+    return;
+  }
+  if (getMemory(st, to, project) != null) {
+    out.problems.push(`${from}: there is a memory ${to} there already`);
+    return;
+  }
+  m.name = to.clone();
+  m.project = project.clone();
+}
+
+// Where a folder belongs among the suggested ones: one named exactly as a repository first.
+function byFolder(known: Known[], dir: string): { at: i64; dir: string } {
+  for (const exact of [true, false]) {
+    let best: i64 = -1;
+    let found = "";
+    for (let i = 0; i < known.length; i++) {
+      const d = checkoutOf(dir, known[i].word, exact);
+      // The longest name wins: velt-docs before velt.
+      if (d !== "" && (best < 0 || known[i].word.length > known[best].word.length)) {
+        best = i as i64;
+        found = d;
+      }
+    }
+    if (best >= 0) {
+      return { at: best, dir: found };
+    }
+  }
+  return { at: -1, dir: "" };
+}
+
+export function planSetup(st: Store, now: i64): SetupPlan {
+  // The repositories the hub has heard of that no project has, its own first.
+  const repos: string[] = [];
+  hear(st, repos, st.hubRepo);
+  for (const c of st.s.cloudStarts ?? []) {
+    hear(st, repos, c.repo);
+  }
+  for (const a of st.s.agents) {
+    hear(st, repos, a.repo ?? "");
+  }
+  const known: Known[] = repos.map((r) => {
+    const word = lastPart(r);
+    const p: SetupProject = {
+      id: idFor(word), name: titled(word), repo: r, dirs: [], agents: [], running: 0, over: 0, cloud: 0, own: 0, memories: [],
+      prs: repoKey(r) === repoKey(st.hubRepo) ? prRows(st, false, ledgerRepo(st, r)).length as i64 : -1, lead: "",
+    };
+    return { project: p, word: word.toLowerCase() };
+  });
+  const taken: string[] = st.projects().map((p) => p.id);
+  for (const k of known) {
+    while (taken.includes(k.project.id) || k.project.id === "") {
+      k.project.id = `${k.project.id}-2`;
+    }
+    taken.push(k.project.id);
+  }
+  const asks: SetupAsk[] = [];
+
+  // Cloud sessions: by the repository they were started on.
+  for (const c of st.s.cloudStarts ?? []) {
+    if ((c.project ?? "") !== "") {
+      continue;
+    }
+    const at = known.findIndex((k) => repoKey(k.project.repo) === repoKey(c.repo)) as i64;
+    if (at >= 0) {
+      put(known[at].project, c.agent !== "" ? c.agent : c.id, "");
+      if (c.status === "joined" || c.status === "started") {
+        known[at].project.cloud++;
+      }
+    }
+  }
+  // Sessions crew started: by their folder, else with whoever started them.
+  const loose: string[] = [];
+  for (const x of st.sessions) {
+    if ((x.project ?? "") !== "") {
+      continue;
+    }
+    const hit = byFolder(known, x.dir);
+    const by = hit.at >= 0 ? hit.at : placedAt(known, x.by);
+    if (by >= 0) {
+      put(known[by].project, x.agent, hit.dir);
+      if (ended(x)) {
+        known[by].project.over++;
+      } else {
+        known[by].project.running++;
+      }
+    } else if (!ended(x)) {
+      loose.push(x.agent.clone());
+    }
+  }
+  for (const a of st.s.agents) {
+    if (st.projectOf(a.name) !== "" || placedAt(known, a.name) >= 0 || st.sessions.some((x) => x.agent === a.name)) {
+      continue;
+    }
+    const cloud = a.tags.includes("cloud");
+    let at = known.findIndex((k) => (a.repo ?? "") !== "" && repoKey(k.project.repo) === repoKey(a.repo ?? "")) as i64;
+    const hit = byFolder(known, a.dir);
+    if (at < 0) {
+      at = hit.at;
+    }
+    if (at >= 0) {
+      put(known[at].project, a.name, cloud ? "" : hit.at === at ? hit.dir : a.dir);
+      if (cloud) {
+        known[at].project.cloud++;
+      } else {
+        known[at].project.own++;
+      }
+    } else if (now - a.lastSeen < SEEN_MS && a.dir !== "") {
+      loose.push(a.name.clone());
+    }
+  }
+  for (const n of loose) {
+    const a: Agent | null = st.agent(n);
+    const x = st.sessions.find((s) => s.agent === n) ?? null;
+    const dir = x != null ? x.dir : (a?.dir ?? "");
+    const where = x != null ? x.runner : (a?.host ?? "");
+    asks.push({
+      kind: "agent", name: n, folder: dir.clone(), project: "",
+      text: `${x != null ? `A session on ${where}` : a != null && a.tags.includes("cloud") ? "A cloud session" : `Your own session on ${where}`}${dir !== "" ? `, in ${dir}` : ""}. No project owns that folder.`,
+    });
+  }
+
+  // Memories: those named after a project are its, the rest of the coordinator's go to the main one.
+  const shared: string[] = [];
+  const main = known.length > 0 ? known[0].project : null;
+  for (const m of st.s.memories ?? []) {
+    if ((m.project ?? "") !== "") {
+      continue;
+    }
+    if (m.name === "owner" || m.name === "delegate") {
+      shared.push(m.name.clone());
+      continue;
+    }
+    let of: SetupProject | null = null;
+    let to = m.name.clone();
+    for (const k of known) {
+      const w = k.word;
+      if (m.name === w || m.name.startsWith(`${w}-`) || m.name.startsWith(`${w}.`)) {
+        of = k.project;
+        to = m.name === w ? "crew" : m.name.slice(w.length + 1);
+      }
+    }
+    if (of == null && main != null && !st.hasProjects() && (m.name === "crew" || m.name.startsWith("coordinator") || m.name.startsWith("parked"))) {
+      of = main;
+    }
+    // Two that would get one name: the second keeps its own.
+    if (of != null && of.memories.some((y) => y.to === to)) {
+      to = m.name.clone();
+    }
+    if (of != null) {
+      of.memories.push({ from: m.name.clone(), to, chars: m.text.length as i64 });
+    } else {
+      const line = m.text.split("\n").map((l) => l.trim()).find((l) => l !== "") ?? "";
+      asks.push({ kind: "memory", name: m.name.clone(), folder: "", project: "", text: `A memory of ${m.text.length} characters: “${line.length > 100 ? `${line.slice(0, 99)}…` : line}”` });
+    }
+  }
+  for (const k of known) {
+    let lead = "";
+    let named = "";
+    for (const x of st.sessions) {
+      if (!ended(x) && x.status !== "stopping" && k.project.agents.includes(x.agent)) {
+        if ((x.role ?? "") === "coordinator") {
+          lead = x.agent.clone();
+        } else if (x.title.toLowerCase().includes("coordinator")) {
+          named = x.agent.clone();
+        }
+      }
+    }
+    k.project.lead = lead !== "" ? lead : named;
+  }
+  // A repository nothing works in (one cloud session long ago) is no suggestion, but the hub's own is.
+  return { projects: known.map((k) => k.project).filter((p, i) => i === 0 || p.agents.length > 0 || p.memories.length > 0), asks, shared };
+}
+
+export type SetupDone = { projects: string[]; moved: i64; left: string[]; problems: string[] };
+
+// Makes the projects of a (possibly edited) plan. The first takes everything the hub has when there
+// is no project yet, so nothing is without its memories on the way; then each gets what is its.
+export function applySetup(st: Store, who: string, plan: SetupPlan, now: i64): SetupDone {
+  const out: SetupDone = { projects: [], moved: 0, left: [], problems: [] };
+  if (plan.projects.length === 0 && !plan.asks.some((a) => a.project !== "")) {
+    throw new CrewError(400, "nothing to do: no project, and nothing placed");
+  }
+  // All of it is checked first, so a typo in the third leaves none of them made.
+  const ids: string[] = [];
+  const repos: string[] = [];
+  for (const p of plan.projects) {
+    checkNew(st, who, p.id, p.repo);
+    if (ids.includes(p.id) || (repoKey(p.repo) !== "" && repos.includes(repoKey(p.repo)))) {
+      throw new CrewError(409, `two of them are the same: ${p.id} (${p.repo})`);
+    }
+    ids.push(p.id);
+    repos.push(repoKey(p.repo));
+  }
+  for (const a of plan.asks) {
+    if (a.project !== "" && !ids.includes(a.project) && st.project(a.project) == null) {
+      throw new CrewError(404, `no project ${a.project} for ${a.name}`);
+    }
+  }
+  const first = !st.hasProjects();
+  for (const p of plan.projects) {
+    addProject(st, who, p.id, p.name, p.repo, p.dirs, "", now);
+    out.projects.push(p.id.clone());
+  }
+  // Coordinators last: what they started has gone where it belongs by then, not along with them.
+  for (const p of plan.projects) {
+    for (const n of p.agents) {
+      if (!st.isLead(n) && st.projectOf(n) !== p.id) {
+        place(st, out, n, p.id, now);
+      }
+    }
+  }
+  for (const p of plan.projects) {
+    for (const n of p.agents) {
+      if (st.projectOf(n) !== p.id) {
+        place(st, out, n, p.id, now);
+      }
+    }
+  }
+  const main = first && plan.projects.length > 0 ? plan.projects[0].id : "";
+  // Away from the main one first: another's "crew" can't take its name before it has moved.
+  for (const p of plan.projects) {
+    for (const m of p.memories) {
+      if (p.id !== main) {
+        giveMemory(st, out, main, m.from, p.id, m.to);
+      }
+    }
+  }
+  for (const p of plan.projects) {
+    for (const m of p.memories) {
+      if (p.id === main) {
+        giveMemory(st, out, main, m.from, p.id, m.to);
+      }
+    }
+  }
+  for (const n of plan.shared) {
+    giveMemory(st, out, main, n, "", n);
+  }
+  for (const a of plan.asks) {
+    if (a.kind === "memory") {
+      giveMemory(st, out, main, a.name, a.project, a.name);
+      if (a.project === "") {
+        out.left.push(a.name.clone());
+      }
+      continue;
+    }
+    if (a.project !== "") {
+      if (st.projectOf(a.name) !== a.project) {
+        place(st, out, a.name, a.project, now);
+      }
+      continue;
+    }
+    out.left.push(a.name.clone());
+    // For later: the first project took it along with the rest, so it goes out again.
+    for (const x of st.sessions) {
+      if (x.agent === a.name && first) {
+        x.project = "";
+      }
+    }
+    const ag = st.agent(a.name);
+    if (ag != null && first) {
+      ag.project = "";
+    }
+  }
+  for (const p of plan.projects) {
+    if (p.lead !== "" && st.lead(p.id) === "" && st.projectOf(p.lead) === p.id) {
+      try {
+        makeCoordinator(st, who, p.lead, now);
+      } catch (e) {
+        out.problems.push(`${p.lead}: ${e.message}`);
+      }
+    }
+  }
+  return out;
+}
