@@ -417,12 +417,7 @@ export async function updateHub(store: shared<Mutex<Store>>, ctx: HubCtx, tag: s
     await stage("hub", ctx.self, tag, rel, by, Date.now() as i64);
     phase(store, "restarting", tag, `hub update to ${tag} (crew ${versionOf(said)}): checks passed, state backed up to ${backup}; restarting into it (on trial: crew goes back to ${from} by itself if it fails)`, by, ctx);
     // Let the saver write that down, then hand over to the supervisor.
-    for (let i = 0; i < 20; i++) {
-      await delay(250);
-      const dirty: bool = store.with((s) => s.dirty);
-      if (!dirty) break;
-    }
-    await delay(1000);
+    await saved(store.clone());
     exit(RESTART_CODE as i32);
   } catch (e) {
     const text = `hub update to ${tag} failed, nothing changed: ${e.message}`;
@@ -435,6 +430,20 @@ export async function updateHub(store: shared<Mutex<Store>>, ctx: HubCtx, tag: s
   }
 }
 
+// Waits until what changed is in the state file, at most 20 s: the hub exits next.
+async function saved(store: shared<Mutex<Store>>): Promise<void> {
+  store.with((s) => {
+    s.flush = true;
+  });
+  for (let i = 0; i < 80; i++) {
+    await delay(250);
+    const busy: bool = store.with((s) => s.dirty || s.saving);
+    if (!busy) {
+      break;
+    }
+  }
+}
+
 // `crew restart hub`: the supervisor starts the same version again (after ~/.crew/env changed,
 // say). Not through Task Scheduler: stopping the task ends the supervisor and leaves the hub
 // (crew#48).
@@ -444,12 +453,7 @@ export async function restartHub(store: shared<Mutex<Store>>, ctx: HubCtx, by: s
     s.emit(Date.now() as i64, "update", by, MAINTAINERS, 0, `hub restarting (asked by ${by}): back in a few seconds`);
     s.dirty = true;
   });
-  for (let i = 0; i < 20; i++) {
-    await delay(250);
-    const dirty: bool = store.with((s) => s.dirty);
-    if (!dirty) break;
-  }
-  await delay(1000);
+  await saved(store.clone());
   exit(RESTART_CODE as i32);
 }
 
@@ -493,12 +497,7 @@ export async function rollbackHub(store: shared<Mutex<Store>>, ctx: HubCtx, by: 
   }
   phase(store, "restarting", prev, `hub going back to ${prev} (asked by ${by})`, by, ctx);
   await stage("hub", ctx.self, prev, "", by, Date.now() as i64);
-  for (let i = 0; i < 20; i++) {
-    await delay(250);
-    const dirty: bool = store.with((s) => s.dirty);
-    if (!dirty) break;
-  }
-  await delay(1000);
+  await saved(store.clone());
   exit(RESTART_CODE as i32);
 }
 

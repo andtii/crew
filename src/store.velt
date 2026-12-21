@@ -523,6 +523,10 @@ export class Store {
   polls: i64 = 0;
   /// Changed since the last save.
   dirty: bool = false;
+  /// Being written now.
+  saving: bool = false;
+  /// Save at once, without the pause between saves: the hub is about to restart.
+  flush: bool = false;
   /// Which project was asked to give a machine's place back, and when (shares.velt): "<runner>/<project>".
   askedBack: Grant[] = [];
   /// Which crew the hub runs (hubupdate.velt): set at start, shown on the dashboard.
