@@ -686,28 +686,42 @@ export async function save(path: string, text: string): Promise<string> {
 }
 
 // How often the saver looks for changes: a burst of changes costs one write.
-const SAVE_EVERY_MS = 500;
+const SAVE_EVERY_MS: i64 = 500;
 
-// Saves the state after changes, at most once per SAVE_EVERY_MS, with the file written outside
-// the lock (a slow disk never holds up requests). A failed save is logged once, the hub keeps
-// serving from memory and tries again; the recovery is logged too.
+// The pause after a save that took `ms`: ten times as long, so saving never takes more than about
+// a tenth of one core or of the disk, however large the state or busy the machine. At most 10 s:
+// that much is lost if the hub is killed.
+export function savePause(ms: i64): i64 {
+  const p = ms * 10;
+  return p < SAVE_EVERY_MS ? SAVE_EVERY_MS : p > 10000 ? 10000 : p;
+}
+
+// Saves the state after changes, with a pause after each save (savePause), and the file written
+// outside the lock (a slow disk never holds up requests). A failed save is logged once, the hub
+// keeps serving from memory and tries again; the recovery is logged too.
 async function saver(store: shared<Mutex<Store>>, path: string, logPath: string): Promise<void> {
+  let next: i64 = 0;
   while (true) {
-    await delay(SAVE_EVERY_MS);
+    await delay(250);
+    const began = nowMs();
+    const due = began >= next;
     const text: string = store.with((s) => {
-      if (!s.dirty) {
+      if (!s.dirty || (!due && !s.flush)) {
         return "";
       }
       s.dirty = false;
+      s.saving = true;
       return JSON.stringify(s.s);
     });
     if (text === "") {
       continue;
     }
     const why = await save(path, text);
+    next = nowMs() + savePause(nowMs() - began);
     const before: string = store.with((s) => {
       const was = s.saveError;
       s.saveError = why;
+      s.saving = false;
       if (why !== "") {
         s.dirty = true;
       }
@@ -717,6 +731,27 @@ async function saver(store: shared<Mutex<Store>>, path: string, logPath: string)
       say(logPath, `could not save ${path}: ${why} (still serving; retrying)`);
     } else if (why === "" && before !== "") {
       say(logPath, `saved ${path} again`);
+    }
+  }
+}
+
+// Says in the log when the hub stood still, and why: its process got no time to run (a machine
+// out of CPU or memory, or asleep), or something held the state.
+async function stallLog(store: shared<Mutex<Store>>, logPath: string): Promise<void> {
+  while (true) {
+    const t0 = nowMs();
+    await delay(1000);
+    const t1 = nowMs();
+    store.with((s) => s.polls);
+    const t2 = nowMs();
+    if (t1 - t0 > 4000) {
+      say(
+        logPath,
+        `stalled: the hub's process did not run for ${(t1 - t0 - 1000) / 1000} s (machine out of CPU or memory, or asleep)`,
+      );
+    }
+    if (t2 - t1 > 3000) {
+      say(logPath, `stalled: the state was locked for ${(t2 - t1) / 1000} s`);
     }
   }
 }
@@ -1061,6 +1096,7 @@ export async function startHub(port: number, dataPath: string, token: string, gh
     return jsonResponse(reply.body, reply.status);
   });
   spawn(saver(store.clone(), dataPath, logPath));
+  spawn(stallLog(store.clone(), logPath));
   if (trial) {
     return server;
   }
