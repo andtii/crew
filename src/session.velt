@@ -89,6 +89,9 @@ export async function sessionStart(engine: string = "claude"): Promise<void> {
     await codexStart(inp);
     return;
   }
+  if (await helper(inp)) {
+    return;
+  }
   const cwd = inp.cwd ?? "";
   // A resumed session that chose a name with `crew join` keeps it.
   const sid = inp.session_id ?? "";
@@ -155,9 +158,31 @@ function hookName(sid: string): string {
   return setting("CREW_NAME") !== "" ? setting("CREW_NAME") : chosen !== "" ? chosen : sessionName(sid);
 }
 
+// Whether a Claude hook runs in a `claude -p` that a session the runner started runs as a helper.
+// That one inherits its starter's name: it would join as it (from its own folder), be told to
+// start a watch, and take it off the crew when it ends.
+async function helper(inp: HookInput): Promise<bool> {
+  const session = process.env.CREW_SESSION ?? "";
+  if (session === "") {
+    return false;
+  }
+  try {
+    const s = JSON.parse<{ claudeId?: string }>(await timeout(call({ op: "session", session, since: 1000000000 }), 3000));
+    return isHelper(s.claudeId ?? "", inp.session_id ?? "", inp.source ?? "");
+  } catch (e) {
+    return false;
+  }
+}
+
+// `known` is the Claude session the hub has for the crew session ("" before its first turn). One
+// that was cleared, compacted or resumed goes on under a new id: it is the session itself.
+export function isHelper(known: string, sid: string, source: string): bool {
+  return known !== "" && sid !== "" && known !== sid && (source === "" || source === "startup");
+}
+
 export async function sessionEnd(engine: string = "claude"): Promise<void> {
   const inp = await input();
-  if (engine === "codex" && !(await ownThread(inp.session_id ?? ""))) {
+  if (engine === "codex" ? !(await ownThread(inp.session_id ?? "")) : await helper(inp)) {
     return;
   }
   const name = engine === "codex" ? codexHookName(inp.session_id ?? "") : hookName(inp.session_id ?? "");
@@ -209,7 +234,7 @@ export async function sessionStop(): Promise<void> {
     // the next turn sends it
   }
   const reason = stopReason(readWatch(hookName(inp.session_id ?? "")), Date.now() as i64, inp.stop_hook_active ?? false);
-  if (reason !== "") {
+  if (reason !== "" && !(await helper(inp))) {
     const reply: StopReply = { decision: "block", reason };
     console.log(JSON.stringify(reply));
   }

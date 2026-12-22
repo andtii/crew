@@ -863,7 +863,12 @@ export class Store {
 
   // `done`: it said so itself (crew leave), or was asked to stop. Else its container ended
   // (the SessionEnd hook), which a session that is resumed gets over: it joins again.
+  // A session a runner holds leaves when its process ends (fleet.velt `report`). Until then its
+  // hooks' "leave" isn't its own: a `claude -p` it runs as a helper has its name, and ends often.
   leave(name: string, now: i64, done: bool = false): i64 {
+    if (!done && this.sessions.some((x) => x.agent === name && x.status !== "exited" && x.status !== "failed" && x.status !== "lost")) {
+      return 0;
+    }
     // A cloud session that leaves has ended its work (the claude.ai session stays until archived there).
     for (const cs of this.s.cloudStarts ?? []) {
       if (cs.agent === name && (cs.status === "joined" || cs.status === "stopping" || cs.status === "started")) {

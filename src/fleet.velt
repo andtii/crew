@@ -1635,6 +1635,11 @@ export function report(st: Store, runnerName: string, id: string, lines: LineIn[
           st.emit(now, "task.new", "crew", COORDINATOR, t.id, t.title);
         }
       }
+      // (A lost one may still run: the runner that held it is only out of reach.)
+      const gone = ownCopy(s.agent);
+      if (status !== "lost" && gone !== "" && st.agent(gone) != null) {
+        st.leave(gone, now);
+      }
     } else if (status === "working" && before === "queued") {
       st.emit(now, "session.started", s.agent, s.by, 0, `${s.id} started on ${s.runner} as ${s.agent}`);
     }
