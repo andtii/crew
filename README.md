@@ -115,6 +115,12 @@ A permanent webhook (repository settings, a tunnel such as `cloudflared` to
 `/hook/github`, content type `application/json`, the same secret) does the same without a
 running forwarder.
 
+On a public repository anyone can write. What people outside it write (GitHub's author association
+is not owner, member or collaborator) isn't passed on: the agents hear that something came and from
+whom, without its text, and such a comment, review or branch name changes nothing in the ledger or a
+task. An issue somebody with rights labels for the crew is passed on in full. Apps installed on the
+repository count as inside.
+
 ### The PR ledger: what is due, remembered
 
 A webhook line is easy to miss: a busy session, a summarized context, a rate-limit pause. So the
