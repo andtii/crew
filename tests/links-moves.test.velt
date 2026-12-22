@@ -1,7 +1,7 @@
 import { emptyState, Store, Task, OPERATOR } from "../src/store";
 import { addProject } from "../src/projects";
 import { runnerJoin, spawnSession } from "../src/fleet";
-import { linkWritten, linkEvent, unlinkTask } from "../src/links";
+import { linkWritten, linkEvent, unlinkTask, linkTask } from "../src/links";
 import { eventLine } from "../src/events";
 
 function setUp(): Store {
@@ -57,4 +57,21 @@ export function test_an_unlinked_pull_request_stays_unlinked() {
   unlinkTask(st, OPERATOR, t.id, "#5", 10);
   linkEvent(st, "pull_request", pr("closed", 5, `x T-${t.id}`, "", true), 11, "acme/core", "shop");
   assertEq(t.status, "claimed");
+}
+// "Blocked by task T-12", "the hotfix T-12": mentions, not closing words.
+export function test_words_that_only_mention_a_task() {
+  for (const say of ["Blocked by task", "See also task", "Same prefix as in the hotfix", "The prefix"]) {
+    const st = setUp();
+    const t = working(st, "port the parser", "");
+    linkEvent(st, "pull_request", pr("closed", 50, "docs", `${say} T-${t.id}.`, true), 10, "acme/core", "shop");
+    assertEq(`${say}: ${t.status}`, `${say}: claimed`);
+  }
+}
+// Linking by hand one the brief mentions makes it the one doing the task, without an error.
+export function test_linking_one_the_brief_mentions() {
+  const st = setUp();
+  const t = working(st, "port the parser", "Finish #99.");
+  let msg = "";
+  try { linkTask(st, OPERATOR, t.id, "99", 5); } catch (e) { msg = e.message; }
+  assertEq(`${msg}|${(t.links ?? [])[0].does ?? false}`, "|true");
 }

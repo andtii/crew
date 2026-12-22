@@ -254,9 +254,11 @@ export function linkTask(st: Store, name: string, id: i64, text: string, now: i6
   }
   const x = parseLink(st, t.project ?? "", text);
   const pr = ledgerEntry(st, x.repo, x.n);
-  if (!addLink(t, x.repo, x.n, x.kind !== "" ? x.kind : pr != null ? "pr" : "", `linked by ${name}`, now, pr?.title ?? "", true, true)) {
+  // One the brief only mentions becomes one that does the task; one that does it already is an error.
+  if (linkOf(t, x.repo, x.n)?.does ?? false) {
     throw new CrewError(409, `T-${id} has ${refText(st, t.project ?? "", x.repo, x.n)} already`);
   }
+  addLink(t, x.repo, x.n, x.kind !== "" ? x.kind : pr != null ? "pr" : "", `linked by ${name}`, now, pr?.title ?? "", true, true);
   t.updated = now;
   st.dirty = true;
   return t;
@@ -380,10 +382,24 @@ function addTo(st: Store, out: Found[], t: Task, how: string, does: bool, projec
   }
 }
 
-// Whether the words before a T-12 in a pull request's text make it the one doing that task.
+// The word right before `at` in a lower-cased text: "fixes" of "it fixes T-12", "task:" of "Task: T-12".
+function wordBefore(low: string, at: i64): string {
+  const before = low.slice(at > 40 ? at - 40 : 0, at).trim().split("\n").join(" ").split("\t").join(" ");
+  const words = before.split(" ");
+  return words[words.length - 1];
+}
+
+// The closing words, whole: "hotfix" or "prefix" isn't "fix".
+function closing(w: string): bool {
+  const x = w.endsWith(":") ? w.slice(0, w.length - 1) : w;
+  return ["fix", "fixes", "fixed", "close", "closes", "closed", "resolve", "resolves", "resolved", "implements"].includes(x);
+}
+
+// Whether the word before a T-12 in a pull request's text makes it the one doing that task:
+// a closing word, or "Task:" with its colon ("blocked by task T-12" only mentions it).
 function saysDoing(low: string, at: i64): bool {
-  const before = low.slice(at > 16 ? at - 16 : 0, at).trim();
-  return ["fix", "fixes", "fixed", "close", "closes", "closed", "resolve", "resolves", "resolved", "task", "implements", "does"].some((w) => before.endsWith(w) || before.endsWith(`${w}:`));
+  const w = wordBefore(low, at);
+  return closing(w) || w === "task:";
 }
 
 // The tasks a pull request is about, with how crew knows: those linked to it already, the one its
@@ -427,10 +443,7 @@ function tasksOfPr(st: Store, repo: string, n: i64, pr: Pr, project: string): Fo
 // The issues a pull request's text says it fixes: "Fixes #12", "closes router#4".
 function fixedIn(body: string): Ref[] {
   const low = body.toLowerCase();
-  return refsIn(body).filter((r) => {
-    const before = low.slice(r.at > 14 ? r.at - 14 : 0, r.at).trim();
-    return ["fix", "fixes", "fixed", "close", "closes", "closed", "resolve", "resolves", "resolved"].some((w) => before.endsWith(w) || before.endsWith(`${w}:`));
-  });
+  return refsIn(body).filter((r) => closing(wordBefore(low, r.at)));
 }
 
 // Who hears of trouble on a task: whoever has it, else its poster.
