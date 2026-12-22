@@ -18,12 +18,12 @@ function status(e: Error): string {
 }
 
 // RFC 7914 §11's PBKDF2-HMAC-SHA-256 vector (first 32 bytes), and a longer one.
-export function test_stretch_is_pbkdf2() {
-  assertEq(hexEncode(stretch("passwd", utf8Encode("salt"), 1)), "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc");
-  assertEq(hexEncode(stretch("password", utf8Encode("salt"), 4096)), "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
+export async function test_stretch_is_pbkdf2(): Promise<void> {
+  assertEq(hexEncode(await stretch("passwd", utf8Encode("salt"), 1)), "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc");
+  assertEq(hexEncode(await stretch("password", utf8Encode("salt"), 4096)), "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
 }
 
-export function test_sealed_only_opens_for_its_key_and_subject() {
+export async function test_sealed_only_opens_for_its_key_and_subject(): Promise<void> {
   const priv = randomBytes(32);
   const pub = base64Encode(x25519PublicKey(priv));
   const s = sealTo(pub, SECRET, "use 7");
@@ -33,11 +33,11 @@ export function test_sealed_only_opens_for_its_key_and_subject() {
   assert(openSealed(priv, { pub: s.pub, data: `${s.data.slice(0, 20)}${s.data.slice(20, 21) === "A" ? "B" : "A"}${s.data.slice(21)}` }, "use 7") == null);
 }
 
-export function test_kept_encrypted_and_unlocked_only_by_the_passphrase() {
+export async function test_kept_encrypted_and_unlocked_only_by_the_passphrase(): Promise<void> {
   const path = place("keep");
   const v = new Vault(path);
-  const wrap = stretch("correct horse battery", utf8Encode("s"), 10);
-  const t = v.setUp("cw==", 10, wrap, 1000);
+  const wrap = await stretch("correct horse battery", utf8Encode("s"), 10);
+  const t = v.setUp("cw==", 10, wrap, 1000).token;
   assert(v.isOpenFor(t, 1000));
   assert(!v.isOpenFor("", 1000));
   assert(!v.isOpenFor("00", 1000));
@@ -51,12 +51,12 @@ export function test_kept_encrypted_and_unlocked_only_by_the_passphrase() {
   assertEq(w.list("other").length, 0);
   let wrong = "";
   try {
-    w.unlock(stretch("wrong", utf8Encode("s"), 10), 1000);
+    w.unlock(await stretch("wrong", utf8Encode("s"), 10), 1000);
   } catch (e) {
     wrong = status(e);
   }
   assert(wrong.includes("isn't the passphrase"));
-  const t2 = w.unlock(wrap, 1000);
+  const t2 = w.unlock(wrap, 1000).token;
   const priv = randomBytes(32);
   w.allow(3, "acme", ["GITHUB_TOKEN"], "mac-s1", base64Encode(x25519PublicKey(priv)), false, 2000);
   const got = w.pickUp(3, 2000);
@@ -69,28 +69,58 @@ export function test_kept_encrypted_and_unlocked_only_by_the_passphrase() {
   assert(!w.isOpenFor(t2, 1001 + OPEN_MS));
 }
 
-export function test_wrong_tries_wait() {
+export async function test_wrong_tries_wait_but_not_for_a_known_browser(): Promise<void> {
   const v = new Vault(place("tries"));
-  const wrap = stretch("correct horse battery", utf8Encode("s"), 2);
-  v.setUp("cw==", 2, wrap, 0);
+  const wrap = await stretch("correct horse battery", utf8Encode("s"), 2);
+  const mine = v.setUp("cw==", 2, wrap, 0).device;
   for (let i = 0; i < 5; i++) {
-    v.trying(1000);
+    v.trying("made up", 1000);
   }
   let said = "";
   try {
-    v.trying(2000);
+    v.trying("", 2000);
   } catch (e) {
     said = status(e);
   }
   assert(said.includes("try again in"));
-  v.trying(40000);
+  v.trying(mine, 2000);
+  v.trying("", 40000);
   v.unlock(wrap, 40000);
-  v.trying(40001);
+  v.trying("", 40001);
 }
 
-export function test_a_grant_covers_its_session_project_and_names_only() {
+export async function test_deleted_files_start_over(): Promise<void> {
+  const path = place("gone");
+  const wrap = await stretch("correct horse battery", utf8Encode("s"), 2);
+  const v = new Vault(path);
+  const t = v.setUp("cw==", 2, wrap, 0).token;
+  v.put("acme", "A_KEY", "value-a", "", 0);
+  removeSync(path);
+  removeSync(`${path}.prev`);
+  assert(!v.isSetUp());
+  assert(!v.isOpenFor(t, 0));
+  v.setUp("cw==", 2, wrap, 0);
+  assertEq(v.list("*").length, 0);
+}
+
+export async function test_the_first_project_gets_what_was_there(): Promise<void> {
+  const v = new Vault(place("adopt"));
+  v.setUp("cw==", 2, await stretch("correct horse battery", utf8Encode("s"), 2), 0);
+  v.put("", "A_KEY", "value-a", "", 0);
+  v.adopt("acme");
+  assertEq(v.list("").length, 0);
+  const priv = randomBytes(32);
+  v.allow(1, "acme", ["A_KEY"], "s1", base64Encode(x25519PublicKey(priv)), false, 0);
+  const got = v.pickUp(1, 0);
+  assert(got != null && (openSealed(priv, got, "use 1") ?? "").includes("value-a"));
+  // Deleted: what was allowed and not picked up goes too.
+  v.remove("acme", "A_KEY");
+  assert(v.pickUp(1, 0) == null);
+}
+
+export async function test_a_grant_covers_its_session_project_and_names_only(): Promise<void> {
   const v = new Vault(place("grant"));
-  v.setUp("cw==", 2, stretch("correct horse battery", utf8Encode("s"), 2), 0);
+  v.setUp("cw==", 2, await stretch("correct horse battery", utf8Encode("s"), 2), 0);
   v.put("acme", "A_KEY", "value-a", "", 0);
   v.put("acme", "B_KEY", "value-b", "", 0);
   v.put("other", "A_KEY", "value-o", "", 0);
@@ -110,14 +140,14 @@ export function test_a_grant_covers_its_session_project_and_names_only() {
   assert(!v.allowByGrant(3, "acme", ["A_KEY"], "s1", pub, grant, 1));
 }
 
-export function test_a_file_it_cannot_read_is_never_replaced() {
+export async function test_a_file_it_cannot_read_is_never_replaced(): Promise<void> {
   const path = place("broken");
   writeFileSync(path, "{ not json");
   const v = new Vault(path);
   assert(v.isSetUp() && v.broken !== "");
   let said = "";
   try {
-    v.setUp("cw==", 2, stretch("x", [1], 2), 0);
+    v.setUp("cw==", 2, await stretch("x", [1], 2), 0);
   } catch (e) {
     said = status(e);
   }
@@ -126,9 +156,9 @@ export function test_a_file_it_cannot_read_is_never_replaced() {
 }
 
 // A write the machine lost: the copy before it is used, and the damaged one is kept aside.
-export function test_a_damaged_file_falls_back_to_the_one_before() {
+export async function test_a_damaged_file_falls_back_to_the_one_before(): Promise<void> {
   const path = place("prev");
-  const wrap = stretch("correct horse battery", utf8Encode("s"), 2);
+  const wrap = await stretch("correct horse battery", utf8Encode("s"), 2);
   const v = new Vault(path);
   v.setUp("cw==", 2, wrap, 0);
   v.put("acme", "A_KEY", "value-a", "", 0);
@@ -145,7 +175,7 @@ export function test_a_damaged_file_falls_back_to_the_one_before() {
   assert(!readFileSync(`${path}.prev`).includes("A_KEY"));
 }
 
-export function test_names() {
+export async function test_names(): Promise<void> {
   assertEq(secretName(" GITHUB_TOKEN "), "GITHUB_TOKEN");
   let bad = 0;
   for (const n of ["", "1A", "A-B", "PATH", "LD_PRELOAD", "CREW_TOKEN", "A B", "A=B"]) {

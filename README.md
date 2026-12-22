@@ -905,6 +905,7 @@ crew secret run API_KEY -- sh -c 'curl -H "Authorization: Bearer $API_KEY" https
   session (any command of its, until it ends or for 12 hours), or say no. The command gets the
   value in a variable of that name, or with `--stdin` on its input, and crew takes the value out of
   what it prints: as it is, and written as base64, hex, JSON or in an address.
+  Something the command leaves running is not waited for.
 - While you are away it waits. The agent's command stops after 100 seconds (`--wait`) with exit code
   75, a message tells the agent when you have allowed it, and the same command then runs. An allowed
   use waits 10 minutes to be picked up.
@@ -913,7 +914,9 @@ crew secret run API_KEY -- sh -c 'curl -H "Authorization: Bearer $API_KEY" https
 **The passphrase.** The first time, you choose one. It protects every secret, and it is what tells
 you from an agent: every agent has the crew token, so that alone allows nothing here. The store is
 unlocked in that browser tab for 12 hours, and locked again when the hub restarts. Nobody can bring
-a lost passphrase back: delete `secrets.json` and `secrets.json.prev` beside the hub's data and type the secrets in again.
+a lost passphrase back: delete `secrets.json` and `secrets.json.prev` beside the hub's data (the hub may
+keep running) and type the secrets in again. Do the same if the page asks for a passphrase and you
+never set one: any agent could have started the store first, though it gains nothing by it.
 
 **Where they are.** `secrets.json` beside the hub's data (`--data`), encrypted (X25519, AES-256-GCM,
 the key wrapped with the passphrase through PBKDF2), with the copy before it as `secrets.json.prev`. They are never in the hub's state, its backups,
@@ -923,7 +926,7 @@ secrets in and allow them only over https (the tunnel) or on the hub's own machi
 
 **What it doesn't stop.** It keeps keys out of chats, logs and transcripts. It is no wall against an
 agent that means harm: the command you allow has the value and could write it to a file or send it
-somewhere, and the command shown is what the agent says it runs. Read it before you allow it, give
+somewhere, and the command and the agent's name are what the agent says. Read it before you allow it, give
 keys only the rights they need, and use "for its session" only for work you would leave alone.
 With a Cloudflare tunnel, what you type passes through Cloudflare, as everything on that address.
 

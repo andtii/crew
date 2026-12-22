@@ -472,6 +472,7 @@ export type State = {
   nextQuestion?: i64;
   secretAsks?: SecretAsk[]; // what agents asked the secret store for (secrets.velt); never a value
   nextSecretAsk?: i64;
+  secretHome?: string; // the first project: what the secret store had before it is its
   todoDone?: TodoDone[]; // loose ends an agent said it handled (todos.velt)
   reminded?: Reminded[]; // the last REMIND per agent
 

@@ -14,22 +14,27 @@ import { AesGcm, hkdfSha256, hmacSha256, randomBytes, sha256Hex, timingSafeEqual
 import { base64Decode, base64Encode, hexEncode, utf8Decode, utf8DecodeLossy, utf8Encode } from "velt/encoding";
 import { existsSync, readFileSync, renameSync } from "velt/fs";
 import { writePrivate } from "./private";
+import { delay } from "velt/time";
 import { CrewError } from "./store";
 
 /** Something sealed to a public key: the sender's one-time public key, and nonce + ciphertext. */
 export type Sealed = { pub: string; data: string };
 
 /** One stored secret. Only `sealed` is secret; the rest is what the dashboard and agents list. */
-export type SecretRow = { project: string; name: string; note: string; sealed: Sealed; at: i64; usedAt: i64; usedBy: string; uses: i64 };
+export type SecretRow = { project: string; name: string; note: string; sealed: Sealed; at: i64; usedAt: i64; usedBy: string; uses: i64; boundTo?: string };
 
-export type VaultFile = { version: i64; salt: string; rounds: i64; pub: string; wrapped: string; secrets: SecretRow[] };
+/** `devices`: hashes of what browsers that unlocked it keep, to be told from others (see trying). */
+export type VaultFile = { version: i64; salt: string; rounds: i64; pub: string; wrapped: string; secrets: SecretRow[]; devices?: string[]; since?: i64 };
 
 /** What is listed: a SecretRow without its value. */
 export type SecretInfo = { project: string; name: string; note: string; at: i64; usedAt: i64; usedBy: string; uses: i64 };
 
 type Pass = { hash: string; until: i64 };
 type Grant = { hash: string; project: string; names: string[]; by: string; until: i64 };
-type Ready = { ask: i64; sealed: Sealed; until: i64 };
+type Ready = { ask: i64; project: string; names: string[]; sealed: Sealed; until: i64 };
+type Tries = { who: string; failures: i64; waitUntil: i64 };
+/** What an unlock gives the browser: a token until later, and what it shows at the next unlock. */
+export type Opened = { token: string; device: string };
 
 const HOUR: i64 = 3600000;
 /** How long an unlocked browser stays unlocked, and a session's permission lasts. */
@@ -59,11 +64,15 @@ function ownSealed(s: Sealed): Sealed {
 }
 
 /** PBKDF2-HMAC-SHA256 (RFC 8018), one 32-byte block. */
-export function stretch(pass: string, salt: u8[], rounds: i64): u8[] {
+export async function stretch(pass: string, salt: u8[], rounds: i64): Promise<u8[]> {
   const key = utf8Encode(pass);
   let u = hmacSha256(key, joined(salt, [0, 0, 0, 1]));
   const out = u.slice();
   for (let i: i64 = 1; i < rounds; i++) {
+    // Lets the hub's other requests in between.
+    if (i % 10000 === 0) {
+      await delay(1);
+    }
     u = hmacSha256(key, u);
     for (let k = 0; k < 32; k++) {
       out[k] = out[k] ^ u[k];
@@ -152,8 +161,7 @@ export class Vault {
   private passes: Pass[] = [];
   private grants: Grant[] = [];
   private ready: Ready[] = [];
-  private failures: i64 = 0;
-  private waitUntil: i64 = 0;
+  private tries: Tries[] = [];
   /** Why the file could not be read ("" = fine): then nothing is written over it. */
   broken: string = "";
 
@@ -186,11 +194,22 @@ export class Vault {
     this.broken = own(why);
   }
 
+  /** Its files were deleted while the hub runs (the way back from a lost passphrase): forgotten. */
+  look() {
+    if (this.file != null && !existsSync(this.path) && !existsSync(`${this.path}.prev`)) {
+      this.lock();
+      this.file = null;
+      this.tries = [];
+    }
+  }
+
   isSetUp(): bool {
+    this.look();
     return this.file != null || this.broken !== "";
   }
 
   private data(): VaultFile {
+    this.look();
     if (this.broken !== "") {
       throw new CrewError(500, this.broken);
     }
@@ -223,43 +242,66 @@ export class Vault {
   }
 
   /** Starts the store. `wrap` is the stretched passphrase. Returns the browser's token. */
-  setUp(salt: string, rounds: i64, wrap: u8[], now: i64): string {
+  setUp(salt: string, rounds: i64, wrap: u8[], now: i64): Opened {
     if (this.isSetUp()) {
       throw new CrewError(409, "the secret store is set up already: unlock it with its passphrase");
     }
     const priv = randomBytes(32);
-    const f: VaultFile = { version: 1, salt: own(salt), rounds, pub: base64Encode(x25519PublicKey(priv)), wrapped: sealWith(wrap, priv, "crew vault key"), secrets: [] };
+    const f: VaultFile = { version: 1, salt: own(salt), rounds, pub: base64Encode(x25519PublicKey(priv)), wrapped: sealWith(wrap, priv, "crew vault key"), secrets: [], since: now };
     this.save(f);
     this.file = f;
     this.key = priv;
-    return this.newPass(now);
+    return this.opened(now);
   }
 
-  /** How long until another passphrase may be tried (ms). */
-  mustWait(now: i64): i64 {
-    return this.waitUntil > now ? this.waitUntil - now : 0;
+  /** When it was set up (0 = it isn't). */
+  since(): i64 {
+    const f = this.file;
+    return f == null ? 0 : f.since ?? 0;
   }
 
-  /** Counts a try before it is checked, so tries made at the same time count too. */
-  trying(now: i64) {
-    if (this.mustWait(now) > 0) {
-      throw new CrewError(429, `too many wrong passphrases: try again in ${(this.mustWait(now) + 999) / 1000} s`);
+  /** Counts a try before it is checked, so tries made at the same time count too. A browser that
+   *  unlocked it before (`device`) has tries of its own: an agent guessing can't use them up. */
+  trying(device: string, now: i64) {
+    const h = device !== "" ? sha256Hex(device) : "";
+    const who = h !== "" && (this.data().devices ?? []).some((d) => sameHash(d, h)) ? h : "";
+    let t = this.tries.find((x) => x.who === who);
+    if (t == null) {
+      t = { who, failures: 0, waitUntil: 0 };
+      this.tries.push(t);
     }
-    this.failures++;
-    if (this.failures >= 5) {
-      this.waitUntil = now + 30000;
+    if (t.waitUntil > now) {
+      throw new CrewError(429, `too many wrong passphrases${who === "" ? " (from here or from somebody else)" : ""}: try again in ${(t.waitUntil - now + 999) / 1000} s`);
+    }
+    t.failures++;
+    if (t.failures >= 5) {
+      t.waitUntil = now + 30000;
     }
   }
 
-  unlock(wrap: u8[], now: i64): string {
+  unlock(wrap: u8[], now: i64): Opened {
     const priv = openWith(wrap, this.data().wrapped, "crew vault key");
     if (priv == null) {
       throw new CrewError(403, "that isn't the passphrase");
     }
-    this.failures = 0;
-    this.waitUntil = 0;
+    this.tries = [];
     this.key = priv;
-    return this.newPass(now);
+    return this.opened(now);
+  }
+
+  private opened(now: i64): Opened {
+    const token = this.newPass(now);
+    const device = hexEncode(randomBytes(32));
+    const f = this.data();
+    const all = f.devices ?? [];
+    all.push(sha256Hex(device));
+    f.devices = all.length > 20 ? all.slice(all.length - 20) : all;
+    try {
+      this.save(f);
+    } catch (e) {
+      // this browser is a new one again next time
+    }
+    return { token, device };
   }
 
   private newPass(now: i64): string {
@@ -338,6 +380,7 @@ export class Vault {
     this.replace(f, f.secrets);
     // A permission that covered it ends: a new value under the same name is asked for again.
     this.grants = this.grants.filter((g) => g.project !== project || !g.names.includes(name));
+    this.ready = this.ready.filter((r) => r.project !== project || !r.names.includes(name));
   }
 
   // On disk first: a failed write leaves what was there.
@@ -349,6 +392,25 @@ export class Vault {
     } catch (e) {
       f.secrets = was;
       throw new CrewError(500, `the secret store couldn't be written: ${e.message}`);
+    }
+  }
+
+  /** What was kept before there were projects goes to the first one. */
+  adopt(home: string) {
+    const f = this.file;
+    if (f == null || home === "" || !f.secrets.some((s) => s.project === "")) {
+      return;
+    }
+    for (const s of f.secrets) {
+      if (s.project === "") {
+        s.boundTo = rowKey("", s.name);
+        s.project = own(home);
+      }
+    }
+    try {
+      this.save(f);
+    } catch (e) {
+      // moved in memory; the next save writes it
     }
   }
 
@@ -383,7 +445,7 @@ export class Vault {
       if (row == null) {
         throw new CrewError(404, `there is no secret ${name} any more`);
       }
-      const v = openSealed(this.key, row.sealed, rowKey(project, name));
+      const v = openSealed(this.key, row.sealed, row.boundTo ?? rowKey(project, name));
       if (v == null) {
         throw new CrewError(500, `the stored ${name} can't be opened: put its value in again`);
       }
@@ -416,7 +478,7 @@ export class Vault {
       this.grants.push({ hash: sha256Hex(grant), project: own(project), names: names.map((n) => own(n)), by: own(by), until: now + OPEN_MS });
     }
     this.ready = this.ready.filter((r) => r.ask !== ask);
-    this.ready.push({ ask, sealed, until: now + READY_MS });
+    this.ready.push({ ask, project: own(project), names: names.map((n) => own(n)), sealed, until: now + READY_MS });
     this.used(project, names, by, now);
   }
 
@@ -432,7 +494,7 @@ export class Vault {
       return false;
     }
     const sealed = sealTo(pub, this.bundle(project, names, ""), `use ${ask}`);
-    this.ready.push({ ask, sealed, until: now + READY_MS });
+    this.ready.push({ ask, project: own(project), names: names.map((n) => own(n)), sealed, until: now + READY_MS });
     this.used(project, names, by, now);
     return true;
   }

@@ -50,16 +50,20 @@ function Gate() {
                 )}
                 <button class="btn primary end" type="submit" disabled={sec.busy || !sec.pass || short || (isNew && !sec.again)}>{isNew ? 'Set up the store' : 'Unlock'}</button>
             </div>
-            {!isNew && <div class="dim xs">Unlocked in this tab for 12 hours, or until the hub restarts.</div>}
+            {!isNew && (
+                <div class="dim xs">
+                    Unlocked in this tab for 12 hours, or until the hub restarts.{sec.since > 0 && ` Set up ${new Date(sec.since).toLocaleString()}.`} If you didn’t set it up, or lost the passphrase: delete secrets.json and secrets.json.prev beside the hub’s data, and set it up again here.
+                </div>
+            )}
         </form>
     );
 }
 
 // ---------- typing one in ----------
 
-function ValueForm(project: string, fixed: string) {
+function ValueForm(fixed: string) {
     return (
-        <form class="secret-form" onSubmit={(e: Event) => { e.preventDefault(); void putSecret(project); }}>
+        <form class="secret-form" onSubmit={(e: Event) => { e.preventDefault(); void putSecret(); }}>
             <div class="fields">
                 {!fixed && (
                     <label class="field">
@@ -94,7 +98,7 @@ export const AskText = (a: SecretAsk) => (
         {a.kind === 'use' && (
             <>
                 <div class="code mono sm secret-cmd">{a.command}</div>
-                <div class="xs dim">{a.where}. This is what the agent says it runs; the command gets the value.</div>
+                <div class="xs dim">{a.where}. This, and its name, is what the agent says; the command gets the value.</div>
             </>
         )}
         {a.kind === 'value' && <div class="xs dim">Kept encrypted on the hub. The agent can give it to a command when you allow that; crew keeps it out of what the agent reads.</div>}
@@ -105,14 +109,14 @@ export function AskBody(a: SecretAsk) {
     if (ui.secretAsk !== a.id) return null;
     const gate = Gate();
     if (gate) return gate;
-    return a.kind === 'value' ? ValueForm(a.project, a.names[0]) : null;
+    return a.kind === 'value' ? ValueForm(a.names[0]) : null;
 }
 
 export function AskButtons(a: SecretAsk) {
     const here = ui.secretAsk === a.id;
     const start = () => {
         ui.secretAsk = a.id;
-        if (a.kind === 'value') typeIn(`ask:${a.id}`, a.names[0]);
+        if (a.kind === 'value') typeIn(`ask:${a.id}`, a.project, a.names[0]);
     };
     const no = <button class="btn ghost" disabled={sec.busy} onClick={() => (sec.open ? void decideSecret(a.id, 'no') : start())}>No</button>;
     if (a.kind === 'value') {
@@ -158,7 +162,7 @@ function Row(s: SecretInfo) {
                     </div>
                 ) : (
                     <div class="row-gap wrap">
-                        <button class="btn sm" disabled={!sec.open} onClick={() => typeIn(id, s.name, s.note)}>New value</button>
+                        <button class="btn sm" disabled={!sec.open} onClick={() => typeIn(id, s.project, s.name, s.note)}>New value</button>
                         <button class="btn sm ghost" disabled={!sec.open} onClick={() => (sec.removing = id)}>Delete</button>
                     </div>
                 )}
@@ -183,14 +187,14 @@ export function Secrets() {
                 sec.open && (
                     <>
                         <button class="btn" disabled={sec.busy} title="Locks it in every browser, and ends the sessions’ permissions" onClick={() => void lockStore()}>{Icon('lock', 16)} Lock</button>
-                        <button class="btn primary" onClick={() => typeIn('new')}>{Icon('plus', 16)} Add a secret</button>
+                        <button class="btn primary" onClick={() => typeIn('new', ui.project)}>{Icon('plus', 16)} Add a secret</button>
                     </>
                 ),
                 p ? { of: tileOf(p.id) } : undefined,
             )}
             {!sec.loaded && <div class="muted">Reading the store…</div>}
             {sec.loaded && gate && <section class="card pad" aria-label="Unlock the store">{gate}</section>}
-            {sec.open && typing && <section class="card pad" aria-label="Type in a secret">{ValueForm(ui.project, sec.adding === 'new' ? '' : sec.name)}</section>}
+            {sec.open && typing && <section class="card pad" aria-label="Type in a secret">{ValueForm(sec.adding === 'new' ? '' : sec.name)}</section>}
             {open.length > 0 && Card({ title: 'Waiting for you', count: open.length, id: 'sec-ask' }, (
                 <div>
                     {open.map((a) => (

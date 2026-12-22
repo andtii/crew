@@ -3,7 +3,11 @@
 
 import { base64Encode, base64UrlEncode, hexEncode, utf8Encode } from "velt/encoding";
 
-type Needle = { bytes: u8[]; label: u8[] };
+// `wraps`: line ends may stand between its characters, as base64 and openssl print it.
+type Needle = { bytes: u8[]; label: u8[]; wraps: bool };
+
+/** A way to write a value. */
+export type Written = { text: string; wraps: bool };
 
 // Under this a match is as likely to be something else.
 const LEAST = 4;
@@ -27,29 +31,31 @@ function inBase64(value: u8[], url: bool): string[] {
 }
 
 /** The ways `value` may be written in some output. */
-export function writtenAs(value: string): string[] {
-  const out: string[] = [];
-  const add = (x: string) => {
-    if (utf8Encode(x).length >= LEAST && !out.includes(x)) {
-      out.push(x);
+export function writtenAs(value: string): Written[] {
+  const out: Written[] = [];
+  const add = (x: string, wraps: bool = false) => {
+    if (utf8Encode(x).length >= LEAST && !out.some((w) => w.text === x)) {
+      out.push({ text: x, wraps });
     }
   };
   add(value);
   add(value.trim());
-  const lines = value.split("\n").map((l) => l.trim()).filter((l) => l.length >= 8);
+  const lines = value.trim().split("\n");
   if (lines.length > 1) {
-    for (const l of lines) add(l);
+    for (const l of lines) add(l.trim());
   }
   for (const v of [value, value.trim()]) {
     const quoted = JSON.stringify(v);
     add(quoted.slice(1, quoted.length - 1));
-    add(encodeURIComponent(v));
+    const url = encodeURIComponent(v);
+    add(url);
+    add(url.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase()));
     const bytes = utf8Encode(v);
     const hex = hexEncode(bytes);
-    add(hex);
-    add(hex.toUpperCase());
-    for (const x of inBase64(bytes, false)) add(x);
-    for (const x of inBase64(bytes, true)) add(x);
+    add(hex, true);
+    add(hex.toUpperCase(), true);
+    for (const x of inBase64(bytes, false)) add(x, true);
+    for (const x of inBase64(bytes, true)) add(x, true);
   }
   return out;
 }
@@ -63,9 +69,9 @@ export class Masker {
     for (let i = 0; i < 256; i++) this.starts.push(false);
     for (const name of Object.keys(values)) {
       for (const w of writtenAs(values[name] ?? "")) {
-        const bytes = utf8Encode(w);
+        const bytes = utf8Encode(w.text);
         this.starts[bytes[0] as i64] = true;
-        this.needles.push({ bytes, label: utf8Encode(`[secret ${name}]`) });
+        this.needles.push({ bytes, label: utf8Encode(`[secret ${name}]`), wraps: w.wraps });
       }
     }
     // The longest first: a value that begins with another one is taken whole.
@@ -97,13 +103,21 @@ export class Masker {
       let took = 0;
       for (const n of this.needles) {
         let k = 0;
-        while (k < n.bytes.length && i + k < buf.length && buf[i + k] === n.bytes[k]) k++;
+        let at = i;
+        while (k < n.bytes.length && at < buf.length) {
+          if (buf[at] === n.bytes[k]) {
+            k++;
+          } else if (!n.wraps || k === 0 || (buf[at] !== 10 && buf[at] !== 13)) {
+            break;
+          }
+          at++;
+        }
         if (k === n.bytes.length) {
           for (const b of n.label) out.push(b);
-          took = k;
+          took = at - i;
           break;
         }
-        if (i + k === buf.length && !last) {
+        if (at === buf.length && !last) {
           this.held = buf.slice(i);
           return out;
         }

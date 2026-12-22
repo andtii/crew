@@ -1055,8 +1055,14 @@ export async function startHub(port: number, dataPath: string, token: string, gh
       return new Response(JSON.stringify({ error: `bad request: ${e.message}` }), { status: 400 });
     }
     if (r.op.startsWith("secret-")) {
-      const said = secretOp(store.clone(), vault.clone(), r, req.headers.get("x-crew-vault") ?? "", overSafeLine(req));
+      const said = await secretOp(store.clone(), vault.clone(), r, req.headers.get("x-crew-vault") ?? "", overSafeLine(req));
       return jsonResponse(said.body, said.status as number);
+    }
+    if (r.op === "project-remove") {
+      const said = await secretOp(store.clone(), vault.clone(), r, "", true);
+      if (said.status !== 200) {
+        return jsonResponse(said.body, said.status as number);
+      }
     }
     if (r.op === "update-check") {
       // ~/.crew/env and the release `crew dist pull` put in the dist folder, read again: both

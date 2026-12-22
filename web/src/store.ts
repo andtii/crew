@@ -20,7 +20,7 @@ import { MODEL_CHOICES, EFFORT_CHOICES, CODEX_EFFORT_CHOICES, codexModel, sessio
     type Preview,
     RpcError,
     type PrRow, type CoordinatorSetup, type Memory, type Question, type Todo, type CloudStart, type HubInfo , type Stats, type Projects, type ProjectRow, type PrSync,
-    vaultToken, keepVaultToken, type SecretAsk, type SecretInfo, type SecretState,
+    vaultToken, keepVaultToken, deviceKey, keepDeviceKey, type SecretAsk, type SecretInfo, type SecretState,
     type SetupPlan, type SetupDone, type ProjectPatch, type ProjectRepo, type Layout, type RepoPlace, type RepoAt, type Follow } from './api';
 import { refsIn } from './util';
 
@@ -385,6 +385,10 @@ function readHash() {
         ui.project = project;
         if (project) expandProject(project, true);
         co.open = false;
+        // What was being typed for the last project must not land in this one.
+        typeIn('');
+        sec.removing = '';
+        ui.secretAsk = 0;
         mem.editing = '';
         ui.memory = '';
         ui.filter = '';
@@ -888,11 +892,13 @@ export const sec = signal({
     setUp: false,
     open: false, // unlocked, in this tab
     broken: '',
+    since: 0,
     list: [] as SecretInfo[],
     busy: false,
     pass: '',
     again: '',
     adding: '', // the row being typed in: "ask:<id>", "new", or "<project>/<name>"
+    project: '', // whose it will be: the page may change under the form
     name: '',
     value: '',
     note: '',
@@ -903,10 +909,13 @@ export const sec = signal({
 export const safeLine = () => window.isSecureContext;
 
 export async function loadSecrets() {
+    const sent = vaultToken();
     try {
         const s = await rpc<SecretState>('secret-list', { project: '*' });
-        if (!s.open && vaultToken()) keepVaultToken('');
-        Object.assign(sec, { loaded: true, setUp: s.setUp, open: s.open, broken: s.broken, list: s.secrets });
+        // Asked before an unlock and answered after it: it says nothing about now.
+        if (sent !== vaultToken()) return;
+        if (!s.open && sent) keepVaultToken('');
+        Object.assign(sec, { loaded: true, setUp: s.setUp, open: s.open, broken: s.broken, since: s.since, list: s.secrets });
     } catch (e) {
         // A hub from before the store: nothing to show.
         sec.loaded = false;
@@ -932,8 +941,9 @@ export async function openStore(isNew: boolean) {
     }
     sec.busy = true;
     try {
-        const r = await rpc<{ token: string }>(isNew ? 'secret-setup' : 'secret-unlock', { secret: sec.pass });
+        const r = await rpc<{ token: string; device: string }>(isNew ? 'secret-setup' : 'secret-unlock', { secret: sec.pass, grant: deviceKey() });
         keepVaultToken(r.token);
+        keepDeviceKey(r.device);
         st.error = '';
         sec.pass = '';
         sec.again = '';
@@ -950,20 +960,21 @@ export async function lockStore() {
     sec.open = false;
 }
 
-export function typeIn(what: string, name = '', note = '') {
+export function typeIn(what: string, project = '', name = '', note = '') {
     // One form at a time: they share what is typed.
     if (!what.startsWith('ask:')) ui.secretAsk = 0;
     sec.adding = what;
+    sec.project = project;
     sec.name = name;
     sec.value = '';
     sec.note = note;
 }
 
-export async function putSecret(project: string) {
+export async function putSecret() {
     // What a copied line brings along isn't part of the key; a key of several lines stays as it is.
     const one = sec.value.trim();
     const value = one.includes('\n') ? sec.value : one;
-    if (await secretAct('secret-put', { project, name: sec.name.trim(), secret: value, text: sec.note })) typeIn('');
+    if (await secretAct('secret-put', { project: sec.project, name: sec.name.trim(), secret: value, text: sec.note })) typeIn('');
 }
 
 export async function removeSecret(project: string, name: string) {
