@@ -13,7 +13,7 @@ const outside = (e: CrewEvent) => e.origin !== undefined && e.origin !== (e.proj
 
 const plain = (e: CrewEvent) => e.text.replace(/^\[from [^\]]*\]\s*/, '');
 
-function Row(e: CrewEvent) {
+export function MessageRow(e: CrewEvent) {
     const out = outside(e);
     const sent = out && e.origin === ui.project && !!ui.project; // this project's coordinator wrote it to another
     const other = out ? tileOf(sent ? e.project : e.origin) : null;
@@ -92,7 +92,7 @@ export function Messages() {
                             </button>
                         </div>
                     </form>
-                    {list.map(Row)}
+                    {list.map(MessageRow)}
                     {list.length === 0 && (
                         <div class="empty-row">
                             {!said.loaded || said.project !== project ? 'Reading…' : mine.length > 0 ? `Nothing of that kind${name ? ` in ${name}` : ''}.` : `No messages${name ? ` in ${name}` : ''} yet.${others.length > 0 ? ' What other projects say to each other doesn’t show up here.' : ''}`}

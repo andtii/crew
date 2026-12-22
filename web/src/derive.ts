@@ -44,7 +44,7 @@ export function audience(to: string | null | undefined, project = ''): string {
 export const memoryName = (m: { name: string }) => (st.projects.length > 0 && m.name === 'crew' ? 'sessions' : m.name);
 
 const OS_SHORT: Record<string, string> = { darwin: 'Mac', win32: 'Windows', linux: 'Linux' };
-const isCloud = (a: Agent) => a.tags.includes('cloud');
+export const isCloud = (a: Agent) => a.tags.includes('cloud');
 
 // ---------- who is in a project ----------
 
@@ -66,6 +66,9 @@ export function cloudsOf(project: string): { start: CloudStart | null; agent: Ag
     const alone = st.agents.filter((a) => isCloud(a) && (a.project ?? '') === project && !known.has(a.name) && liveness(a, now.value) !== 'gone');
     return [...starts.map((c) => ({ start: c, agent: agentOf(c.agent), id: c.id })), ...alone.map((a) => ({ start: null, agent: a, id: a.name }))];
 }
+
+/** Cloud sessions that joined on their own: crew didn't start them, so no start of theirs is known. */
+export const joinedOf = (project: string): Agent[] => cloudsOf(project).flatMap((c) => (!c.start && c.agent ? [c.agent] : []));
 
 /** Sessions in a terminal of someone's own: on the crew, not started by it. */
 export function ownOf(project: string): Agent[] {
