@@ -293,7 +293,14 @@ export function refText(st: Store, project: string, repo: string, n: i64): strin
 function ledgerEntry(st: Store, repo: string, n: i64): { title: string; state: string } | null {
   const led = repo === repoKey(st.hubRepo) ? "" : repo;
   const e = (st.s.prs ?? []).find((p) => p.number === n && (p.repo ?? "") === led) ?? null;
-  return e == null ? null : { title: e.title, state: statusOf(e) };
+  if (e == null) {
+    return null;
+  }
+  // Its own copies: Velt 0.6 frees a string twice when a record literal in a conditional takes it
+  // from another value (velt-lang/velt#5435), and the hub went down with it.
+  const title = own(e.title);
+  const state = own(statusOf(e));
+  return { title, state };
 }
 
 // A task's links for lists: an open pull request's state is the ledger's (REVIEW DUE, WAITING

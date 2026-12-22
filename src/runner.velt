@@ -461,7 +461,8 @@ async function startInRepo(o: RunnerOptions, c: Command, w: RepoWork, procs: Pro
   }
   lines.push({ kind: "system", text: t.branch !== "" ? `works in ${t.dir}, a new worktree of ${w.repo} on branch ${t.branch} from ${t.base}` : `works in ${t.dir}, the main checkout of ${w.repo}` });
   if (t.note !== "") {
-    lines.push({ kind: "system", text: t.note });
+    const note = t.note.split("").join(""); // its own copy (velt-lang/velt#5435)
+    lines.push({ kind: "system", text: note });
   }
   tell(o.log, `crew runner ${o.name}: ${c.session} got ${t.dir}${t.branch !== "" ? ` on ${t.branch}` : ""}`);
   await report(o.name, c.session, lines, wanted ? "" : "exited", "", -1.0, wanted ? "" : "stopped before it started", t.dir, "", -1, [], { context: -1.0, output: 0.0, spent: 0.0 }, t);

@@ -99,7 +99,8 @@ export function projectFolder(w: RepoWork, main: string, roots: string[], home: 
   for (const x of w.like) {
     const b = readBack(joinPath("/", x.dir), w.layout.main, x.repo);
     if (b != null && within(b.base, roots) && checkoutAbove(b.base, rootOf(b.base)) === "") {
-      return { base: b.base, repo: named };
+      const base = b.base.split("").join(""); // its own copy (velt-lang/velt#5435)
+      return { base, repo: named };
     }
   }
   return { base: joinPath(root, w.project), repo: named };
