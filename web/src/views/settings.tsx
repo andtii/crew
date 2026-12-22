@@ -1,6 +1,6 @@
 // A project's own settings. Where it says nothing, the crew's setting counts.
 
-import { FOLLOW, RepoRows, Places } from './repos';
+import { FOLLOW, RepoRows, Places, Arranged } from './repos';
 import { MODES, modelLabel, MODEL_CHOICES } from '../api';
 import { st, ui, now, set, saveSettings, archiveProject, projectOf, openProjects, openSettings } from '../store';
 import { tileOf, accounts, fits, isUp, machineOf } from '../derive';
@@ -85,6 +85,8 @@ export function Settings() {
             )}
 
             {Places([set.repo, ...set.repos.map((r) => r.repo)])}
+
+            {Arranged(p.id)}
 
             {Card(
                 { title: 'Folders', id: 'set-dirs', right: <span class="sm muted">A session started in one of these belongs to {name}.</span> },

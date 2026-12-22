@@ -6,10 +6,10 @@
 // on the way; the next ones take over what works in their folders or repository, and
 // `crew project move` the rest.
 
-import { Store, Project, ProjectRepo, RepoPlace, CrewError, Session, CoordinatorSetup, Share, Memory, repoKey, repoName, fleetWide } from "./store";
+import { Store, Project, ProjectRepo, RepoPlace, Layout, CrewError, Session, CoordinatorSetup, Share, Memory, repoKey, repoName, fleetWide } from "./store";
 import { ended, setupOf, saveSetup, coordinatorOf, getMemory, modes, stop } from "./fleet";
 import { plainModel } from "./models";
-import { reposOf, checkRepos, checkFollow, checkPlaces, pickRepo, withOwner } from "./repos";
+import { reposOf, checkRepos, checkFollow, checkPlaces, checkLayout, layoutOf, pickRepo, withOwner } from "./repos";
 
 export type ProjectRow = {
   id: string;
@@ -17,6 +17,8 @@ export type ProjectRow = {
   repo: string;
   repos: ProjectRepo[]; // every one, the main one first
   places: RepoPlace[]; // where a person said they are
+  layout: Layout; // as it says itself ("" = the usual), and the whole of it
+  layoutNow: Layout;
   dirs: string[];
   between: string;
   coordinator: string; // its crew name, "" = none runs
@@ -36,6 +38,8 @@ export type ProjectRow = {
   archived: i64;
 };
 
+export type LayoutPatch = { folder?: string; main?: string; tree?: string; branch?: string };
+
 // What the settings page changes; what is missing stays as it is.
 export type ProjectPatch = {
   name?: string;
@@ -44,6 +48,8 @@ export type ProjectPatch = {
   addRepos?: ProjectRepo[]; // more of them, or another way to follow one
   dropRepos?: string[];
   places?: RepoPlace[]; // where they are on a machine, all of them
+  layout?: Layout; // all of it; "" in one = the usual
+  setLayout?: LayoutPatch; // some of it
   addPlaces?: RepoPlace[]; // more of them, or another one; dir "" = find it
   dirs?: string[]; // all of them
   addDirs?: string[];
@@ -75,7 +81,7 @@ export function projectRows(st: Store): ProjectRow[] {
   return st.projects().map((p) => {
     const live = st.sessions.filter((x) => (x.project ?? "") === p.id && !ended(x));
     return {
-      id: p.id, name: p.name, repo: p.repo, repos: reposOf(p), places: p.places ?? [], dirs: p.dirs, between: p.between, coordinator: st.lead(p.id), setup: p.coordinator ?? null,
+      id: p.id, name: p.name, repo: p.repo, repos: reposOf(p), places: p.places ?? [], layout: p.layout ?? { folder: "", main: "", tree: "", branch: "" }, layoutNow: layoutOf(p), dirs: p.dirs, between: p.between, coordinator: st.lead(p.id), setup: p.coordinator ?? null,
       sessions: live.length as i64, working: live.filter((x) => x.status === "working").length as i64,
       members: st.s.agents.filter((a) => st.projectOf(a.name) === p.id).length as i64,
       tasks: st.s.tasks.filter((t) => (t.project ?? "") === p.id && (t.status === "open" || t.status === "claimed")).length as i64,
@@ -333,6 +339,10 @@ export function patchProject(st: Store, who: string, id: string, x: ProjectPatch
     p.name = (x.name ?? "").trim();
   }
   const places = checkPlaces(p, [...(x.places ?? p.places ?? []), ...(x.addPlaces ?? [])], others, repo);
+  const was: Layout = x.layout ?? p.layout ?? { folder: "", main: "", tree: "", branch: "" };
+  const l = x.setLayout ?? {};
+  const layout = checkLayout(p, { folder: l.folder ?? was.folder, main: l.main ?? was.main, tree: l.tree ?? was.tree, branch: l.branch ?? was.branch });
+  p.layout = layout;
   p.repo = repo;
   p.repos = others;
   p.places = places;

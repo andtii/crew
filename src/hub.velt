@@ -20,10 +20,10 @@ import { evaluate, worthPushing, push, ack, Notice } from "./alerts";
 import { setting } from "./client";
 import { ImageIn } from "./claude";
 import { exec } from "velt/process/child";
-import { repoInfo, wantedOn, foundOn } from "./repos";
+import { repoInfo, wantedOn, foundOn, pickRepo, askClone, cloned } from "./repos";
 import { FoundRepo } from "./checkouts";
 import { ledgerEvent, prRows, markPr, parseSyncPage, mergeSync, dueTextOf, SYNC_QUERY, followed, followOf, isExtra, toldLine, ledgersOf, ledgerFor, ledgerLabel, prRowsOf, ledgerRepo, ledgerProject, syncOf, saveSync, wantSync, dropUnfollowed } from "./prs";
-import { PrState, QuestionOption, Share, ProjectRepo, repoKey } from "./store";
+import { PrState, TreeInfo, QuestionOption, Share, ProjectRepo, repoKey } from "./store";
 import { ask, answer, getQuestion, decideDue, escalate, askRelay } from "./questions";
 import { projectRows, addProject, setProject, patchProject, archiveProject, copyMemory, copyStart, removeProject, moveTo, makeCoordinator, needProject, ProjectPatch } from "./projects";
 import { planSetup, applySetup, SetupPlan } from "./setup";
@@ -102,6 +102,9 @@ export type Rpc = {
   // the caller on the crew, who is looking
   project?: string;
   viewer?: string;
+  tree?: TreeInfo; // session-out: the folder it got; spawn: `here` = the clone itself, no worktree
+  here?: bool;
+  trees?: bool; // runner-join: it can clone and make worktrees
   found?: FoundRepo[]; // runner-found
   repos?: ProjectRepo[]; // project-add: its other repositories
   dirs?: string[];
@@ -169,6 +172,18 @@ function orNull(v: string | undefined): string | null {
   return v == null || v === "" ? null : v;
 }
 
+// The repository of project `of` a request names, as owner/name in lower case ("" = none).
+function repoNamed(st: Store, of: string, word: string): string {
+  if (word.trim() === "") {
+    return "";
+  }
+  const p = st.project(of);
+  if (p == null) {
+    throw new CrewError(400, "a repository by name needs a project that has it (crew project add ... --repo)");
+  }
+  return pickRepo(p, word);
+}
+
 // The project a list is narrowed to: the one asked for, else the viewer's own; "" = no narrowing
 // (the dashboard, an older crew, someone without a project, --in all).
 function scopeOf(st: Store, r: Rpc): string {
@@ -213,7 +228,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       return ok(whoList(st).filter((a) => of === "" || (a.project ?? "") === of));
     }
     case "post":
-      return ok(st.post(need(r.as, "name"), need(r.title, "title"), r.body ?? "", orNull(r.to), orNull(r.os), r.tags ?? [], now, r.model ?? "", r.project ?? ""));
+      return ok(st.post(need(r.as, "name"), need(r.title, "title"), r.body ?? "", orNull(r.to), orNull(r.os), r.tags ?? [], now, r.model ?? "", r.project ?? "", repoNamed(st, st.postProject(need(r.as, "name"), orNull(r.to), r.project ?? ""), r.repo ?? "")));
     case "tasks": {
       const all = r.all ?? false;
       const of = scopeOf(st, r);
@@ -461,10 +476,18 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
     case "repos-look":
       st.s.repoLook = now;
       return ok({ ok: true });
+    case "repo-clone":
+      return ok(askClone(st, need(r.as, "name"), needProject(st, scopeOf(st, r)), need(r.repo, "repository"), need(r.on, "runner")));
+    case "runner-cloned":
+      cloned(st, need(r.as, "runner name"), need(r.repo, "repository"), r.dir ?? "", r.error ?? "", now);
+      return ok({ ok: true });
     // A runner asks what to look for on its machine, and says where it is (checkouts.velt).
     case "runner-repos":
       return ok(wantedOn(st, need(r.as, "runner name")));
     case "runner-found":
+      if (runner(st, need(r.as, "runner name")) == null) {
+        throw new CrewError(404, `no runner ${r.as ?? ""} yet: it asks again`);
+      }
       return ok({ changed: foundOn(st, need(r.as, "runner name"), r.found ?? [], now) });
     case "prs-sync":
     {
@@ -501,6 +524,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
         rn.version = fresh(r.version ?? "");
         rn.build = fresh(r.build ?? "");
         rn.supervised = r.supervised ?? false;
+        rn.trees = r.trees ?? false;
       }
       previewsJoined(st, need(r.as, "runner name"), r.previews ?? null, now);
       return ok(rn);
@@ -524,10 +548,20 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       return ok({ ok: true });
     case "spawn":
       if ((r.task ?? 0) > 0) {
-        return ok(summary(spawnForTask(st, need(r.as, "name"), r.task ?? 0, orNull(r.on), orNull(r.os), r.dir ?? "", r.mode ?? "", r.model ?? "", r.profile ?? "", r.force ?? false, now, fresh(r.engine ?? ""))));
+        const t = st.task(r.task ?? 0);
+        const asked = repoNamed(st, t.project ?? "", r.repo ?? "");
+        // What the task says counts where the machine can; asked for here, it must.
+        const can = (r.on ?? "") === "" || (runner(st, r.on ?? "")?.trees ?? false);
+        const at = asked !== "" ? asked : can && st.runners.some((x) => x.trees ?? false) ? fresh(t.repo ?? "") : "";
+        return ok(summary(spawnForTask(st, need(r.as, "name"), r.task ?? 0, orNull(r.on), orNull(r.os), r.dir ?? "", r.mode ?? "", r.model ?? "", r.profile ?? "", r.force ?? false, now, fresh(r.engine ?? ""), at, !(r.here ?? false))));
+      }
+      const into = st.pickProject(need(r.as, "name"), r.project ?? "", (r.repo ?? "").includes("/") ? st.projectForRepo(r.repo ?? "") : st.projectForDir(r.dir ?? ""));
+      const at = repoNamed(st, into, r.repo ?? "");
+      if (at !== "" && ((r.dir ?? "") !== "" || (r.role ?? "") !== "")) {
+        throw new CrewError(400, (r.dir ?? "") !== "" ? "either --repo or --dir says where it works" : "a coordinator works across the repositories: give its folder with --dir");
       }
       return ok(summary(spawnSession(st, need(r.as, "name"), orNull(r.on), orNull(r.os), r.dir ?? "", r.text ?? "", r.mode ?? "", r.model ?? "", r.title ?? "", now, r.profile ?? "", r.force ?? false, r.role ?? "", r.tags ?? [], "", r.keep ?? false, fresh(r.effort ?? ""),
-        st.pickProject(need(r.as, "name"), r.project ?? "", st.projectForDir(r.dir ?? "")), fresh(r.engine ?? ""))));
+        into, fresh(r.engine ?? ""), false, at, !(r.here ?? false))));
     case "coordinator-keep": {
       const c = setupOf(st, st.pickProject(need(r.as, "name"), r.project ?? ""));
       if (c == null) {
@@ -543,7 +577,9 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       const of = st.pickProject(need(r.as, "name"), r.project ?? "", hint);
       const other = st.project(of)?.cloudRepo ?? "";
       const own = other !== "" ? other : (st.project(of)?.repo ?? "");
-      const repo = (r.repo ?? "") !== "" ? (r.repo ?? "") : own !== "" ? (own.includes("://") ? own : `https://github.com/${own}`) : cloudRepo;
+      const about = (r.repo ?? "") === "" && (r.task ?? 0) > 0 ? (st.task(r.task ?? 0).repo ?? "") : (r.repo ?? "");
+      const named = about !== "" && !about.includes("://") && st.project(of) != null ? `https://github.com/${about.includes("/") ? about : repoNamed(st, of, about)}` : about;
+      const repo = named !== "" ? named : own !== "" ? (own.includes("://") ? own : `https://github.com/${own}`) : cloudRepo;
       return ok(spawnCloud(st, need(r.as, "name"), r.text ?? "", r.task ?? 0, r.model ?? "", r.profile ?? "", repo, now, orNull(r.on), of));
     }
     case "cloud-report":
@@ -600,7 +636,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       return ok(summary(stop(st, need(r.as, "name"), need(r.session, "session"), now)));
     }
     case "session-out":
-      return ok(summary(report(st, need(r.as, "runner name"), need(r.session, "session"), r.lines ?? [], r.status ?? "", r.claudeId ?? "", r.cost ?? -1.0, r.exit ?? "", r.dir ?? "", now, r.profile ?? "", r.limitUntil ?? -1, r.usage ?? [], (r.context ?? -1.0) as i64, (r.outTokens ?? 0.0) as i64, (r.spentTokens ?? 0.0) as i64, r.runModel ?? "")));
+      return ok(summary(report(st, need(r.as, "runner name"), need(r.session, "session"), r.lines ?? [], r.status ?? "", r.claudeId ?? "", r.cost ?? -1.0, r.exit ?? "", r.dir ?? "", now, r.profile ?? "", r.limitUntil ?? -1, r.usage ?? [], (r.context ?? -1.0) as i64, (r.outTokens ?? 0.0) as i64, (r.spentTokens ?? 0.0) as i64, r.runModel ?? "", r.tree ?? null)));
     case "send": {
       const from = need(r.as, "name");
       const loud = (r.wake ?? false) || from === OPERATOR || st.isLead(from);

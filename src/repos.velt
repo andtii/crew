@@ -5,7 +5,7 @@
 // Numbers repeat across repositories, so one that isn't the project's main repository is written
 // with its name: `#12` is the main one's, `router#12` another's, `owner/router#12` anyone's.
 
-import { Store, Project, ProjectRepo, RepoPlace, RepoAt, CrewError, repoKey, repoName } from "./store";
+import { Store, Project, ProjectRepo, RepoPlace, RepoAt, RepoWork, Layout, CrewError, repoKey, repoName, hasRepo } from "./store";
 import { WantedRepo, FoundRepo } from "./checkouts";
 
 function own(x: string): string {
@@ -160,6 +160,14 @@ export function foundOn(st: Store, runner: string, found: FoundRepo[], now: i64)
   r.looked = now;
   const mine: RepoAt[] = found.map((f) => ({ repo: own(f.repo), runner: own(runner), dir: own(f.dir), note: own(f.note), others: f.others.map((x) => own(x)) }));
   const all = st.s.repoAt ?? [];
+  // One that is being cloned isn't missing.
+  for (const m of mine) {
+    const was = all.find((x) => x.runner === runner && x.repo === m.repo);
+    if (m.dir === "" && was != null && (was.note === CLONING || was.note.startsWith("cannot clone"))) {
+      m.note = own(was.note);
+      m.by = own(was.by ?? "");
+    }
+  }
   if (JSON.stringify(all.filter((x) => x.runner === runner)) === JSON.stringify(mine)) {
     return false;
   }
@@ -206,4 +214,146 @@ export function repoInfo(st: Store, p: Project): RepoInfo[] {
       }),
     };
   });
+}
+
+// ---- where new ones go (worktrees.velt) ----
+
+function usual(x: string, dflt: string): string {
+  return x === "" ? own(dflt) : own(x);
+}
+
+/// A project's layout with the usual where it says nothing.
+export function layoutOf(p: Project): Layout {
+  const l = p.layout;
+  return { folder: own(l?.folder ?? ""), main: usual(l?.main ?? "", "{repo}/main"), tree: usual(l?.tree ?? "", "{repo}/branches/{name}"), branch: usual(l?.branch ?? "", "crew/{name}") };
+}
+
+const NAME = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./ ";
+
+function checkPattern(what: string, x: string, words: string[], needs: string[]): string {
+  const v = x.trim().split("\\").join("/");
+  if (v === "") {
+    return "";
+  }
+  let bare = v;
+  for (const w of words) {
+    bare = bare.split(w).join("x");
+  }
+  const parts = bare.split("/");
+  if (!bare.split("").every((c) => NAME.includes(c)) || parts.some((s) => s.trim() === "" || s.trim() !== s || s.startsWith("..") || s === "." || s.startsWith("-") || s.endsWith(".") || s.endsWith(".lock"))) {
+    throw new CrewError(400, `${what} is a relative path with / between folders${words.length > 0 ? ` and ${words.join(", ")} in it` : ""}, the same on every system (got '${x}')`);
+  }
+  for (const n of needs) {
+    if (!v.includes(n)) {
+      throw new CrewError(400, `${what} needs ${n} in it, or two would get the same (got '${x}')`);
+    }
+  }
+  return own(v);
+}
+
+/// A layout as it will be kept: only what it says itself.
+export function checkLayout(p: Project, x: Layout): Layout {
+  const out: Layout = {
+    folder: checkPattern("the project's folder", x.folder, [], []),
+    main: checkPattern("the clone's place", x.main, ["{repo}", "{owner}"], ["{repo}"]),
+    tree: checkPattern("the worktrees' place", x.tree, ["{repo}", "{owner}", "{name}"], ["{repo}", "{name}"]),
+    branch: checkPattern("the branch name", x.branch, ["{repo}", "{owner}", "{name}"], ["{name}"]),
+  };
+  if (out.branch.includes(" ")) {
+    throw new CrewError(400, `a branch name has no spaces (got '${x.branch}')`);
+  }
+  const all = layoutOf({ id: p.id, name: p.name, repo: p.repo, dirs: [], between: "", created: 0, layout: out });
+  if (`${all.tree}/`.startsWith(`${all.main}/`)) {
+    throw new CrewError(400, `worktrees can't be inside the clone (${all.tree} is in ${all.main})`);
+  }
+  return out;
+}
+
+/// "s12-fix-the-router" from a session's id and title.
+export function treeName(id: string, title: string): string {
+  let slug = "";
+  for (const c of title.toLowerCase().split("")) {
+    if ("abcdefghijklmnopqrstuvwxyz0123456789".includes(c)) {
+      slug = `${slug}${c}`;
+    } else if (slug !== "" && !slug.endsWith("-")) {
+      slug = `${slug}-`;
+    }
+  }
+  slug = slug.slice(0, 32);
+  // Not in the middle of a word, when there is one before it.
+  if (slug.length === 32 && slug.lastIndexOf("-") > 12) {
+    slug = slug.slice(0, slug.lastIndexOf("-"));
+  }
+  while (slug.endsWith("-")) {
+    slug = slug.slice(0, slug.length - 1);
+  }
+  return slug === "" ? own(id) : `${id}-${slug}`;
+}
+
+/// Whether a runner is known to have a repository (owner/name).
+export function hasClone(st: Store, runner: string, key: string): bool {
+  return (st.s.repoAt ?? []).some((x) => x.runner === runner && x.repo === key && x.dir !== "" && x.note === "");
+}
+
+/// What runner `on` gives a session of project `p` its folder from.
+export function workFor(st: Store, p: Project, key: string, on: string, name: string, tree: bool): RepoWork {
+  const here = (st.s.repoAt ?? []).filter((x) => x.runner === on && x.dir !== "" && x.note === "");
+  return {
+    project: own(p.id), repo: own(reposOf(p).find((r) => repoKey(r.repo) === key)?.repo ?? key), main: own(here.find((x) => x.repo === key)?.dir ?? ""),
+    said: own((p.places ?? []).find((x) => x.runner === on && repoKey(x.repo) === key)?.dir ?? ""), layout: layoutOf(p), name: own(name), tree,
+    under: p.dirs.map((d) => own(d)), like: here.filter((x) => x.repo !== key && hasRepo(p, x.repo)).map((x) => ({ repo: own(x.repo), dir: own(x.dir) })),
+  };
+}
+
+/// Asks a runner to clone one of the project's repositories. `by` hears how it went.
+export function askClone(st: Store, by: string, p: Project, word: string, on: string): RepoAt {
+  if (by !== "operator" && st.projectOf(by) !== p.id && !st.manages(by)) {
+    throw new CrewError(403, `you don't work in ${p.name}`);
+  }
+  const key = pickRepo(p, word);
+  const r = st.runners.find((x) => x.name === on);
+  if (r == null) {
+    throw new CrewError(404, `no runner ${on} (crew runners lists them)`);
+  }
+  if (!(r.trees ?? false)) {
+    throw new CrewError(409, `${r.name}'s crew is too old to clone: update its runner first`);
+  }
+  if (hasClone(st, on, key)) {
+    throw new CrewError(409, `${on} has ${key} already (crew repos)`);
+  }
+  const at: RepoAt = { repo: own(key), runner: own(on), dir: "", note: CLONING, others: [], by: own(by) };
+  st.s.repoAt = [...(st.s.repoAt ?? []).filter((x) => x.runner !== on || x.repo !== key), at];
+  const n = st.s.nextCommand ?? 1;
+  st.s.nextCommand = n + 1;
+  st.commands.push({ n, runner: own(on), session: "", kind: "clone", text: "", dir: "", mode: "", model: "", resume: "", agent: "", by: own(by), work: workFor(st, p, key, on, "", false) });
+  return at;
+}
+
+export const CLONING = "being cloned";
+
+/// How a clone went: whoever asked hears it, and the machines look again.
+export function cloned(st: Store, runner: string, repo: string, dir: string, error: string, now: i64): void {
+  const k = repoKey(repo);
+  const was = (st.s.repoAt ?? []).find((x) => x.runner === runner && x.repo === k);
+  const by = was?.by ?? "";
+  if (was != null) {
+    was.dir = own(dir);
+    was.note = error !== "" ? own(error) : "";
+  }
+  if (error === "") {
+    st.s.repoLook = now;
+  }
+  if (by !== "") {
+    st.emit(now, "msg", "crew", own(by), 0, error !== "" ? `${k} on ${runner}: ${error}` : `${k} is on ${runner} now, in ${dir}`, st.projectForRepo(k));
+  }
+}
+
+/// What a session of a project with several repositories is told about them ("" = it has one).
+export function reposText(p: Project): string {
+  const more = reposOf(p).slice(1).map((r) => repoName(r.repo));
+  if (more.length === 0) {
+    return "";
+  }
+  const one = shortRepo(more[0]);
+  return ` It has several repositories: ${p.repo} is the main one, and ${more.join(", ")}. Write another one's numbers with its name, like ${one}#12, in statuses, tasks, messages and \`crew pr mark\`: #12 alone is ${p.repo}'s. \`crew repos\` says where each machine has them; \`crew spawn --repo ${one} "<brief>"\` starts a session in a worktree of its own there.`;
 }

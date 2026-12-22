@@ -29,6 +29,8 @@ export type ProjectRow = {
     id: string; name: string; repo: string; dirs: string[]; between: 'coordinators' | 'ask' | 'none';
     repos?: ProjectRepo[]; // every repository it has, the main one (`repo`) first; missing: an older hub, only that one
     places?: RepoPlace[]; // where a person said they are
+    layout?: Layout;
+    layoutNow?: Layout; // with the usual filled in
     coordinator: string; setup: CoordinatorSetup | null;
     sessions: number; working: number; members: number; tasks: number; memories: number;
     color: string;
@@ -43,13 +45,15 @@ export type Follow = 'on' | 'quiet' | 'off';
 /** Where a repository is on a machine: said by a person, or as its runner found it (dir '' = not there). */
 export type RepoPlace = { repo: string; runner: string; dir: string };
 export type RepoAt = RepoPlace & { note: string; others: string[] };
+/** Where crew puts new clones and worktrees ('' = the usual); relative, with /, the same on every machine. */
+export type Layout = { folder: string; main: string; tree: string; branch: string };
 export type ProjectRepo = { repo: string; follow: Follow };
 export type Share = { runner: string; max: number };
 export type Projects = { row: ProjectRow; todos: Todo[] }[];
 
 // What the settings page saves; what is missing stays as it is.
 export type ProjectPatch = {
-    name?: string; repo?: string; repos?: ProjectRepo[]; places?: RepoPlace[]; dirs?: string[]; between?: string; color?: string; follow?: string; shares?: Share[];
+    name?: string; repo?: string; repos?: ProjectRepo[]; places?: RepoPlace[]; layout?: Layout; dirs?: string[]; between?: string; color?: string; follow?: string; shares?: Share[];
     profiles?: string[]; model?: string; mode?: string; cloudRepo?: string; setup?: CoordinatorSetup;
 };
 
@@ -90,6 +94,8 @@ export type Task = {
     phase?: '' | 'working' | 'check' | 'stopped';
     /** What it says. */
     doing?: string;
+    /** Which of its project's repositories it is about. */
+    repo?: string;
 };
 
 export type CrewEvent = {
@@ -148,6 +154,7 @@ export type HandoffRecord = {
 };
 
 export type Runner = {
+    trees?: boolean; // it can clone and make worktrees
     looked?: number; // when it last looked for the projects' repositories (missing: an older crew)
     name: string;
     host: string;
@@ -248,6 +255,8 @@ export type LoginRecord = {
 export type Line = { n: number; at: number; kind: string; text: string; sub?: string; ref?: string };
 
 export type Session = {
+    repo?: string; // the repository it was started in
+    tree?: { dir: string; main: string; branch: string; base: string };
     id: string;
     runner: string;
     os: string;
