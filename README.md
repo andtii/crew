@@ -414,9 +414,9 @@ sees in the repositories, folders and memories, and `--yes` makes them. The dash
   `--repo router`, then `crew spawn --task <id>`) starts it in a git worktree of its own, on a new
   branch from the repository's default branch as it is on GitHub now. It runs on the machine that
   has the repository, or on `--on`; one that hasn't it clones it first. `--no-worktree` starts in
-  the machine's main checkout. `crew repos clone router --on pc` only clones. A clone goes over ssh
-  where the project's other clones do, else through `gh` when it is signed in, else over https with
-  git's own credentials; it never asks for a password.
+  the machine's main checkout. `crew repos clone router --on pc` only clones. A clone tries
+  ssh where the project's other clones use it, then `gh` when it is signed in, then https with git's
+  own credentials; it never asks for a password.
 - **Where new clones and worktrees go**: in the project's folder on that machine, as `{repo}/main`
   and `{repo}/branches/{name}` on branch `crew/{name}`. That folder is the one its clones are in
   already, else one of `--dirs` that is there, else a new one named after the project in the

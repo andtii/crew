@@ -172,17 +172,37 @@ async function clone(w: RepoWork, path: string): Promise<void> {
     }
   }
   try {
-    let gh = false;
-    if (url === "") {
+    // As the project's other clones here, then as gh is signed in, then plain https: a machine can
+    // have an ssh address in an old clone and no key for it any more.
+    const ways: string[] = url !== "" ? [url] : [];
+    ways.push("gh");
+    ways.push(`https://github.com/${w.repo}.git`);
+    const wrong: string[] = [];
+    let done = false;
+    for (const way of ways) {
+      if (done) {
+        break;
+      }
       try {
-        gh = (await run("gh", ["auth", "status"], 20000)).ok;
+        if (way === "gh" && !(await run("gh", ["auth", "status"], 20000)).ok) {
+          continue;
+        }
+        const r = way === "gh" ? await run("gh", ["repo", "clone", w.repo, part], CLONE_MS) : await run("git", ["clone", way, part], CLONE_MS);
+        done = r.ok;
+        if (!r.ok) {
+          wrong.push(`${way === "gh" ? "with gh" : way.startsWith("https:") ? "over https" : "over ssh"}: ${lastLines(r)}`);
+        }
       } catch (e) {
-        // no gh here
+        if (way !== "gh") {
+          wrong.push(e.message); // (no gh here is no trouble)
+        }
+      }
+      if (!done && existsSync(part)) {
+        removeSync(part, { recursive: true });
       }
     }
-    const r = gh ? await run("gh", ["repo", "clone", w.repo, part], CLONE_MS) : await run("git", ["clone", url !== "" ? url : `https://github.com/${w.repo}.git`, part], CLONE_MS);
-    if (!r.ok) {
-      throw new Error(lastLines(r));
+    if (!done) {
+      throw new Error(wrong.join(". "));
     }
     if (existsSync(path)) {
       removeSync(path); // empty (looked at above): only an empty folder goes this way
