@@ -4,6 +4,7 @@
 // when no hub is up, so a session never waits on the crew.
 
 import { readAll, stdin } from "velt/process";
+import { shortRepo } from "./repos";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "velt/fs";
 import { platform, hostname } from "velt/os";
 import { timeout } from "velt/task";
@@ -88,6 +89,9 @@ export async function sessionStart(engine: string = "claude"): Promise<void> {
     await codexStart(inp);
     return;
   }
+  if (await helper(inp)) {
+    return;
+  }
   const cwd = inp.cwd ?? "";
   // A resumed session that chose a name with `crew join` keeps it.
   const sid = inp.session_id ?? "";
@@ -140,7 +144,9 @@ async function projectsText(me: Agent): Promise<string> {
     if (mine == null) {
       return `The hub serves several projects (${all.map((p) => p.id).join(", ")}) and this folder is in none of them, so no messages or tasks reach you yet. If the user's work here belongs to one, ask which and run \`crew project use <id>\`; otherwise carry on without the crew.`;
     }
-    return `You work in the ${mine.name} project${mine.repo !== "" ? ` (${mine.repo})` : ""}: your messages, tasks, coordinator and memories are its own. Its rules: \`crew memory ${mine.id}/crew\`. Other projects on the hub (${all.filter((p) => p.id !== mine.id).map((p) => p.id).join(", ")}) are reached only coordinator to coordinator.`;
+    const more = (mine.repos ?? []).slice(1).map((r) => r.repo);
+    const refs = more.length > 0 ? ` It has several repositories: ${mine.repo} is the main one, and ${more.join(", ")}. Write another one's numbers with its name, like ${shortRepo(more[0])}#12, in statuses, tasks, messages and crew pr mark: #12 alone is ${mine.repo}'s. \`crew repos\` says where each machine has them.` : "";
+    return `You work in the ${mine.name} project${mine.repo !== "" ? ` (${mine.repo})` : ""}: your messages, tasks, coordinator and memories are its own.${refs} Its rules: \`crew memory ${mine.id}/crew\`. Other projects on the hub (${all.filter((p) => p.id !== mine.id).map((p) => p.id).join(", ")}) are reached only coordinator to coordinator.`;
   } catch (e) {
     return "";
   }
@@ -152,9 +158,31 @@ function hookName(sid: string): string {
   return setting("CREW_NAME") !== "" ? setting("CREW_NAME") : chosen !== "" ? chosen : sessionName(sid);
 }
 
+// Whether a Claude hook runs in a `claude -p` that a session the runner started runs as a helper.
+// That one inherits its starter's name: it would join as it (from its own folder), be told to
+// start a watch, and take it off the crew when it ends.
+async function helper(inp: HookInput): Promise<bool> {
+  const session = process.env.CREW_SESSION ?? "";
+  if (session === "") {
+    return false;
+  }
+  try {
+    const s = JSON.parse<{ claudeId?: string }>(await timeout(call({ op: "session", session, since: 1000000000 }), 3000));
+    return isHelper(s.claudeId ?? "", inp.session_id ?? "", inp.source ?? "");
+  } catch (e) {
+    return false;
+  }
+}
+
+// `known` is the Claude session the hub has for the crew session ("" before its first turn). One
+// that was cleared, compacted or resumed goes on under a new id: it is the session itself.
+export function isHelper(known: string, sid: string, source: string): bool {
+  return known !== "" && sid !== "" && known !== sid && (source === "" || source === "startup");
+}
+
 export async function sessionEnd(engine: string = "claude"): Promise<void> {
   const inp = await input();
-  if (engine === "codex" && !(await ownThread(inp.session_id ?? ""))) {
+  if (engine === "codex" ? !(await ownThread(inp.session_id ?? "")) : await helper(inp)) {
     return;
   }
   const name = engine === "codex" ? codexHookName(inp.session_id ?? "") : hookName(inp.session_id ?? "");
@@ -206,7 +234,7 @@ export async function sessionStop(): Promise<void> {
     // the next turn sends it
   }
   const reason = stopReason(readWatch(hookName(inp.session_id ?? "")), Date.now() as i64, inp.stop_hook_active ?? false);
-  if (reason !== "") {
+  if (reason !== "" && !(await helper(inp))) {
     const reply: StopReply = { decision: "block", reason };
     console.log(JSON.stringify(reply));
   }

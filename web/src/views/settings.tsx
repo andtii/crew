@@ -1,10 +1,20 @@
 // A project's own settings. Where it says nothing, the crew's setting counts.
 
+import { FOLLOW, RepoRows, Places, Arranged } from './repos';
 import { MODES, modelLabel, MODEL_CHOICES } from '../api';
 import { st, ui, now, set, saveSettings, archiveProject, projectOf, openProjects, openSettings } from '../store';
 import { tileOf, accounts, fits, isUp, machineOf } from '../derive';
 import { ago } from '../util';
 import { Icon, Card, Header, To } from '../ui';
+
+/** Swaps a repository with the main one: each keeps how it is followed. */
+function makeMain(i: number) {
+    const r = set.repos[i];
+    const was = { repo: set.repo, follow: set.follow };
+    set.repos = was.repo.trim() ? set.repos.map((x, j) => (j === i ? was : x)) : set.repos.filter((_, j) => j !== i);
+    set.repo = r.repo;
+    set.follow = r.follow;
+}
 
 export function Settings() {
     const p = projectOf(ui.project);
@@ -54,20 +64,29 @@ export function Settings() {
                         Name
                         <input required model={() => set.name} />
                     </label>
-                    <label class="field">
-                        Repository
-                        <input class="mono" placeholder="owner/name" model={() => set.repo} />
-                    </label>
-                    <label class="field">
-                        Follow its pull requests
-                        <select model={() => set.follow}>
-                            <option value="on">Yes, remind the coordinator</option>
-                            <option value="quiet">Yes, without reminders</option>
-                            <option value="off">No</option>
-                        </select>
-                    </label>
                 </div>,
             )}
+
+            {Card(
+                { title: 'Repositories', id: 'set-repos', right: <span class="sm muted">Each belongs to one project only.</span> },
+                <div>
+                    <div class="line wrap repo-row">
+                        <label class="grow">
+                            <span class="sr-only">Main repository</span>
+                            <input class="full mono" placeholder="owner/name" model={() => set.repo} />
+                        </label>
+                        <select aria-label="Follow the pull requests of the main repository" model={() => set.follow}>
+                            {FOLLOW.map(([v, text]) => <option key={v} value={v}>{text}</option>)}
+                        </select>
+                        <span class="chip">Main</span>
+                    </div>
+                    {RepoRows(set.repos, (l) => (set.repos = l), makeMain)}
+                </div>,
+            )}
+
+            {Places([set.repo, ...set.repos.map((r) => r.repo)])}
+
+            {Arranged(p.id)}
 
             {Card(
                 { title: 'Folders', id: 'set-dirs', right: <span class="sm muted">A session started in one of these belongs to {name}.</span> },

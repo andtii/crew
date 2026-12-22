@@ -4,8 +4,8 @@
 import type { Runner, ProfileRow, UsageWindow, Agent, Session, StatSample, DayStat } from '../api';
 import { PreviewRow, PreviewForm } from '../previews';
 import { ended, MODEL_CHOICES, EFFORT_CHOICES, profileEngine } from '../api';
-import { st, ui, msg, lg, now, agents, agentTasks, liveRunners, checking, send, signIn, sendCode, expiresSoon, checkUsage, modelChoices, go, stats, loadStats, act, refresh, type FleetTab } from '../store';
-import { ago, liveness, LIVENESS_TEXT, refsIn, osLabel, gb, windowLabel, usagePct, money } from '../util';
+import { ghRefs, reposOf, st, ui, msg, lg, now, agents, agentTasks, liveRunners, checking, send, signIn, sendCode, expiresSoon, checkUsage, modelChoices, go, stats, loadStats, act, refresh, type FleetTab } from '../store';
+import { ago, liveness, LIVENESS_TEXT, osLabel, gb, windowLabel, usagePct, money } from '../util';
 import { Icon, Ref, Meter, Card, Header } from '../ui';
 import { Updates, RunnerUpdate } from './updates';
 import { Shares } from './shares';
@@ -208,7 +208,7 @@ const count = (list: Agent[], host: string) => list.filter((a) => (a.host || 'el
 function AgentRow(a: Agent) {
     const lv = liveness(a, now.value);
     const tasks = agentTasks(a.name);
-    const refs = refsIn(a.status, ...tasks.flatMap((t) => [t.title, t.body, ...t.notes.map((n) => n.text)]));
+    const refs = ghRefs(a.project ?? '', a.status, ...tasks.flatMap((t) => [t.title, t.body, ...t.notes.map((n) => n.text)]));
     return (
         <div key={a.name} class={`agent-row member-row ${lv}`}>
             <span class="agent-name">
@@ -520,7 +520,7 @@ function ProfileBox(p: ProfileRow) {
 // Pull requests, from the hub's webhook: what opened and merged per day, how long merging takes,
 // the verdicts, and what is open and due now (and over the day).
 function PrStats(sm: StatSample[], days: DayStat[], at: number) {
-    if (!st.repo) return null;
+    if (reposOf('').length === 0) return null;
     const week = days.slice(-7);
     const merged7 = week.reduce((n, x) => n + (x.prMerged ?? 0), 0);
     const openMs7 = week.reduce((n, x) => n + (x.mergedOpenMs ?? 0), 0);
@@ -533,7 +533,7 @@ function PrStats(sm: StatSample[], days: DayStat[], at: number) {
     const top = niceMax(Math.max(1, ...prSm.map((x) => x.prsOpen ?? 0)));
     return (
         <>
-            <h2 class="section-title">Pull requests <span class="count">{st.repo}</span></h2>
+            <h2 class="section-title">Pull requests <span class="count">{reposOf('').length > 1 ? `${reposOf('').length} repositories` : st.repo}</span></h2>
             <div class="tiles stat-tiles">
                 <div class="tile">
                     <span class="tile-label">Open now</span>

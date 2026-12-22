@@ -33,14 +33,11 @@ export function liveness(a: Agent, now: number): Liveness {
 
 export const LIVENESS_TEXT: Record<Liveness, string> = { live: 'Live', lapsed: 'Watch stopped', quiet: 'Quiet', gone: 'Gone' };
 
-const REF = /#(\d+)/g;
+// "#12", "router#12", "owner/router#12": the name right before the number, when there is one.
+const REF = /((?:[\w.-]+\/)?[\w.-]+)?#(\d+)/g;
 
-export function refsIn(...texts: (string | null | undefined)[]): number[] {
-    const out = new Set<number>();
-    for (const t of texts) {
-        for (const m of (t ?? '').matchAll(REF)) out.add(Number(m[1]));
-    }
-    return [...out];
+export function refsIn(...texts: (string | null | undefined)[]): { word: string; n: number }[] {
+    return texts.flatMap((t) => [...(t ?? '').matchAll(REF)].map((m) => ({ word: m[1] ?? '', n: Number(m[2]) })));
 }
 
 export const OS_LABEL: Record<string, string> = { darwin: 'macOS', linux: 'Linux', win32: 'Windows' };

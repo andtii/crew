@@ -3,6 +3,7 @@
 import { st, np, createProject, defaultLead, openProjects, idFor } from '../store';
 import { isUp, memoryName } from '../derive';
 import { Header, To } from '../ui';
+import { RepoRows } from './repos';
 
 const example = (os: string) => (os === 'win32' ? 'C:\\Dev\\…' : os === 'darwin' ? '/Users/you/dev/…' : '/home/you/dev/…');
 
@@ -39,7 +40,7 @@ export function NewProject() {
                 <div class="box form">
                     <div class="set-grid flat">
                         <label class="field">
-                            Repository
+                            {np.repos.length > 0 ? 'Main repository' : 'Repository'}
                             <input class="mono" placeholder="owner/name" model={() => np.repo} />
                         </label>
                         <label class="field">
@@ -47,6 +48,10 @@ export function NewProject() {
                             <input placeholder={auto || 'Taken from the repository'} model={() => np.name} />
                         </label>
                     </div>
+                    <fieldset class="plain-set">
+                        <legend class="sm strong">More repositories</legend>
+                        {RepoRows(np.repos, (l) => (np.repos = l))}
+                    </fieldset>
                     {taken && <div class="bad sm" role="alert">There is a project {id} already.</div>}
                     {machines.length > 0 && (
                         <div class="set-grid flat">

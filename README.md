@@ -391,6 +391,41 @@ sees in the repositories, folders and memories, and `--yes` makes them. The dash
 - **GitHub**: webhook events go to the project whose repository they are about. The PR ledger
   follows the hub's repository (`crew hub --repo`) and every project's; its reminders go to that
   project's coordinator. `--prs quiet` keeps reading without reminders, `--prs off` stops.
+- **Several repositories in one project**: for repositories that belong together, one coordinator,
+  one task list and one page with all their pull requests:
+
+  ```sh
+  crew project add shop --repo acme/core --repos router,docs=quiet   # acme/router and acme/docs
+  crew project set shop --repos store=quiet --drop-repos docs        # later
+  ```
+
+  `--repo` is the main one. Each of the others is followed `on` (the coordinator is reminded),
+  `quiet` (listed only, and read from GitHub less often) or `off`. Numbers repeat between
+  repositories, so another one's are written with its name: `router#12` in statuses, tasks,
+  messages, reminders and `crew pr mark router#12 "..."`; `#12` alone is the main one's. A
+  repository belongs to one project only.
+- **Where the repositories are**: each machine's runner looks under its `--root` (default: the home
+  folder) and recognises a checkout by the address of its remotes, so folders can be named and
+  arranged as you like, differently on each machine. `crew repos` shows what each one found, and so
+  do the project's settings. With several copies, the one in the project's `--dirs` counts, then a
+  clone before a worktree, then the shortest path; `crew project set shop --at router=pc:work/router`
+  names another (a full path, `~/...`, or one inside the runner's first root). On macOS the runner
+  doesn't look into Documents, Desktop or Downloads by itself, since the system would ask for
+  permission: add such a folder to `--dirs`.
+- **A session in one of them**: `crew spawn --repo router "<brief>"` (or a task posted with
+  `--repo router`, then `crew spawn --task <id>`) starts it in a git worktree of its own, on a new
+  branch from the repository's default branch as it is on GitHub now. It runs on the machine that
+  has the repository, or on `--on`; one that hasn't it clones it first. `--no-worktree` starts in
+  the machine's main checkout. `crew repos clone router --on pc` only clones. A clone tries
+  ssh where the project's other clones use it, then `gh` when it is signed in, then https with git's
+  own credentials; it never asks for a password.
+- **Where new clones and worktrees go**: in the project's folder on that machine, as `{repo}/main`
+  and `{repo}/branches/{name}` on branch `crew/{name}`. That folder is the one its clones are in
+  already, else one of `--dirs` that is there, else a new one named after the project in the
+  runner's first root. `crew project set shop --folder work/shop --clones '{repo}' --worktrees
+  '{repo}-trees/{name}' --branches 'ann/{name}'` (or the settings page) changes it: relative
+  paths with `/`, the same on every system. Crew only adds folders. It never puts one inside
+  another checkout or into a folder with something in it, and it doesn't remove worktrees.
 - **Shares**: `crew project set velt --shares pc=9,mac=1` keeps that many sessions on a machine for
   a project. Others may borrow what it leaves unused; a project over its share starts nothing new
   while another needs its own, and asks you for one more. `--profiles a,b` limits the subscriptions its

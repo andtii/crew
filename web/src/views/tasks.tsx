@@ -2,9 +2,9 @@
 // for a new one, or the task that is picked.
 
 import { modelLabel, taskFor, type Task } from '../api';
-import { st, ui, form, now, go, act, post, refresh, coordinatorOf, cloudForTask, modelChoices, tasks, label, projectOf, startForTask, NEW_SESSION } from '../store';
+import { reposOf, shortRepo, ghRefs, st, ui, form, now, go, act, post, refresh, coordinatorOf, cloudForTask, modelChoices, tasks, label, projectOf, startForTask, NEW_SESSION } from '../store';
 import { reachOf, short, tileOf } from '../derive';
-import { ago, osLabel, refsIn } from '../util';
+import { ago, osLabel } from '../util';
 import { Icon, Ref, Header, ProjectField, Tile, Chip } from '../ui';
 
 const STATUS_TEXT: Record<Task['status'], string> = {
@@ -54,6 +54,7 @@ export function Tasks() {
                     <span class="strong block">{t.title}</span>
                     <span class="sm muted clamp">{label(t) ? `${label(t)}. ` : ''}{metaOf(t)}</span>
                 </span>
+                {t.repo && <span class="tag" title={t.repo}>{shortRepo(t.repo)}</span>}
                 {t.phase === 'check' && Chip('warn', 'check result')}
                 {t.phase === 'stopped' && Chip('bad', 'stopped')}
                 {t.status === 'failed' && Chip('bad', 'gave up')}
@@ -170,6 +171,15 @@ function NewTask() {
                         {people.filter((a) => a.name !== lead?.agent).map((a) => <option key={a.name} value={a.name}>{short(a.name)}</option>)}
                     </select>
                 </label>
+                {reposOf(ui.project || form.project).length > 1 && (
+                    <label class="field">
+                        Repository
+                        <select model={() => form.repo}>
+                            <option value="">Not one in particular</option>
+                            {reposOf(ui.project || form.project).map((r) => <option key={r.repo} value={r.repo}>{shortRepo(r.repo)}</option>)}
+                        </select>
+                    </label>
+                )}
                 <details class="extra">
                     <summary class="sm muted">Model{open ? ', machine' : ''}{form.to === '' ? ' and tags' : ''}</summary>
                     <div class="fields">
@@ -210,7 +220,7 @@ function NewTask() {
 
 function TaskDetail(t: Task) {
     const live = t.status === 'open' || t.status === 'claimed';
-    const refs = refsIn(t.title, t.doing, t.body);
+    const refs = ghRefs(t.project ?? '', t.title, t.doing, t.body);
     return (
         <div class="pane-body">
             <div class="row-gap">
@@ -232,6 +242,8 @@ function TaskDetail(t: Task) {
                 {t.claimedBy && <dd class="mono">{short(t.claimedBy)}</dd>}
                 {t.to && <dt>For</dt>}
                 {t.to && <dd class="mono">{t.to === 'coordinator' ? taskFor(t.to) : short(t.to)}</dd>}
+                {t.repo && <dt>Repository</dt>}
+                {t.repo && <dd class="mono">{t.repo}</dd>}
                 {t.model && <dt>Model</dt>}
                 {t.model && <dd>{modelLabel(t.model)}</dd>}
                 {t.os && <dt>OS</dt>}

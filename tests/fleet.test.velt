@@ -208,7 +208,7 @@ export function test_only_a_real_turn_ends_one() {
 // What the runner makes of one stdout line, reported to the hub as pump (runner.velt) does.
 function pumped(st: Store, line: string, now: i64): void {
   const f = parseFrame(line);
-  report(st, "mac", "s1", f.lines.map((o) => ({ kind: o.kind, text: o.text })), f.turnEnded ? "idle" : f.working ? "working" : "", f.claudeId, f.cost, "", "", now, "", -1, [], -1, 0, 0, "", f.woken);
+  report(st, "mac", "s1", f.lines.map((o) => ({ kind: o.kind, text: o.text })), f.turnEnded ? "idle" : f.working ? "working" : "", f.claudeId, f.cost, "", "", now, "", -1, [], -1, 0, 0, "", null, f.woken);
 }
 
 // A session resumed with crew say works from its first frame to the end of its real turn: the

@@ -1,7 +1,7 @@
 // Sessions crew started: workers under the coordinator that started them, one open at a time.
 
 import { MODES, ended, modelLabel, sessionModel, cloudUrl, cloudAsSession, sessionEngine, profileEngine, ENGINE_LABEL, type Engine, type Agent, type Session, type Line, type HandoffRecord } from '../api';
-import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage, toBottom, type SessTab, modelChoices, effortChoices, openProjects, projectOf, moveWho, coordinatorOf, said, loadMessages } from '../store';
+import { reposOf, st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage, toBottom, type SessTab, modelChoices, effortChoices, openProjects, projectOf, moveWho, coordinatorOf, said, loadMessages } from '../store';
 import { about, ago, osLabel, money, liveness } from '../util';
 import { Icon, Header, ProjectField, Tile, Chip, Seg, To } from '../ui';
 import { tileOf, ownOf, joinedOf, isCloud, sessionTone, startMemories, memoryName, chars, short, NO_PROJECT, type Tile as TileInfo } from '../derive';
@@ -333,6 +333,14 @@ function Own(cur: Session) {
     );
 }
 
+/** What starting there means on that machine. */
+function cloneHint(repo: string, on: string): string {
+    const has = st.repoAt.filter((x) => x.repo === repo.toLowerCase() && x.dir && !x.note);
+    if (on && has.some((x) => x.runner === on)) return `${on} has it in ${has.find((x) => x.runner === on)?.dir}.`;
+    if (on) return `${on} doesn’t have it yet: crew clones it into the project’s folder first.`;
+    return has.length > 0 ? `${has.map((x) => x.runner).join(' and ')} ${has.length === 1 ? 'has' : 'have'} it.` : 'No machine has it yet: crew clones it on the one you choose.';
+}
+
 const Facts = (list: [string, string][]) => (
     <dl class="facts">
         {list.map(([k, v]) => (
@@ -456,13 +464,37 @@ function SpawnOrEmpty(empty: boolean) {
             {sp.on === CLOUD ? (
                 <label class="field">
                     Repository
-                    <input placeholder={projectOf(ui.project) ? `Default: ${projectOf(ui.project)?.cloudRepo || projectOf(ui.project)?.repo || 'none set'}` : "Default: the project's"} model={() => sp.repo} />
+                    <input placeholder={projectOf(ui.project) ? `Default: ${projectOf(ui.project)?.cloudRepo || projectOf(ui.project)?.repo || 'none set'}` : "Default: the project's"} list="cloud-repos" model={() => sp.repo} />
+                    <datalist id="cloud-repos">{reposOf(ui.project || sp.project).map((r) => <option key={r.repo} value={`https://github.com/${r.repo}`} />)}</datalist>
                 </label>
             ) : (
-                <label class="field">
+                <>
+                {reposOf(ui.project || sp.project).length > 0 && (
+                    <div class="fields">
+                        <label class="field">
+                            Works in
+                            <select model={() => sp.at}>
+                                <option value="">A folder</option>
+                                {reposOf(ui.project || sp.project).map((r) => <option key={r.repo} value={r.repo}>{r.repo}</option>)}
+                            </select>
+                        </label>
+                        {sp.at && (
+                            <label class="field">
+                                With
+                                <select value={sp.here ? 'here' : 'tree'} onChange={(e: Event) => (sp.here = (e.target as HTMLSelectElement).value === 'here')}>
+                                    <option value="tree">A worktree and branch of its own</option>
+                                    <option value="here">The machine’s main checkout</option>
+                                </select>
+                            </label>
+                        )}
+                    </div>
+                )}
+                {sp.at && <p class="sm muted">{cloneHint(sp.at, sp.on)}</p>}
+                {!sp.at && <label class="field">
                     Folder
                     <input class="mono" placeholder={projectOf(ui.project)?.dirs.length ? `One of ${projectOf(ui.project)?.name}'s folders, e.g. ${projectOf(ui.project)?.dirs[0]}` : "Default: the machine's first root"} model={() => sp.dir} />
-                </label>
+                </label>}
+                </>
             )}
             <div>
                 <button class="btn primary" type="submit">
