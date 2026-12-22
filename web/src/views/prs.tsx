@@ -1,6 +1,6 @@
 // A project's pull requests: what is due, newest first, and what waits for someone else.
 
-import type { PrRow } from '../api';
+import { PR_STATUSES, type PrRow } from '../api';
 import { signal } from 'sigx';
 import { st, ui, now, prUrl, refresh, prs, repo, projectOf, coordinatorOf, act } from '../store';
 import { prState, syncFor, short, tileOf } from '../derive';
@@ -8,13 +8,41 @@ import { ago, splitTitle } from '../util';
 import { Icon, Header, Chip, To } from '../ui';
 
 const DAY = 86400000;
+
+// In the order they need someone: what is due on the crew first, then what waits on others.
+const GROUP: Record<string, { label: string; hint: string }> = {
+    'RE-REVIEW DUE': { label: 'Re-review due', hint: 'pushed since the last review' },
+    'REVIEW DUE': { label: 'Review due', hint: 'not reviewed yet' },
+    'APPROVED, STALE': { label: 'Approved, pushed since', hint: 'approved, then the author pushed again' },
+    'APPROVED, NOT LANDED': { label: 'Approved, not landed', hint: 'approved with no landing mark yet' },
+    'WAITING AUTHOR': { label: 'Waiting for the author', hint: 'changes asked for, nothing pushed since' },
+    DRAFT: { label: 'Drafts', hint: 'not ready for review' },
+};
+
+/** The rows under a heading per state, in the order of PR_STATUSES; the heading only where there are two kinds or more. */
+function Grouped(list: PrRow[]) {
+    const kinds = PR_STATUSES.filter((s) => list.some((p) => p.status === s));
+    const others = list.filter((p) => !PR_STATUSES.includes(p.status));
+    if (kinds.length + (others.length > 0 ? 1 : 0) <= 1) return list.map(Row);
+    return (
+        <>
+            {kinds.map((s) => (
+                <div key={s}>
+                    <div class="subhead">{GROUP[s]?.label ?? s} <span class="count">{list.filter((p) => p.status === s).length}</span> <span class="pr-hint">{GROUP[s]?.hint ?? ''}</span></div>
+                    {list.filter((p) => p.status === s).map(Row)}
+                </div>
+            ))}
+            {others.map(Row)}
+        </>
+    );
+}
 const FIRST = 12;
 const reading = signal({ on: false });
 
 /** What is known about it, in a line: who has it, its verdict, who wrote it. */
 function markOf(p: PrRow): string {
     const out: string[] = [];
-    if (p.waiting) out.push(`Not answered yet: ${p.waiting}`);
+    if (p.waiting) out.push(`Not answered yet${p.waitingAt ? ` (${ago(p.waitingAt, now.value)})` : ''}: ${p.waiting}`);
     if (p.mark) out.push(`${p.mark}${p.markBy ? ` (${short(p.markBy)})` : ''}`);
     if (p.verdict) out.push(`${p.verdict === 'APPROVE' ? 'Approved' : 'Changes needed'}${p.verdictBy ? `${p.verdict === 'APPROVE' ? '' : ','} by ${short(p.verdictBy)}` : ''}`);
     if (out.length === 0 && p.due) out.push('Nobody has it yet');
@@ -57,8 +85,10 @@ export function Prs() {
     const p = projectOf(ui.project);
     const name = p?.name ?? '';
     const newest = [...prs.value].sort((a, b) => b.since - a.since);
-    const due = newest.filter((x) => x.due);
-    const rest = newest.filter((x) => !x.due);
+    // Due ones by how they need someone (a re-review before a first review), newest first in each.
+    const order = (x: PrRow) => { const i = PR_STATUSES.indexOf(x.status); return i < 0 ? PR_STATUSES.length : i; };
+    const due = newest.filter((x) => x.due).sort((a, b) => order(a) - order(b));
+    const rest = newest.filter((x) => !x.due).sort((a, b) => order(a) - order(b));
     const lead = coordinatorOf(ui.project);
     const sync = syncFor(ui.project);
     const drafts = rest.filter((x) => x.draft).length;
@@ -93,10 +123,10 @@ export function Prs() {
                     <section class="card" aria-labelledby="due">
                         <div class="card-head">
                             <h2 id="due">Review due <span class="count">{due.length}</span></h2>
-                            <span class="sm muted">Newest first</span>
+                            <span class="sm muted">Re-reviews first, newest first</span>
                         </div>
                         {due.length === 0 && <div class="empty-row">{Icon('check')} {prs.value.length === 0 ? 'No open pull requests.' : 'Nothing is due.'}</div>}
-                        {shown.map(Row)}
+                        {Grouped(shown)}
                         {due.length > shown.length && (
                             <button class="more-row" onClick={() => (ui.prAll = true)}>
                                 {due.length - shown.length} more are due: show them all
@@ -109,7 +139,7 @@ export function Prs() {
                                 <h2>Not due <span class="count">{rest.length}</span></h2>
                                 <span class="sm muted">{[rest.length - drafts > 0 ? `${rest.length - drafts} wait${rest.length - drafts === 1 ? 's' : ''} for ${rest.length - drafts === 1 ? 'its author or a merge' : 'their authors or a merge'}` : '', drafts > 0 ? `${drafts} draft${drafts === 1 ? '' : 's'}` : ''].filter(Boolean).join(', ')}</span>
                             </summary>
-                            {rest.map(Row)}
+                            {Grouped(rest)}
                         </details>
                     )}
                 </>
