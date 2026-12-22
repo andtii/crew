@@ -98,9 +98,10 @@ function groupOf(id: string, everything: boolean): Group {
 function metaOf(s: Session): string {
     if (s.role === 'own') return `${s.os === 'cloud' ? 'in the cloud, joined on its own' : `${osLabel(s.os)}, your own terminal`}, ${ago(s.updated, now.value)} ago`;
     const state = s.status === 'cloud' ? 'joined' : s.status;
-    if (s.role === 'cloud') return [state, 'in the cloud', s.agent].filter(Boolean).join(', ');
-    const size = (s.context ?? 0) >= 100000 ? `${tok(s.context ?? 0)} in context` : s.cost >= 1 ? money(s.cost) : `${s.steps ?? 0} steps`;
-    return [state, s.runner, s.profile || 'default', sessionEngine(s) === 'codex' ? 'Codex' : '', sessionModel(s) === 'default' ? '' : sessionModel(s), size].filter(Boolean).join(', ');
+    if (s.role === 'cloud') return [state, 'in the cloud', s.agent, ended(s) ? `${ago(s.updated, now.value)} ago` : ''].filter(Boolean).join(', ');
+    const after = ended(s) ? st.handoffs.find((h) => h.fromSession === s.id && h.toSession)?.toSession : undefined;
+    const size = (s.context ?? 0) >= 100000 ? `${tok(s.context ?? 0)} in context` : s.cost > 0 ? money(s.cost) : `${s.steps ?? 0} steps`;
+    return [after ? `handed over to ${after}` : state, s.runner, s.profile || 'default', sessionEngine(s) === 'codex' ? 'Codex' : '', sessionModel(s) === 'default' ? '' : sessionModel(s), size, s.status === 'working' ? '' : `${ago(s.updated, now.value)} ago`].filter(Boolean).join(', ');
 }
 
 export function Sessions() {
@@ -119,6 +120,7 @@ export function Sessions() {
 
     const Row = (s: Session, depth: number, lead = false) => {
         const on = ui.session === s.id && !ui.spawning;
+        const hot = !ended(s) && st.contextLimit > 0 && (s.context ?? 0) >= st.contextLimit * 0.8;
         return (
             <button
                 key={s.id}
@@ -131,7 +133,7 @@ export function Sessions() {
                 <span class="sid mono" title={s.agent}>{s.role === 'own' ? '' : s.id}</span>
                 <span class="grow">
                     <span class={`sess-title ${lead ? 'is-lead' : ''}`} title={s.title}>{lead ? 'Coordinator' : s.role === 'own' ? <span class="mono sm">{s.id}</span> : about(s.title) || '(untitled)'}</span>
-                    <span class={`sess-meta ${s.wantModel ? 'warn' : ''}`} title={s.wantModel ? `Asked ${modelLabel(s.wantModel)}; its week is used up` : undefined}>
+                    <span class={`sess-meta ${s.wantModel || hot ? 'warn' : ''}`} title={s.wantModel ? `Asked ${modelLabel(s.wantModel)}; its week is used up` : hot ? 'Its context is close to the limit where crew asks it to hand over' : undefined}>
                         {metaOf(s)}
                     </span>
                 </span>
@@ -141,6 +143,8 @@ export function Sessions() {
 
     const Over = (g: Group) => {
         if (g.over.length === 0 || scope === 'working') return null;
+        // Under Ended: all of them, newest first, with nothing to fold.
+        if (scope === 'ended') return <>{g.over.slice(0, 200).map((s) => Row(s, 0))}</>;
         const open = ui.endedOpen.includes(g.id) || g.over.some((s) => s.id === ui.session);
         const names = g.over.slice(0, 3).map((s) => about(s.title) || s.id).join(', ');
         const cost = g.over.reduce((n, s) => n + s.cost, 0);
@@ -165,7 +169,7 @@ export function Sessions() {
                 <>
                     {Seg(
                         'Which sessions',
-                        some && !p ? [['all', `All projects ${total}`]] : [['one', `${p?.name ?? 'All'} ${one.rows.length}`], ['working', `Working ${one.working}`], ...(some ? ([['all', `All projects ${total}`]] as ['all', string][]) : [])],
+                        some && !p ? [['all', `All projects ${total}`]] : [['one', `${p?.name ?? 'All'} ${one.rows.length}`], ['working', `Working ${one.working}`], ...(one.over.length > 0 || scope === 'ended' ? ([['ended', `Ended ${one.over.length}`]] as ['ended', string][]) : []), ...(some ? ([['all', `All projects ${total}`]] as ['all', string][]) : [])],
                         scope,
                         (v) => (ui.sessScope = v),
                     )}
@@ -187,8 +191,9 @@ export function Sessions() {
                                         <span class="xs dim">{g.rows.length === 0 ? 'nobody' : `${g.working} working, ${g.idle} idle`}</span>
                                     </div>
                                 )}
-                                {g.rows.filter((r) => scope !== 'working' || ['working', 'starting', 'cloud'].includes(r.s.status)).map((r) => Row(r.s, r.depth, r.s.id === g.lead))}
-                                {g.rows.length === 0 && groups.length === 1 && (
+                                {g.rows.filter((r) => scope !== 'ended' && (scope !== 'working' || ['working', 'starting', 'cloud'].includes(r.s.status))).map((r) => Row(r.s, r.depth, r.s.id === g.lead))}
+                                {scope === 'ended' && g.over.length === 0 && <div class="empty-row">No ended sessions{p ? ` in ${p.name}` : ''}.</div>}
+                                {scope !== 'ended' && g.rows.length === 0 && groups.length === 1 && (
                                     <div class="empty-row">{st.runners.length === 0 ? 'No machines yet. On one: crew runner --root ~/code' : `No sessions${p ? ` in ${p.name}` : ''} yet.`}</div>
                                 )}
                                 {Over(g)}
@@ -840,6 +845,7 @@ function Detail(cur: Session, workers: Session[]) {
             {label}
         </button>
     );
+    const movable = st.projects.length > 0 && openProjects.value.some((x) => x.row.id !== cur.project);
     const handOver = () => confirm(live ? `Hand ${cur.id} over now, from its transcript?` : `Continue ${cur.id}'s work in a new session?`) && act('relieve', { session: cur.id, force: true }).then(refresh);
     return (
         <div class="detail">
@@ -854,6 +860,11 @@ function Detail(cur: Session, workers: Session[]) {
                     </h2>
                     <span class={`chip st-${cur.status}`}>{STATUS_TEXT[cur.status] ?? cur.status}</span>
                     <span class="top-actions">
+                        {!cloud && cur.status === 'working' && (
+                            <button class="btn sm" onClick={() => act('interrupt', { session: cur.id })} title="Stops the turn it is on; the session stays">
+                                Interrupt
+                            </button>
+                        )}
                         <details class="menu">
                             <summary class="btn sm ghost" aria-label="More actions">
                                 {Icon('menu', 16)}
@@ -883,9 +894,9 @@ function Detail(cur: Session, workers: Session[]) {
                             </div>
                             ) : (
                             <div class="menu-list" role="menu">
-                                {cur.continues && (
-                                    <button role="menuitem" onClick={() => go('sessions', cur.continues as string)}>
-                                        Open {cur.continues}, which it continues
+                                {live && (
+                                    <button role="menuitem" title="It winds down: commits, writes notes, and a fresh session takes over" onClick={() => act('relieve', { session: cur.id }).then(refresh)}>
+                                        Relieve (it hands over)
                                     </button>
                                 )}
                                 <button role="menuitem" onClick={handOver}>
@@ -894,6 +905,21 @@ function Detail(cur: Session, workers: Session[]) {
                                 {live && cur.role !== 'coordinator' && !coordinatorOf(cur.project ?? '') && (
                                     <button role="menuitem" title="What is sent to the coordinator reaches it" onClick={() => act('coordinator-set', { session: cur.id }).then(refresh)}>
                                         Make it the coordinator
+                                    </button>
+                                )}
+                                {movable && (
+                                    <button role="menuitem" onClick={() => { ui.sessTab = 'details'; ui.moving = true; }}>
+                                        {cur.project ? 'Move to another project' : 'Put it in a project'}
+                                    </button>
+                                )}
+                                {live && (
+                                    <button role="menuitem" title="A message resumes it later" onClick={() => confirm(`Stop ${cur.id}? A message resumes it later.`) && act('stop', { session: cur.id }).then(refresh)}>
+                                        Stop
+                                    </button>
+                                )}
+                                {live && (
+                                    <button role="menuitem" class="danger" title="Ends it at once" onClick={() => confirm(`Kill ${cur.id} now, mid-step?`) && act('kill', { session: cur.id }).then(refresh)}>
+                                        Kill now, mid-step
                                     </button>
                                 )}
                                 {!live && (
@@ -910,21 +936,27 @@ function Detail(cur: Session, workers: Session[]) {
                         </details>
                     </span>
                 </div>
-                {Facts(cloud ? [
-                    ['Runs', 'in the cloud'],
-                    ['Repository', cur.dir],
-                    ['Subscription', cur.profile || 'default'],
-                    ['Model', cur.model ? modelLabel(cur.model) : 'the routine’s default'],
-                    ['Started by', whoStarted(cur)],
-                    ['Crew name', cur.agent || 'not joined yet'],
-                ] : [
-                    ['Machine', cur.runner],
-                    ['Subscription', cur.profile || 'default'],
-                    ['Model', sessionModel(cur)],
-                    ['Started by', whoStarted(cur)],
-                    ['So far', (cur.context ?? 0) > 0 ? `${money(cur.cost)}, ${tok(cur.context ?? 0)} in context` : money(cur.cost)],
-                    ['Permission mode', cur.mode || 'default'],
-                ])}
+                {/* One quiet line, so the chat keeps the room; the rest is under Details. */}
+                <div class="top-facts dim sm">
+                    {cloud && <span class="pill cloud">cloud</span>}
+                    {cloud && cur.agent && <span class="mono">as {cur.agent}</span>}
+                    <span title={cloud ? 'Started through this machine' : `Runs on ${cur.runner}${cur.os ? ` (${osLabel(cur.os)})` : ''}`}>{cur.runner}</span>
+                    <span title="Subscription">{cur.profile || 'default'}</span>
+                    <span class={cur.wantModel ? 'warn' : ''} title="Model">{cloud ? (cur.model ? modelLabel(cur.model) : 'default model') : sessionModel(cur)}</span>
+                    {!cloud && <span title="Cost so far">{money(cur.cost)}</span>}
+                    {(cur.context ?? 0) > 0 && <span class={st.contextLimit > 0 && (cur.context ?? 0) >= st.contextLimit * 0.8 ? 'warn' : ''} title="Tokens in its context now">{tok(cur.context ?? 0)} context</span>}
+                    {whoStarted(cur) !== 'you' && <span>by {whoStarted(cur)}</span>}
+                    {page && (
+                        <a href={page} target="_blank" rel="noreferrer">
+                            open on claude.ai {Icon('external', 11)}
+                        </a>
+                    )}
+                    {cur.continues && (
+                        <a href={`#/sessions/${cur.continues}`} onClick={(e: Event) => { e.preventDefault(); go('sessions', cur.continues as string); }}>
+                            continues {cur.continues}
+                        </a>
+                    )}
+                </div>
                 <nav class="tabs" role="tablist" aria-label="Session">
                     {TabBtn('chat', 'Chat')}
                     {!cloud && TabBtn('preview', openPreviews > 0 ? `Preview ${openPreviews}` : 'Preview')}
@@ -933,8 +965,6 @@ function Detail(cur: Session, workers: Session[]) {
                     {handoffs.length > 0 && TabBtn('handoffs', `Handoffs ${handoffs.length}`)}
                 </nav>
             </div>
-
-            {ProjectStrip(cur)}
 
             {tab === 'chat' && (
                 <div class="chat">
@@ -953,6 +983,7 @@ function Detail(cur: Session, workers: Session[]) {
 
             {tab === 'details' && (
                 <div class="tab-body">
+                    {ProjectStrip(cur)}
                     <dl class="meta">
                         {meta.map(([k, v]) => (
                             <div key={k}>
@@ -1103,14 +1134,6 @@ function Composer(cur: Session, live: boolean, winding: boolean) {
             {talk.error && (
                 <div class="err send-err" role="alert">
                     Not sent: {talk.error}. Your message is still in the box; Enter tries again.
-                </div>
-            )}
-            {live && (
-                <div class="controls steer">
-                    <button class="btn sm" disabled={cur.status !== 'working'} onClick={() => act('interrupt', { session: cur.id })} title="Stops the turn it is on; the session stays">Interrupt</button>
-                    <button class="btn sm" onClick={() => confirm(`Stop ${cur.id}? A message resumes it later.`) && act('stop', { session: cur.id }).then(refresh)}>Stop</button>
-                    <button class="btn sm" title="It winds down: commits, writes notes, and a fresh session takes over" onClick={() => act('relieve', { session: cur.id }).then(refresh)}>Hand over</button>
-                    <button class="btn sm danger push" title="Ends it at once, mid-step" onClick={() => confirm(`Kill ${cur.id} now, mid-step?`) && act('kill', { session: cur.id }).then(refresh)}>Kill session</button>
                 </div>
             )}
             <div class="composer-foot dim sm">

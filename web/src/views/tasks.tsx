@@ -19,12 +19,15 @@ const STATUS_TEXT: Record<Task['status'], string> = {
 function metaOf(t: Task): string {
     const at = now.value;
     const needs = [t.os ? osLabel(t.os) : '', ...t.tags].filter(Boolean);
+    const by = short(t.from);
+    const on = t.model ? `, on ${modelLabel(t.model)}` : '';
+    const notes = t.notes.length > 0 ? ` ${t.notes.length} note${t.notes.length === 1 ? '' : 's'}.` : '';
     if (t.status === 'open') {
         const who = t.to === 'coordinator' ? 'For the coordinator to hand on' : t.to === 'operator' ? 'For you' : t.to ? `For ${short(t.to)}` : 'For whoever takes it first';
-        return `${who}${needs.length > 0 ? `, needs ${needs.join(', ')}` : ''}. Waiting ${ago(t.created, at)}.`;
+        return `${who}${needs.length > 0 ? `, needs ${needs.join(', ')}` : ''}${on}. ${by.charAt(0).toUpperCase()}${by.slice(1)} posted it ${ago(t.created, at)} ago.${notes}`;
     }
     const last = t.notes[t.notes.length - 1];
-    if (t.status === 'claimed') return `${short(t.claimedBy)} has it${last ? `. ${last.text.split('\n')[0]}` : ''}`;
+    if (t.status === 'claimed') return `${short(t.claimedBy)} has it, from ${short(t.from)}, ${ago(t.updated, at)} ago${last ? `. ${last.text.split('\n')[0]}` : ''}`;
     return `${t.claimedBy ? `${short(t.claimedBy)}, ` : ''}${ago(t.updated, at)} ago${t.result ? `. ${t.result.split('\n')[0]}` : ''}`;
 }
 
@@ -32,6 +35,8 @@ export function Tasks() {
     const p = projectOf(ui.project);
     const name = p?.name ?? '';
     const f = ui.filter;
+    // Whoever posted, took or was sent one of these tasks: the board narrows to one of them.
+    const who = [...new Set(tasks.value.flatMap((t) => [t.from, t.claimedBy, t.to]).filter((x): x is string => !!x && x !== 'coordinator' && x !== 'operator'))].sort();
     const visible = f ? tasks.value.filter((t) => t.claimedBy === f || t.from === f || t.to === f) : tasks.value;
     const open = visible.filter((t) => t.status === 'open').sort((a, b) => a.created - b.created);
     const claimed = visible.filter((t) => t.status === 'claimed').sort((a, b) => b.updated - a.updated);
@@ -63,11 +68,21 @@ export function Tasks() {
                 name ? `${name} tasks` : 'Tasks',
                 name ? `Only ${name}’s sessions see these and can take them.` : 'Post work for the crew. A session that matches takes it.',
                 <>
-                    {f && (
+                    {f ? (
                         <span class="filter-chip">
                             {short(f)}
                             <button class="icon-btn sm" aria-label="Show everyone's tasks" onClick={() => (ui.filter = '')}>{Icon('x', 14)}</button>
                         </span>
+                    ) : (
+                        who.length > 1 && (
+                            <label>
+                                <span class="sr-only">Whose tasks</span>
+                                <select class="btn-select" model={() => ui.filter}>
+                                    <option value="">Everyone’s tasks</option>
+                                    {who.map((a) => <option key={a} value={a}>{short(a)}</option>)}
+                                </select>
+                            </label>
+                        )
                     )}
                     <button class="btn primary narrow-only" onClick={() => { ui.task = 0; ui.compose = true; }}>{Icon('plus', 16)} New task</button>
                 </>,

@@ -142,7 +142,7 @@ export const ui = signal({
     task: 0, // task id in the Tasks side panel (0: the new-task form)
     filter: '', // agent name the task board is narrowed to
     session: '', // session id in the Sessions detail pane
-    sessScope: 'one' as 'one' | 'working' | 'all', // the list: this project, only who works, every project
+    sessScope: 'one' as 'one' | 'working' | 'ended' | 'all', // the list: this project, only who works, only ended ones, every project
     endedOpen: [] as string[], // projects whose ended sessions are unfolded in the list
     moving: false, // the open session is being moved to another project
     sessTab: 'chat' as SessTab, // the session page's tab: the chat first
@@ -345,7 +345,7 @@ function readHash() {
         pmsg.to = 'coordinator';
         // The last project's session isn't this one's: the page picks again (enter).
         if (!(view === 'sessions' && arg)) ui.session = '';
-        if (ui.sessScope === 'working') ui.sessScope = 'one';
+        if (ui.sessScope === 'working' || ui.sessScope === 'ended') ui.sessScope = 'one';
     }
     ui.sheet = '';
     ui.moving = false;

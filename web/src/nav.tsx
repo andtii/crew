@@ -1,7 +1,7 @@
 // The sidebar: Home, each project with its pages, and what all of them share. On tablets and phones
 // the same choices are a bar on top (a project picker and its pages) and, on phones, tabs below.
 
-import { st, ui, now, agents, openProjects, tasks, activeSessions, toggleNotify, placeIn, navOpen, expandProject, type View } from './store';
+import { st, ui, now, agents, openProjects, tasks, activeSessions, toggleNotify, repo, placeIn, navOpen, expandProject, type View } from './store';
 import { tileOf, pulse, needs, needsOf, loose, peopleOf, cloudsOf, prNote, fleetFull, memoriesOf, NO_PROJECT, type Tile as TileInfo } from './derive';
 import { liveness } from './util';
 import { Icon, Tile, To } from './ui';
@@ -132,6 +132,14 @@ export function Nav() {
                 <button class={`btn full ${st.notify ? 'on' : ''}`} onClick={toggleNotify} title="Browser notifications for new alerts">
                     {Icon('bell', 16)} {st.notify ? 'Notifications on' : 'Notify me'}
                 </button>
+                {repo.value && (
+                    <div>
+                        <div class="dim xs">Repository</div>
+                        <a class="mono xs" href={`https://github.com/${repo.value}`} target="_blank" rel="noreferrer">
+                            {repo.value}
+                        </a>
+                    </div>
+                )}
                 {st.publicUrl && (
                     <div>
                         <div class="dim xs">Public address</div>

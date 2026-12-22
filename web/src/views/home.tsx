@@ -1,5 +1,6 @@
 // Home: what needs you in any project, then how each one is doing.
 
+import { signal } from 'sigx';
 import type { CrewEvent, Question } from '../api';
 import { st, ui, now, go, openProjects, ackAlert, ackAll, other, answerQuestion, newProject, moveWho, activeAlerts, projectName, type View } from '../store';
 import { needs, needsOf, tileOf, SHARED, activity, short, audience, peopleOf, cloudsOf, prNote, leadOf, runningOn, isUp, fits, type Need } from '../derive';
@@ -82,13 +83,16 @@ function NeedRow(n: Need, showProject: boolean) {
                     open && Answers(q),
                 )}
                 {side(
-                    easy ? (
+                    easy && !open ? (
                         <>
                             {q.options.map((o, i) => (
                                 <button key={i} class={`btn ${i + 1 === q.recommended ? 'primary' : ''}`} disabled={other.busy === q.id} onClick={() => answerQuestion(q.id, i + 1)}>
                                     {o.label}
                                 </button>
                             ))}
+                            <button class="btn ghost" title="Answer in your own words" aria-expanded="false" onClick={() => { ui.answering = q.id; other.id = 0; other.text = ''; }}>
+                                Other…
+                            </button>
                         </>
                     ) : (
                         <button class={`btn ${open ? '' : 'primary'}`} aria-expanded={open ? 'true' : 'false'} onClick={() => { ui.answering = open ? 0 : q.id; other.id = 0; other.text = ''; }}>
@@ -336,11 +340,22 @@ export function eventLine(e: CrewEvent): { who: string; text: string; view?: Vie
     return { who: short(e.from), text };
 }
 
+// Unfolded: the last 60 events of every kind, as the activity feed had them.
+const feed = signal({ all: false });
+
 function Latest() {
-    const list = activity(14);
+    const list = activity(feed.all ? 60 : 14, feed.all);
     const some = st.projects.length > 0;
     return Card(
-        { title: some ? 'Latest from every project' : 'Latest', id: 'home-latest' },
+        {
+            title: some ? 'Latest from every project' : 'Latest',
+            id: 'home-latest',
+            right: (
+                <button class="more linkish" aria-pressed={feed.all ? 'true' : 'false'} title={feed.all ? 'Back to what is worth telling' : 'The last 60 events: joins, runners, GitHub and the crew’s own notes too'} onClick={() => (feed.all = !feed.all)}>
+                    {feed.all ? 'Less' : 'Everything'}
+                </button>
+            ),
+        },
         list.length === 0 ? (
             <div class="empty-row">Nothing yet.</div>
         ) : (

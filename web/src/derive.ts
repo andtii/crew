@@ -77,8 +77,10 @@ export function ownOf(project: string): Agent[] {
 }
 
 export function peopleOf(project: string): Person[] {
+    // Its `crew watch` stopped: the crew no longer reaches it until it starts the watch again.
+    const lapsed = (name: string) => { const a = st.agents.find((x) => x.name === name); return a ? liveness(a, now.value) === 'lapsed' : false; };
     const out: Person[] = st.sessions.filter((s) => (s.project ?? '') === project && !ended(s)).map((s) => ({
-        key: s.id, name: s.id, kind: 'session', where: OS_SHORT[s.os] ?? s.os, machine: s.runner, title: s.role === 'coordinator' ? 'Coordinator' : about(s.title), text: doing(s), tone: sessionTone(s), at: s.updated,
+        key: s.id, name: s.id, kind: 'session', where: `${OS_SHORT[s.os] ?? s.os}${s.agent && lapsed(s.agent) ? ', watch stopped' : ''}`, machine: s.runner, title: s.role === 'coordinator' ? 'Coordinator' : about(s.title), text: doing(s), tone: sessionTone(s), at: s.updated,
     }));
     for (const c of cloudsOf(project)) {
         const live = c.agent ? liveness(c.agent, now.value) === 'live' : true;
@@ -88,7 +90,7 @@ export function peopleOf(project: string): Person[] {
         });
     }
     for (const a of ownOf(project)) {
-        out.push({ key: a.name, name: a.name, kind: 'own', where: `${OS_SHORT[a.os] ?? a.os}, your own terminal`, machine: a.host, title: a.name, text: a.status || 'idle', tone: liveness(a, now.value) === 'live' ? 'ok' : 'warn', at: a.lastSeen });
+        out.push({ key: a.name, name: a.name, kind: 'own', where: `${OS_SHORT[a.os] ?? a.os}, your own terminal${lapsed(a.name) ? ', watch stopped' : ''}`, machine: a.host, title: a.name, text: a.status || 'idle', tone: liveness(a, now.value) === 'live' ? 'ok' : 'warn', at: a.lastSeen });
     }
     // Who works first, the cloud after your machines, then the last heard from.
     const rank = (p: Person) => (p.tone === 'ok' ? 0 : 2) + (p.kind === 'cloud' ? 1 : 0);
@@ -269,13 +271,13 @@ export const needsOf = (project: string) => needs.value.filter((n) => n.project 
 
 // ---------- activity ----------
 
-/** One line per event worth telling, across the projects. */
-export function activity(max: number): CrewEvent[] {
-    const quiet = ['join', 'leave', 'session.started', 'runner', 'alert.resolved', 'pr.due', 'cloud'];
+/** One line per event worth telling, across the projects; `all`: every one, joins and runners too. */
+export function activity(max: number, all = false): CrewEvent[] {
+    const quiet = all ? [] : ['join', 'leave', 'session.started', 'runner', 'alert.resolved', 'pr.due', 'cloud'];
     const out: CrewEvent[] = [];
     for (let i = st.events.length - 1; i >= 0 && out.length < max; i--) {
         const e = st.events[i];
-        if (quiet.includes(e.kind) || (e.kind === 'msg' && e.from === 'crew')) continue;
+        if (quiet.includes(e.kind) || (!all && e.kind === 'msg' && e.from === 'crew')) continue;
         out.push(e);
     }
     return out;
