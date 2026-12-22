@@ -75,8 +75,9 @@ or moot. A task addressed to someone who left comes to you the same way.
 Machines that run `crew runner` (see `crew runners`) start Claude Code sessions on request. A
 lead that needs more hands doesn't have to wait for someone to open a session:
 
-- `crew spawn "<brief>" --on <runner> --dir <checkout on that machine> [--mode auto] [--model <m>]`
-  (long briefs: `--body-file brief.md`). The brief is all it knows, as with `crew post`. It joins
+- `crew spawn "<brief>" --on <runner> --dir <checkout on that machine> [--model <m>]`
+  (long briefs: `--body-file brief.md`; without `--mode` it may do everything, a stricter one can
+  stop it at a build, a commit or a browser). The brief is all it knows, as with `crew post`. It joins
   the crew as `<runner>-s<n>`, so you can also `crew post ... --to <runner>-s<n>` or `crew send` it.
 - Its turns come back on your watch: `SESSION IDLE s<n> ...: <its last reply>` when it waits for
   input, `SESSION ENDED` when it stops. `crew log s<n>` has the whole transcript

@@ -481,8 +481,10 @@ crew spawn "..." --model gpt-5-codex          # a Codex model implies --engine c
   `crew watch` in, so its runner relays them, steering them into a running turn or starting one when it is
   idle. `crew say`, `interrupt`, `stop`, `kill`, `relieve` and `handoff` work as for Claude Code; a handover
   goes to another Codex profile.
-- **Modes.** Codex is never asked to approve anything (`approvalPolicy: never`). `bypassPermissions` runs it
-  with `danger-full-access`, `plan` read-only, every other mode in `workspace-write` with the network on.
+- **Modes.** `bypassPermissions` (the default) runs Codex with `danger-full-access`, `plan` read-only, every
+  other mode in `workspace-write` with the network on. In that sandbox it can't commit, make a worktree beside
+  the checkout or start a browser; in `auto` Codex's own reviewer (`auto_review`) decides on what goes past it,
+  in the others it is refused.
 - **Models and effort** are Codex's own: `crew model <session> <codex model>`, `crew effort <session>
   none|minimal|low|medium|high|xhigh|...` (from its next turn: Codex takes both with every turn). `crew model
   default <codex model>` is the default of Codex sessions only (`none --engine codex` clears it).
