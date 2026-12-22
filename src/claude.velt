@@ -154,7 +154,9 @@ export type Frame = {
   lines: Out[];
   claudeId: string; // from system/init
   model: string;
+  working: bool; // the session's own reply or tool call: a turn runs, whoever began it
   turnEnded: bool; // a `result` frame that ends a turn: the session waits for input
+  woken: bool; // ... of a turn that a background job or Monitor event (crew watch) began
   cost: f64; // the session's cost so far, or -1
   limitUntil: f64; // a usage limit was hit: when it resets (s since the epoch; 0 unknown), else -1
   usage: UsageWindow[]; // the subscription's usage windows, when this frame reports them
@@ -321,7 +323,7 @@ function resultText(v: JsonValue | null): string {
 }
 
 export function parseFrame(line: string): Frame {
-  const f: Frame = { lines: [], claudeId: "", model: "", turnEnded: false, cost: -1.0, limitUntil: -1.0, usage: [], msgId: "", context: -1.0, output: 0.0 };
+  const f: Frame = { lines: [], claudeId: "", model: "", working: false, turnEnded: false, woken: false, cost: -1.0, limitUntil: -1.0, usage: [], msgId: "", context: -1.0, output: 0.0 };
   const t = line.trim();
   if (t === "" || !t.startsWith("{")) {
     if (t !== "") {
@@ -351,6 +353,9 @@ export function parseFrame(line: string): Frame {
   }
   if (type === "assistant" || type === "user") {
     const msg = v.get("message");
+    // Not system/init: one also comes before the empty `result` of a resume, with no turn after
+    // it. Nor a subagent's: one in the background goes on while the session waits.
+    f.working = type === "assistant" && !nested;
     // A subagent's messages (parent_tool_use_id set) don't add to this session's context.
     const u = type === "assistant" && msg != null && !nested ? msg.get("usage") : null;
     if (type === "assistant" && msg != null && !nested && str(msg, "model") !== "" && str(msg, "model") !== "<synthetic>") {
@@ -420,12 +425,37 @@ export function parseFrame(line: string): Frame {
       return f;
     }
     f.turnEnded = true;
+    f.woken = str(v.get("origin"), "kind") === "task-notification";
     f.cost = v.get("total_cost_usd")?.asNumber() ?? -1.0;
     const what = sub === "success" && !isErr ? "turn done" : `turn ended: ${sub}${isErr ? " (error)" : ""}`;
     f.lines.push({ kind: isErr ? "error" : "result", text: `${what}, ${turns as i64} steps${f.cost >= 0.0 ? `, $${(Math.round(f.cost * 100.0) / 100.0)}` : ""}${isErr && res !== "" ? `: ${clip(res, 300)}` : ""}` });
     return f;
   }
   return f;
+}
+
+// Frames read together, cut where the session goes from working to waiting or back: the hub hears
+// each of those by itself. A `result` and the next turn's first reply can come at once (the hub was
+// away meanwhile), and the end of that first turn would otherwise go unsaid.
+export function byStatus(frames: Frame[]): Frame[][] {
+  const out: Frame[][] = [];
+  let cur: Frame[] = [];
+  let status = "";
+  for (const f of frames) {
+    const next = f.turnEnded ? "idle" : f.working ? "working" : "";
+    if (next !== "" && status !== "" && next !== status) {
+      out.push(cur);
+      cur = [];
+    }
+    if (next !== "") {
+      status = next;
+    }
+    cur.push(f);
+  }
+  if (cur.length > 0) {
+    out.push(cur);
+  }
+  return out;
 }
 
 // Splits what a pipe gave so far into whole lines; `rest` is the unfinished last one.

@@ -117,7 +117,8 @@ lead that needs more hands doesn't have to wait for someone to open a session:
   the crew as `<runner>-s<n>`, so you can also `crew post ... --to <runner>-s<n>` or `crew send` it.
 - Its turns come back on your watch: `SESSION IDLE s<n> ...: <its last reply>` when it waits for
   input, `SESSION ENDED` when it stops. `crew log s<n>` has the whole transcript
-  (`--follow` waits for the turn to end).
+  (`--follow` waits for the turn to end). A turn its own background job or watch started ends without a
+  line: when it waits for something (CI, a build), ask it to `crew send` you the outcome.
 - Steer it with `crew say s<n> "<next instruction>"` (an ended session resumes),
   `crew interrupt s<n>` to stop a turn going the wrong way, `crew stop s<n>` when it is done.
 - OpenAI Codex sessions: a runner with a Codex profile (`~/.codex`, `~/.codex-<name>`; `crew profiles`

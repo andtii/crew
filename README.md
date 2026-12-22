@@ -178,7 +178,9 @@ crew kill s1                                   # now: its whole process tree
 - A session joins the crew as `<runner>-s<n>` (the runner sets `CREW_NAME`), so tasks and
   messages reach it like any agent. Whoever spawned it gets `SESSION IDLE` (with its last reply)
   and `SESSION ENDED` lines on `crew watch`: a coordinator session spawns workers, hears back,
-  and steers them without a human.
+  and steers them without a human. A turn that Claude Code starts by itself (a background job
+  ended, its watch printed something) shows as `working` and counts as a turn, but ends without
+  a `SESSION IDLE`, unless somebody said something to the session meanwhile.
 - `--dir` must be inside one of the runner's `--root`s (default: your home directory; symlinks
   are resolved first). `--mode` is Claude Code's permission mode, `bypassPermissions` by
   default: headless sessions can't answer permission prompts, so in a stricter mode a tool the
