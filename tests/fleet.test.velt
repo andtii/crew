@@ -1,11 +1,12 @@
 import { emptyState, Store, Session, ProfileInfo, OPERATOR } from "../src/store";
 import { stallCheck, runnerJoin, takeCommands, spawnSession, spawnCloud, say, stop, interrupt, report, profileRows, applyUsage, probeUsage, ownProfile, handoff, kill, relieve, whoList, startLogin, loginCode, loginReport, getLogin, coordinatorOf, setMemory, getMemory, plausibleDir, mayControlSession, folderFor, removeSessions, summary, wakeIdle, setDefaultModel, crewModel, setSessionModel, setSessionEffort } from "../src/fleet";
-import { parseFrame, splitLines, userFrame, interruptFrame, claudeArgs, usageRequestFrame, parseUsageAnswer, checkImages, writeSystemPrompt } from "../src/claude";
+import { parseFrame, byStatus, splitLines, userFrame, interruptFrame, claudeArgs, usageRequestFrame, parseUsageAnswer, checkImages, writeSystemPrompt } from "../src/claude";
 import { relayBatch, relayLine } from "../src/session";
 import { readFileSync } from "velt/fs";
 import { tmpdir, platform } from "velt/os";
 import { goFirst } from "../src/machine";
 import { quickUrl, tunnelArgs } from "../src/tunnel";
+import { conditions } from "../src/alerts";
 import { sessionPath, loginUrl } from "../src/runner";
 
 function lastKind(st: Store): string {
@@ -207,7 +208,7 @@ export function test_only_a_real_turn_ends_one() {
 // What the runner makes of one stdout line, reported to the hub as pump (runner.velt) does.
 function pumped(st: Store, line: string, now: i64): void {
   const f = parseFrame(line);
-  report(st, "mac", "s1", f.lines.map((o) => ({ kind: o.kind, text: o.text })), f.turnEnded ? "idle" : "", f.claudeId, f.cost, "", "", now);
+  report(st, "mac", "s1", f.lines.map((o) => ({ kind: o.kind, text: o.text })), f.turnEnded ? "idle" : f.working ? "working" : "", f.claudeId, f.cost, "", "", now, "", -1, [], -1, 0, 0, "", null, f.woken);
 }
 
 // A session resumed with crew say works from its first frame to the end of its real turn: the
@@ -237,6 +238,137 @@ export function test_resumed_session_stays_working_through_the_empty_result() {
 
   pumped(st, `{"type":"result","subtype":"success","is_error":false,"num_turns":1,"total_cost_usd":0.7,"session_id":"sid","result":"ok"}`, 10);
   assertEq(`${st.sessions[0].status}|${st.sessions[0].turns}|${st.sessions[0].cost}|${idles()}`, "idle|2|0.7|2");
+}
+
+const INIT = `{"type":"system","subtype":"init","cwd":"/x","session_id":"sid","model":"m","permissionMode":"auto"}`;
+
+function reply(text: string): string {
+  return `{"type":"assistant","message":{"content":[{"type":"text","text":"${text}"}]},"parent_tool_use_id":null,"session_id":"sid"}`;
+}
+
+// A `result` as Claude Code 2.1.353 sends it; one of a turn that a background event began says so.
+function turnDone(woken: bool): string {
+  return `{"type":"result","subtype":"success","is_error":false,"num_turns":1,"total_cost_usd":0.5,${woken ? `"origin":{"kind":"task-notification","producer":"session-task"},` : ""}"session_id":"sid","result":"ok"}`;
+}
+
+// s1, started by "lead", waiting after its first turn.
+function waiting(): Store {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0);
+  spawnSession(st, "lead", "mac", null, "", "the brief", "", "", "", 0);
+  report(st, "mac", "s1", [], "working", "sid", -1.0, "", "", 1);
+  pumped(st, INIT, 2);
+  pumped(st, reply("first answer"), 3);
+  pumped(st, turnDone(false), 4);
+  takeCommands(st, "mac");
+  return st;
+}
+
+// status|turns|how often its starter heard SESSION IDLE
+function told(st: Store): string {
+  const s = st.sessions[0];
+  return `${s.status}|${s.turns}|${st.eventsFor("lead", 0).filter((e) => e.kind === "session.idle").length}`;
+}
+
+// What says that a turn runs: the session's own reply or tool call. Not system/init (one comes
+// before the empty result of a resume too), a tool's result, or a subagent in the background.
+export function test_frames_that_mean_working() {
+  assert(parseFrame(reply("hi")).working);
+  assert(parseFrame(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]},"parent_tool_use_id":null}`).working);
+  assert(parseFrame(`{"type":"assistant","message":{"content":[{"type":"thinking","thinking":""}]},"parent_tool_use_id":null}`).working);
+  assert(!parseFrame(INIT).working);
+  assert(!parseFrame(`{"type":"system","subtype":"task_notification","status":"completed","summary":"done"}`).working);
+  assert(!parseFrame(`{"type":"assistant","message":{"content":[{"type":"text","text":"sub"}]},"parent_tool_use_id":"t1"}`).working);
+  assert(!parseFrame(`{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]},"parent_tool_use_id":null}`).working);
+  assert(parseFrame(turnDone(true)).woken && !parseFrame(turnDone(false)).woken);
+}
+
+// A turn's end and the next one's start, read at once: each is a report of its own.
+export function test_frames_cut_by_status() {
+  const cut = (lines: string[]): string => byStatus(lines.map((l) => parseFrame(l))).map((p) => `${p.length}`).join(",");
+  assertEq(cut([]), "");
+  assertEq(cut([INIT]), "1");
+  assertEq(cut([INIT, reply("a"), reply("b")]), "3");
+  assertEq(cut([reply("a"), turnDone(false), INIT, reply("b"), turnDone(true)]), "1,2,1,1");
+}
+
+// A turn Claude Code starts by itself (a background job ended, crew watch printed something): the
+// session works until its end. It counts as a turn, but its starter isn't told: it asked nothing.
+export function test_self_woken_turn_works_quietly() {
+  const st = waiting();
+  assertEq(told(st), "idle|1|1");
+  pumped(st, `{"type":"system","subtype":"task_notification","status":"completed","summary":"Background command \\"bg\\" completed (exit code 0)"}`, 5);
+  pumped(st, INIT, 6);
+  assertEq(told(st), "idle|1|1");
+  pumped(st, reply("the build is green"), 7);
+  assertEq(told(st), "working|1|1");
+  pumped(st, turnDone(true), 8);
+  assertEq(told(st), "idle|2|1");
+  // The next turn somebody gives it is told as ever.
+  say(st, "lead", "s1", "go on", 9);
+  pumped(st, INIT, 10);
+  pumped(st, reply("done"), 11);
+  pumped(st, turnDone(false), 12);
+  assertEq(told(st), "idle|3|2");
+}
+
+// Somebody speaks to it during such a turn: they hear its end, whether the turn took the message
+// in or Claude Code gives it a turn of its own. A message by name still goes in (its watch may be
+// what ended and woke it), once.
+export function test_say_during_a_self_woken_turn() {
+  const st = waiting();
+  st.join(st.sessions[0].agent, "h", "darwin", ["mac"], "/x", 4);
+  pumped(st, INIT, 5);
+  pumped(st, reply("looking"), 6);
+  const seq = st.s.nextSeq - 1;
+  st.send("lead", st.sessions[0].agent, "and the lint?", 7);
+  assertEq(wakeIdle(st, seq, 7), 1);
+  assertEq(wakeIdle(st, seq, 7), 0);
+  assert(takeCommands(st, "mac")[0].text.includes("and the lint?"));
+  pumped(st, turnDone(true), 8);
+  assertEq(told(st), "idle|2|2");
+  pumped(st, INIT, 9);
+  pumped(st, reply("lint is clean"), 10);
+  assertEq(told(st), "working|2|2");
+  pumped(st, turnDone(false), 11);
+  assertEq(told(st), "idle|3|3");
+}
+
+// The empty result of a resume nobody spoke to follows an init, with no turn after it.
+export function test_empty_result_leaves_an_idle_session_idle() {
+  const st = waiting();
+  pumped(st, INIT, 5);
+  pumped(st, `{"type":"result","subtype":"success","is_error":false,"num_turns":0,"total_cost_usd":0,"origin":{"kind":"task-notification"},"session_id":"sid","result":""}`, 6);
+  assertEq(told(st), "idle|1|1");
+}
+
+// A stopped or killed session's last frames don't bring it back.
+export function test_stopping_session_stays_stopping() {
+  const st = waiting();
+  stop(st, "lead", "s1", 5);
+  pumped(st, INIT, 6);
+  pumped(st, reply("one more thing"), 7);
+  assertEq(told(st), "stopping|1|1");
+  pumped(st, turnDone(true), 8);
+  assertEq(told(st), "stopping|1|1");
+  report(st, "mac", "s1", [], "exited", "", -1.0, "exited", "", 9);
+  assertEq(`${told(st)}|${st.sessions[0].exit}`, "exited|1|1|stopped");
+}
+
+// Such a turn that hangs is noticed like any other, counted from its own start, not from the end
+// of the turn before; an idle session never is.
+export function test_self_woken_turn_that_hangs() {
+  const MIN: i64 = 60000;
+  const st = waiting();
+  assertEq(stallCheck(st, 300 * MIN, 45 * MIN), 0);
+  pumped(st, INIT, 300 * MIN);
+  pumped(st, `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":""}]},"parent_tool_use_id":null}`, 300 * MIN);
+  assertEq(st.sessions[0].status, "working");
+  assertEq(stallCheck(st, 301 * MIN, 45 * MIN), 0);
+  const stuck = (now: i64): bool => conditions(st, now).some((a) => a.key === "stuck:s1");
+  assert(!stuck(301 * MIN));
+  assert(stuck(321 * MIN));
+  assertEq(stallCheck(st, 346 * MIN, 45 * MIN), 1);
 }
 
 export function test_claude_input_and_args() {

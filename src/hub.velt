@@ -97,6 +97,7 @@ export type Rpc = {
   outTokens?: f64;
   spentTokens?: f64;
   runModel?: string;
+  woken?: bool; // session-out: the turn that ended was begun by a background event
   choice?: i64;
   // projects: which one it is about ("all" in a list: every one), and for lists that don't put
   // the caller on the crew, who is looking
@@ -636,7 +637,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       return ok(summary(stop(st, need(r.as, "name"), need(r.session, "session"), now)));
     }
     case "session-out":
-      return ok(summary(report(st, need(r.as, "runner name"), need(r.session, "session"), r.lines ?? [], r.status ?? "", r.claudeId ?? "", r.cost ?? -1.0, r.exit ?? "", r.dir ?? "", now, r.profile ?? "", r.limitUntil ?? -1, r.usage ?? [], (r.context ?? -1.0) as i64, (r.outTokens ?? 0.0) as i64, (r.spentTokens ?? 0.0) as i64, r.runModel ?? "", r.tree ?? null)));
+      return ok(summary(report(st, need(r.as, "runner name"), need(r.session, "session"), r.lines ?? [], r.status ?? "", r.claudeId ?? "", r.cost ?? -1.0, r.exit ?? "", r.dir ?? "", now, r.profile ?? "", r.limitUntil ?? -1, r.usage ?? [], (r.context ?? -1.0) as i64, (r.outTokens ?? 0.0) as i64, (r.spentTokens ?? 0.0) as i64, r.runModel ?? "", r.tree ?? null, r.woken ?? false)));
     case "send": {
       const from = need(r.as, "name");
       const loud = (r.wake ?? false) || from === OPERATOR || st.isLead(from);
