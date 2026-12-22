@@ -65,6 +65,20 @@ export function test_cloud_starts_follow_what_sessions_run() {
   assertEq(takeCommands(st, "mac").map((c) => c.model).join(","), "claude-opus-5-7");
 }
 
+// Switched from a full id to an alias mid-turn: the turn still reports the named version, which is
+// not learned (crew#93); what the alias runs after that is.
+export function test_named_model_is_not_learned_after_a_switch() {
+  const st = setUp();
+  const s = spawnSession(st, "lead", "mac", null, "", "go", "", "claude-opus-7", "", 0, "andy");
+  takeCommands(st, "mac");
+  report(st, "mac", s.id, [], "working", "", -1.0, "", "", 1 * MIN, "andy", -1, [], -1, 0, 0, "claude-opus-7");
+  setSessionModel(st, OPERATOR, s.id, "opus", 2 * MIN);
+  report(st, "mac", s.id, [], "working", "", -1.0, "", "", 3 * MIN, "andy", -1, [], -1, 0, 0, "claude-opus-7[1m]");
+  assertEq((st.s.seenModels ?? []).join(","), "");
+  report(st, "mac", s.id, [], "working", "", -1.0, "", "", 4 * MIN, "andy", -1, [], -1, 0, 0, "claude-opus-5-8");
+  assertEq((st.s.seenModels ?? []).join(","), "claude-opus-5-8");
+}
+
 // The Fable week runs out mid-session: the session goes on with Opus on the same profile (the
 // profile isn't taken out), and back to Fable once that week has reset.
 export function test_falls_back_and_returns() {
