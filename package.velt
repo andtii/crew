@@ -2,7 +2,7 @@ import type { Package } from "velt/package";
 
 export const pkg: Package = {
   name: "crew",
-  version: "0.4.6",
+  version: "0.4.7",
   velt: "0.6",
   dependencies: {
     "http-server": {
