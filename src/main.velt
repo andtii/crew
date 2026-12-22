@@ -1136,7 +1136,7 @@ async function run(argv: string[]): Promise<void> {
           dist: a.get("dist") ?? `${home()}/dist`,
           commandFile: cmdFile !== "" && fileExists(cmdFile) ? cmdFile : "",
         };
-        server = await startHub(port as number, data, setting("CREW_TOKEN"), process.env.CREW_GITHUB_SECRET ?? "", repo, web, log, tunnel, serve);
+        server = await startHub(port as number, data, setting("CREW_TOKEN"), setting("CREW_GITHUB_SECRET"), repo, web, log, tunnel, serve);
       } catch (e) {
         // Most often another hub has the port already (os error 10048 / EADDRINUSE).
         tell(`crew hub: cannot listen on 0.0.0.0:${port}: ${e.message}`);
