@@ -139,6 +139,7 @@ input.full { width: 100%; }
 .card-head { display: flex; align-items: center; gap: 12px; padding: 12px 20px; min-height: 52px; border-bottom: 1px solid var(--line-soft); flex-wrap: wrap; }
 .card-head h2 { flex: 1; font-size: 15px; font-weight: 600; }
 .more { font-size: 13px; font-weight: 500; white-space: nowrap; }
+button.more { padding: 0; border: 0; background: none; color: var(--accent); font-family: inherit; cursor: pointer; }
 .empty-row { display: flex; align-items: center; gap: 10px; padding: 20px; color: var(--muted); }
 .empty-row .ic { color: var(--ok); }
 .subhead { padding: 12px 20px 6px; font-size: 12px; font-weight: 600; color: var(--dim); text-transform: uppercase; letter-spacing: .06em; }
