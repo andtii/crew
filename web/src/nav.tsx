@@ -28,6 +28,7 @@ export function pages(project: string): Page[] {
         { view: 'prs', label: 'Pull requests', short: 'PRs', note: pr.due > 0 ? `${pr.due} due` : pr.open > 0 ? String(pr.open) : '', due: pr.due > 0 },
         { view: 'messages', label: 'Messages', short: 'Messages', note: '' },
         { view: 'memory', label: 'Memory', short: 'Memory', note: String(mems) },
+        { view: 'secrets', label: 'Secrets', short: 'Secrets', note: '' },
         ...(project ? [{ view: 'settings' as View, label: 'Settings', short: 'Settings', note: '' }] : []),
     ];
 }
@@ -203,7 +204,7 @@ export function BottomTabs() {
     const some = st.projects.length > 0;
     const tab = (view: View, label: string, project = ui.project) =>
         To({ view, project, class: `tab ${ui.view === view && !ui.sheet ? 'on' : ''}`, current: ui.view === view }, label);
-    const more = ['messages', 'memory', 'settings'].includes(ui.view) || (!some && ui.view === 'fleet');
+    const more = ['messages', 'memory', 'secrets', 'settings'].includes(ui.view) || (!some && ui.view === 'fleet');
     return (
         <nav class="tabbar" aria-label={ui.project ? tileOf(ui.project).name : 'Main'}>
             {ui.project || !some ? (

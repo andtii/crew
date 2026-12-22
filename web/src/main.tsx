@@ -11,6 +11,7 @@ import { Tasks } from './views/tasks';
 import { Prs } from './views/prs';
 import { Messages } from './views/messages';
 import { MemoryPage } from './views/memory';
+import { Secrets } from './views/secrets';
 import { Settings } from './views/settings';
 import { Fleet } from './views/fleet';
 import { Setup } from './views/setup';
@@ -66,6 +67,7 @@ const AppView = component(({ onMounted, onUnmounted }) => {
                             {ui.view === 'prs' && Prs()}
                             {ui.view === 'messages' && Messages()}
                             {ui.view === 'memory' && MemoryPage()}
+                            {ui.view === 'secrets' && Secrets()}
                             {ui.view === 'settings' && Settings()}
                             {ui.view === 'fleet' && Fleet()}
                             {ui.view === 'setup' && Setup()}

@@ -1,0 +1,446 @@
+// The secret store's safe: keys and passwords a person gives the crew, kept encrypted in a file of
+// their own beside the hub's data (never in the state, its backups or the dashboard's snapshot).
+//
+// The safe has an X25519 key pair. Values are sealed to its public key; its private key is wrapped
+// with a key derived from a passphrase only the person knows. That passphrase is also what makes a
+// person's approval different from an agent's: every agent has the crew token, so the token alone
+// must not open anything. Unlocking gives the browser a token of its own; the private key stays in
+// this process's memory until the last such token and grant are gone, or the hub restarts.
+//
+// A value leaves the safe only sealed to a key the asking `crew secret run` made for that one use,
+// so neither the network nor another agent's request sees it.
+
+import { AesGcm, hkdfSha256, hmacSha256, randomBytes, sha256Hex, timingSafeEqual, x25519, x25519PublicKey } from "velt/crypto";
+import { base64Decode, base64Encode, hexEncode, utf8Decode, utf8DecodeLossy, utf8Encode } from "velt/encoding";
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, removeSync, writeSync } from "velt/fs";
+import { CrewError } from "./store";
+
+/** Something sealed to a public key: the sender's one-time public key, and nonce + ciphertext. */
+export type Sealed = { pub: string; data: string };
+
+/** One stored secret. Only `sealed` is secret; the rest is what the dashboard and agents list. */
+export type SecretRow = { project: string; name: string; note: string; sealed: Sealed; at: i64; usedAt: i64; usedBy: string; uses: i64 };
+
+export type VaultFile = { version: i64; salt: string; rounds: i64; pub: string; wrapped: string; secrets: SecretRow[] };
+
+/** What is listed: a SecretRow without its value. */
+export type SecretInfo = { project: string; name: string; note: string; at: i64; usedAt: i64; usedBy: string; uses: i64 };
+
+type Pass = { hash: string; until: i64 };
+type Grant = { hash: string; project: string; names: string[]; by: string; until: i64 };
+type Ready = { ask: i64; sealed: Sealed; until: i64 };
+
+const HOUR: i64 = 3600000;
+/** How long an unlocked browser stays unlocked, and a session's permission lasts. */
+export const OPEN_MS: i64 = 12 * HOUR;
+/** How long an approved use waits to be picked up. */
+export const READY_MS: i64 = 600000;
+export const ROUNDS: i64 = 1000000;
+export const MIN_PASS = 12;
+const MAX_VALUE = 65536;
+
+function joined(a: u8[], b: u8[]): u8[] {
+  const out: u8[] = [];
+  for (const x of a) out.push(x);
+  for (const x of b) out.push(x);
+  return out;
+}
+
+/** A string with a buffer of its own (velt#3728, velt#5435), whatever characters it has. */
+function own(x: string): string {
+  return utf8DecodeLossy(utf8Encode(x));
+}
+
+function ownSealed(s: Sealed): Sealed {
+  const pub = own(s.pub);
+  const data = own(s.data);
+  return { pub, data };
+}
+
+/** PBKDF2-HMAC-SHA256 (RFC 8018), one 32-byte block. */
+export function stretch(pass: string, salt: u8[], rounds: i64): u8[] {
+  const key = utf8Encode(pass);
+  let u = hmacSha256(key, joined(salt, [0, 0, 0, 1]));
+  const out = u.slice();
+  for (let i: i64 = 1; i < rounds; i++) {
+    u = hmacSha256(key, u);
+    for (let k = 0; k < 32; k++) {
+      out[k] = out[k] ^ u[k];
+    }
+  }
+  return out;
+}
+
+function sealWith(key: u8[], plain: u8[], about: string): string {
+  const nonce = randomBytes(12);
+  return base64Encode(joined(nonce, new AesGcm(key).seal(nonce, plain, utf8Encode(about))));
+}
+
+function openWith(key: u8[], data: string, about: string): u8[] | null {
+  let raw: u8[] = [];
+  try {
+    raw = base64Decode(data);
+  } catch (e) {
+    return null;
+  }
+  if (raw.length < 28) {
+    return null;
+  }
+  return new AesGcm(key).open(raw.slice(0, 12), raw.slice(12), utf8Encode(about));
+}
+
+function sharedKey(secret: u8[], from: u8[], to: u8[]): u8[] {
+  return hkdfSha256(secret, joined(from, to), utf8Encode("crew secret v1"), 32);
+}
+
+/** Seals `plain` so that only the holder of `to`'s private key reads it. `about` is bound to it. */
+export function sealTo(to: string, plain: string, about: string): Sealed {
+  let peer: u8[] = [];
+  try {
+    peer = base64Decode(to);
+  } catch (e) {
+    throw new CrewError(400, "bad public key");
+  }
+  if (peer.length !== 32) {
+    throw new CrewError(400, "bad public key");
+  }
+  const mine = randomBytes(32);
+  const pub = x25519PublicKey(mine);
+  const key = sharedKey(x25519(mine, peer), pub, peer);
+  return { pub: base64Encode(pub), data: sealWith(key, utf8Encode(plain), about) };
+}
+
+/** What sealTo sealed, or null when it is not for this key, was changed, or is about something else. */
+export function openSealed(priv: u8[], s: Sealed, about: string): string | null {
+  try {
+    const from = base64Decode(s.pub);
+    const key = sharedKey(x25519(priv, from), from, x25519PublicKey(priv));
+    const out = openWith(key, s.data, about);
+    return out == null ? null : utf8Decode(out);
+  } catch (e) {
+    return null;
+  }
+}
+
+/** Names are used as environment variables: GITHUB_TOKEN. */
+export function secretName(text: string): string {
+  const n = text.trim();
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(n) || n.length > 64) {
+    throw new CrewError(400, `a secret's name is letters, digits and _, such as GITHUB_TOKEN (got '${n.slice(0, 80)}')`);
+  }
+  // Setting these would change which program runs, not give it a key.
+  const upper = n.toUpperCase();
+  if (["PATH", "HOME", "SHELL", "IFS", "ENV", "BASH_ENV", "NODE_OPTIONS"].includes(upper) || upper.startsWith("LD_") || upper.startsWith("DYLD_") || upper.startsWith("CREW_")) {
+    throw new CrewError(400, `${n} means something to the programs that run; give the secret another name`);
+  }
+  return own(n);
+}
+
+function rowKey(project: string, name: string): string {
+  return `${project}\n${name}`;
+}
+
+function sameHash(a: string, b: string): bool {
+  return timingSafeEqual(utf8Encode(a), utf8Encode(b));
+}
+
+export class Vault {
+  private path: string;
+  private file: VaultFile | null = null;
+  private key: u8[] = []; // the private key while unlocked
+  private passes: Pass[] = [];
+  private grants: Grant[] = [];
+  private ready: Ready[] = [];
+  private failures: i64 = 0;
+  private waitUntil: i64 = 0;
+  /** Why the file could not be read ("" = fine): then nothing is written over it. */
+  broken: string = "";
+
+  constructor(path: string) {
+    this.path = path;
+    if (path !== "" && existsSync(path)) {
+      try {
+        const f = JSON.parse<VaultFile>(readFileSync(path));
+        if (f.version !== 1) {
+          throw new CrewError(500, `version ${f.version} is newer than this crew`);
+        }
+        this.file = f;
+      } catch (e) {
+        this.broken = own(`the secret store ${path} can't be read: ${e.message}`);
+      }
+    }
+  }
+
+  isSetUp(): bool {
+    return this.file != null || this.broken !== "";
+  }
+
+  private data(): VaultFile {
+    if (this.broken !== "") {
+      throw new CrewError(500, this.broken);
+    }
+    const f = this.file;
+    if (f == null) {
+      throw new CrewError(409, "the secret store isn't set up yet: a person does that on the dashboard's Secrets page");
+    }
+    return f;
+  }
+
+  // Written whole to a file only this user can read, then put in place.
+  private save(f: VaultFile) {
+    const tmp = `${this.path}.new`;
+    if (existsSync(tmp)) {
+      removeSync(tmp);
+    }
+    const fd = openSync(tmp, "wx", 0o600);
+    try {
+      const bytes = utf8Encode(JSON.stringify(f));
+      let at = 0;
+      while (at < bytes.length) {
+        at += writeSync(fd, bytes, at);
+      }
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, this.path);
+  }
+
+  /** The salt and rounds to stretch a passphrase with (outside the lock: it takes a while). */
+  recipe(): { salt: string; rounds: i64 } {
+    const f = this.data();
+    return { salt: own(f.salt), rounds: f.rounds };
+  }
+
+  /** Starts the store. `wrap` is the stretched passphrase. Returns the browser's token. */
+  setUp(salt: string, rounds: i64, wrap: u8[], now: i64): string {
+    if (this.isSetUp()) {
+      throw new CrewError(409, "the secret store is set up already: unlock it with its passphrase");
+    }
+    const priv = randomBytes(32);
+    const f: VaultFile = { version: 1, salt: own(salt), rounds, pub: base64Encode(x25519PublicKey(priv)), wrapped: sealWith(wrap, priv, "crew vault key"), secrets: [] };
+    this.save(f);
+    this.file = f;
+    this.key = priv;
+    return this.newPass(now);
+  }
+
+  /** How long until another passphrase may be tried (ms). */
+  mustWait(now: i64): i64 {
+    return this.waitUntil > now ? this.waitUntil - now : 0;
+  }
+
+  /** Counts a try before it is checked, so tries made at the same time count too. */
+  trying(now: i64) {
+    if (this.mustWait(now) > 0) {
+      throw new CrewError(429, `too many wrong passphrases: try again in ${(this.mustWait(now) + 999) / 1000} s`);
+    }
+    this.failures++;
+    if (this.failures >= 5) {
+      this.waitUntil = now + 30000;
+    }
+  }
+
+  unlock(wrap: u8[], now: i64): string {
+    const priv = openWith(wrap, this.data().wrapped, "crew vault key");
+    if (priv == null) {
+      throw new CrewError(403, "that isn't the passphrase");
+    }
+    this.failures = 0;
+    this.waitUntil = 0;
+    this.key = priv;
+    return this.newPass(now);
+  }
+
+  private newPass(now: i64): string {
+    const t = hexEncode(randomBytes(32));
+    this.passes.push({ hash: sha256Hex(t), until: now + OPEN_MS });
+    if (this.passes.length > 20) {
+      this.passes = this.passes.slice(this.passes.length - 20);
+    }
+    return t;
+  }
+
+  /** Drops what has run out; the private key goes with the last token and grant. */
+  tick(now: i64) {
+    this.passes = this.passes.filter((p) => p.until > now);
+    this.grants = this.grants.filter((g) => g.until > now);
+    this.ready = this.ready.filter((r) => r.until > now);
+    if (this.passes.length === 0 && this.grants.length === 0) {
+      this.key = [];
+    }
+  }
+
+  isOpenFor(token: string, now: i64): bool {
+    this.tick(now);
+    if (token === "" || this.key.length === 0) {
+      return false;
+    }
+    const h = sha256Hex(token);
+    return this.passes.some((p) => sameHash(p.hash, h));
+  }
+
+  /** Throws unless `token` is one an unlock gave: what only a person may do starts with this. */
+  needPerson(token: string, now: i64) {
+    this.data();
+    if (!this.isOpenFor(token, now)) {
+      throw new CrewError(423, "locked: unlock the secret store with its passphrase first");
+    }
+  }
+
+  /** Locks it for every browser, and takes back every session's permission. */
+  lock() {
+    this.passes = [];
+    this.grants = [];
+    this.ready = [];
+    this.key = [];
+  }
+
+  has(project: string, name: string): bool {
+    const f = this.file;
+    return f != null && f.secrets.some((s) => s.project === project && s.name === name);
+  }
+
+  put(project: string, name: string, value: string, note: string, now: i64) {
+    const f = this.data();
+    if (value.length < 4) {
+      throw new CrewError(400, "too short: a value under 4 characters can't be kept out of a program's output");
+    }
+    if (value.length > MAX_VALUE) {
+      throw new CrewError(400, "too long: at most 64 KB");
+    }
+    if (value.includes("\0")) {
+      throw new CrewError(400, "a value can't have a zero byte");
+    }
+    const row: SecretRow = { project: own(project), name: own(name), note: own(note), sealed: sealTo(f.pub, value, rowKey(project, name)), at: now, usedAt: 0, usedBy: "", uses: 0 };
+    const secrets = f.secrets.filter((s) => s.project !== project || s.name !== name);
+    secrets.push(row);
+    this.replace(f, secrets);
+  }
+
+  remove(project: string, name: string) {
+    const f = this.data();
+    if (!this.has(project, name)) {
+      throw new CrewError(404, `no secret ${name} here`);
+    }
+    this.replace(f, f.secrets.filter((s) => s.project !== project || s.name !== name));
+    // A permission that covered it ends: a new value under the same name is asked for again.
+    this.grants = this.grants.filter((g) => g.project !== project || !g.names.includes(name));
+  }
+
+  // On disk first: a failed write leaves what was there.
+  private replace(f: VaultFile, secrets: SecretRow[]) {
+    const was = f.secrets;
+    f.secrets = secrets;
+    try {
+      this.save(f);
+    } catch (e) {
+      f.secrets = was;
+      throw new CrewError(500, `the secret store couldn't be written: ${e.message}`);
+    }
+  }
+
+  /** The names in `project` ("*": every project's). */
+  list(project: string): SecretInfo[] {
+    const f = this.file;
+    if (f == null) {
+      return [];
+    }
+    const out: SecretInfo[] = [];
+    for (const s of f.secrets) {
+      if (project === "*" || s.project === project) {
+        const p = own(s.project);
+        const n = own(s.name);
+        const note = own(s.note);
+        const by = own(s.usedBy);
+        out.push({ project: p, name: n, note, at: s.at, usedAt: s.usedAt, usedBy: by, uses: s.uses });
+      }
+    }
+    return out;
+  }
+
+  // The values as {"NAME": "value"}, with a permission for later uses when `grant` isn't "".
+  private bundle(project: string, names: string[], grant: string): string {
+    const f = this.data();
+    if (this.key.length === 0) {
+      throw new CrewError(423, "locked: unlock the secret store with its passphrase first");
+    }
+    const values: Record<string, string> = {};
+    for (const name of names) {
+      const row = f.secrets.find((s) => s.project === project && s.name === name);
+      if (row == null) {
+        throw new CrewError(404, `there is no secret ${name} any more`);
+      }
+      const v = openSealed(this.key, row.sealed, rowKey(project, name));
+      if (v == null) {
+        throw new CrewError(500, `the stored ${name} can't be opened: put its value in again`);
+      }
+      values[name] = v;
+    }
+    return JSON.stringify({ values, grant });
+  }
+
+  private used(project: string, names: string[], by: string, now: i64) {
+    const f = this.data();
+    for (const s of f.secrets) {
+      if (s.project === project && names.includes(s.name)) {
+        s.usedAt = now;
+        s.usedBy = own(by);
+        s.uses = s.uses + 1;
+      }
+    }
+    try {
+      this.save(f);
+    } catch (e) {
+      // only who used it last: the secret itself is as it was
+    }
+  }
+
+  /** A person allowed use `ask`: seals the values to the asker's key, to be picked up. */
+  allow(ask: i64, project: string, names: string[], by: string, pub: string, session: bool, now: i64) {
+    const grant = session ? hexEncode(randomBytes(32)) : "";
+    const sealed = sealTo(pub, this.bundle(project, names, grant), `use ${ask}`);
+    if (session) {
+      this.grants.push({ hash: sha256Hex(grant), project: own(project), names: names.map((n) => own(n)), by: own(by), until: now + OPEN_MS });
+    }
+    this.ready = this.ready.filter((r) => r.ask !== ask);
+    this.ready.push({ ask, sealed, until: now + READY_MS });
+    this.used(project, names, by, now);
+  }
+
+  /** The same with a permission from before: false when `grant` doesn't cover it. */
+  allowByGrant(ask: i64, project: string, names: string[], by: string, pub: string, grant: string, now: i64): bool {
+    this.tick(now);
+    if (grant === "" || this.key.length === 0) {
+      return false;
+    }
+    const h = sha256Hex(grant);
+    const g = this.grants.find((x) => sameHash(x.hash, h));
+    if (g == null || g.by !== by || g.project !== project || !names.every((n) => g.names.includes(n))) {
+      return false;
+    }
+    const sealed = sealTo(pub, this.bundle(project, names, ""), `use ${ask}`);
+    this.ready.push({ ask, sealed, until: now + READY_MS });
+    this.used(project, names, by, now);
+    return true;
+  }
+
+  /** What was approved for `ask`, sealed to its asker; null when nothing waits. It can be read
+   *  again until it runs out (an answer can get lost on the way): only the asker can open it. */
+  pickUp(ask: i64, now: i64): Sealed | null {
+    this.tick(now);
+    const r = this.ready.find((x) => x.ask === ask);
+    return r == null ? null : ownSealed(r.sealed);
+  }
+
+  /** A session ended: its permissions end with it. */
+  dropGrants(by: string) {
+    this.grants = this.grants.filter((g) => g.by !== by);
+  }
+
+  /** Whose permissions are out, to end them with their sessions. */
+  granted(): string[] {
+    return this.grants.map((g) => own(g.by));
+  }
+}
+

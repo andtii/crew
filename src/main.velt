@@ -28,6 +28,7 @@ import { Agent, Task, Event, seen } from "./store";
 import { prRef, RepoInfo } from "./repos";
 import { eventLine } from "./events";
 import { taskNumber } from "./links";
+import { secretCommand } from "./secretrun";
 import {
   UsageError, ClosedError, onlyOptions, call, hubUrl, profileName, whoAmI, tagsSetting, derivedName, defaultName, rememberName, forgetName, readSeq, writeSeq, home, writeWatch, readWatch, forgetWatch, clock,
 } from "./client";
@@ -220,6 +221,11 @@ Handing over (any session: winds down, writes notes, a fresh one continues):
                                   notes, runs crew handoff). --now, or when it can't (at its limit,
                                   quiet 20 min, ended): crew hands over for it from its transcript
   crew handoffs [show <id>]       the handoffs, with their notes
+
+Secrets (keys and passwords the operator gives you to use, which you never see):
+  crew secret ask NAME "<what for>"        the operator types it in on the dashboard
+  crew secret run NAME [--stdin] -- <cmd>  runs a command with it, once the operator allows it
+  crew secret list                         the names in your project (all of it: crew secret help)
 
 Decisions (a session asks, a person answers, maybe much later):
   crew ask "<question>" "<option>: <why>" ... [--recommend n] [--decide-after 8h] [--wait] [--person]
@@ -1086,6 +1092,14 @@ async function run(argv: string[]): Promise<void> {
   // The service's process (update.velt): its arguments are the hub's or runner's, untouched.
   if (argv.length > 0 && argv[0] === "supervise") {
     await supervise(argv.slice(1));
+    return;
+  }
+  // Its command after -- has options of its own.
+  if (argv.length > 0 && argv[0] === "secret") {
+    if (argv.length > 1 && ["ask", "run"].includes(argv[1])) {
+      await registerSession(null);
+    }
+    await secretCommand(argv.slice(1));
     return;
   }
   const a = parser().parse(argv);

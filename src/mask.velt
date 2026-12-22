@@ -1,0 +1,120 @@
+// Takes secret values out of a program's output, also when they come in pieces, or written as
+// base64, hex, JSON or part of an address. Works on bytes: everything else passes unchanged.
+
+import { base64Encode, base64UrlEncode, hexEncode, utf8Encode } from "velt/encoding";
+
+type Needle = { bytes: u8[]; label: u8[] };
+
+// Under this a match is as likely to be something else.
+const LEAST = 4;
+
+// What base64 text has in it when the value is somewhere inside what was encoded ("user:<value>"):
+// the characters that depend on the value alone, for each of the three ways it can fall.
+function inBase64(value: u8[], url: bool): string[] {
+  const out: string[] = [];
+  const skip = [0, 2, 3];
+  for (let o = 0; o < 3; o++) {
+    const all: u8[] = [];
+    for (let i = 0; i < o; i++) all.push(0);
+    for (const b of value) all.push(b);
+    const text = url ? base64UrlEncode(all) : base64Encode(all);
+    const whole = Math.floor((all.length * 8) / 6);
+    if (whole - skip[o] >= 6) {
+      out.push(text.slice(skip[o], whole));
+    }
+  }
+  return out;
+}
+
+/** The ways `value` may be written in some output. */
+export function writtenAs(value: string): string[] {
+  const out: string[] = [];
+  const add = (x: string) => {
+    if (utf8Encode(x).length >= LEAST && !out.includes(x)) {
+      out.push(x);
+    }
+  };
+  add(value);
+  add(value.trim());
+  const lines = value.split("\n").map((l) => l.trim()).filter((l) => l.length >= 8);
+  if (lines.length > 1) {
+    for (const l of lines) add(l);
+  }
+  for (const v of [value, value.trim()]) {
+    const quoted = JSON.stringify(v);
+    add(quoted.slice(1, quoted.length - 1));
+    add(encodeURIComponent(v));
+    const bytes = utf8Encode(v);
+    const hex = hexEncode(bytes);
+    add(hex);
+    add(hex.toUpperCase());
+    for (const x of inBase64(bytes, false)) add(x);
+    for (const x of inBase64(bytes, true)) add(x);
+  }
+  return out;
+}
+
+export class Masker {
+  private needles: Needle[] = [];
+  private starts: bool[] = [];
+  private held: u8[] = [];
+
+  constructor(values: Record<string, string>) {
+    for (let i = 0; i < 256; i++) this.starts.push(false);
+    for (const name of Object.keys(values)) {
+      for (const w of writtenAs(values[name] ?? "")) {
+        const bytes = utf8Encode(w);
+        this.starts[bytes[0] as i64] = true;
+        this.needles.push({ bytes, label: utf8Encode(`[secret ${name}]`) });
+      }
+    }
+    // The longest first: a value that begins with another one is taken whole.
+    this.needles.sort((a, b) => b.bytes.length - a.bytes.length);
+  }
+
+  /** The part of the output so far that is safe to show; what may be the start of a value waits. */
+  feed(chunk: u8[]): u8[] {
+    return this.pass(chunk, false);
+  }
+
+  /** The output ended: what waited. */
+  end(): u8[] {
+    return this.pass([], true);
+  }
+
+  private pass(chunk: u8[], last: bool): u8[] {
+    const buf = this.held;
+    this.held = [];
+    for (const b of chunk) buf.push(b);
+    const out: u8[] = [];
+    let i = 0;
+    while (i < buf.length) {
+      if (!this.starts[buf[i] as i64]) {
+        out.push(buf[i]);
+        i++;
+        continue;
+      }
+      let took = 0;
+      for (const n of this.needles) {
+        let k = 0;
+        while (k < n.bytes.length && i + k < buf.length && buf[i + k] === n.bytes[k]) k++;
+        if (k === n.bytes.length) {
+          for (const b of n.label) out.push(b);
+          took = k;
+          break;
+        }
+        if (i + k === buf.length && !last) {
+          this.held = buf.slice(i);
+          return out;
+        }
+      }
+      if (took === 0) {
+        out.push(buf[i]);
+        i++;
+      } else {
+        i += took;
+      }
+    }
+    return out;
+  }
+}

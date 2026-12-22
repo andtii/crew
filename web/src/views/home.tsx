@@ -8,6 +8,7 @@ import { ago, dueSummary, gb } from '../util';
 import { Icon, Card, Chip, Header, Tile, To } from '../ui';
 import { Markdown } from '../markdown';
 import { OverviewBody } from './overview';
+import { AskTitle, AskText, AskBody, AskButtons } from './secrets';
 
 // ---------- what needs you ----------
 
@@ -100,6 +101,15 @@ function NeedRow(n: Need, showProject: boolean) {
                         </button>
                     ),
                 )}
+            </div>
+        );
+    }
+    if (n.kind === 'secret') {
+        return (
+            <div key={n.key} class="need">
+                {showProject && mark}
+                {head(AskTitle(n.s), AskText(n.s), AskBody(n.s))}
+                {side(AskButtons(n.s))}
             </div>
         );
     }

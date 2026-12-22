@@ -1,0 +1,139 @@
+import { hexEncode, utf8Encode, base64Encode } from "velt/encoding";
+import { randomBytes, x25519PublicKey } from "velt/crypto";
+import { existsSync, readFileSync, removeSync, mkdirSync, writeFileSync } from "velt/fs";
+import { Vault, stretch, sealTo, openSealed, secretName, OPEN_MS, READY_MS } from "../src/vault";
+
+const SECRET = "ghp_åäö-0123456789abcdefghijklmnop-🔑";
+
+type Bundle = { values: Record<string, string>; grant: string };
+
+function place(name: string): string {
+  const dir = `${process.env.TMPDIR ?? process.env.TEMP ?? "/tmp"}/crew-vault-${name}-${Date.now()}`;
+  mkdirSync(dir, { recursive: true });
+  return `${dir}/secrets.json`;
+}
+
+function status(e: Error): string {
+  return e.message;
+}
+
+// RFC 7914 §11's PBKDF2-HMAC-SHA-256 vector (first 32 bytes), and a longer one.
+export function test_stretch_is_pbkdf2() {
+  assertEq(hexEncode(stretch("passwd", utf8Encode("salt"), 1)), "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc");
+  assertEq(hexEncode(stretch("password", utf8Encode("salt"), 4096)), "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
+}
+
+export function test_sealed_only_opens_for_its_key_and_subject() {
+  const priv = randomBytes(32);
+  const pub = base64Encode(x25519PublicKey(priv));
+  const s = sealTo(pub, SECRET, "use 7");
+  assertEq(openSealed(priv, s, "use 7") ?? "", SECRET);
+  assert(openSealed(priv, s, "use 8") == null);
+  assert(openSealed(randomBytes(32), s, "use 7") == null);
+  assert(openSealed(priv, { pub: s.pub, data: `${s.data.slice(0, 20)}${s.data.slice(20, 21) === "A" ? "B" : "A"}${s.data.slice(21)}` }, "use 7") == null);
+}
+
+export function test_kept_encrypted_and_unlocked_only_by_the_passphrase() {
+  const path = place("keep");
+  const v = new Vault(path);
+  const wrap = stretch("correct horse battery", utf8Encode("s"), 10);
+  const t = v.setUp("cw==", 10, wrap, 1000);
+  assert(v.isOpenFor(t, 1000));
+  assert(!v.isOpenFor("", 1000));
+  assert(!v.isOpenFor("00", 1000));
+  v.put("acme", "GITHUB_TOKEN", SECRET, "", 1000);
+  const text = readFileSync(path);
+  assert(!text.includes("ghp_") && text.includes("GITHUB_TOKEN"));
+  // Another hub process: locked until the passphrase.
+  const w = new Vault(path);
+  assert(w.isSetUp() && !w.isOpenFor(t, 1000));
+  assertEq(w.list("acme").length, 1);
+  assertEq(w.list("other").length, 0);
+  let wrong = "";
+  try {
+    w.unlock(stretch("wrong", utf8Encode("s"), 10), 1000);
+  } catch (e) {
+    wrong = status(e);
+  }
+  assert(wrong.includes("isn't the passphrase"));
+  const t2 = w.unlock(wrap, 1000);
+  const priv = randomBytes(32);
+  w.allow(3, "acme", ["GITHUB_TOKEN"], "mac-s1", base64Encode(x25519PublicKey(priv)), false, 2000);
+  const got = w.pickUp(3, 2000);
+  assert(got != null);
+  if (got != null) {
+    assertEq(JSON.parse<Bundle>(openSealed(priv, got, "use 3") ?? "").values["GITHUB_TOKEN"] ?? "", SECRET);
+  }
+  assertEq(w.list("acme")[0].usedBy, "mac-s1");
+  assert(w.pickUp(3, 2001 + READY_MS) == null);
+  assert(!w.isOpenFor(t2, 1001 + OPEN_MS));
+}
+
+export function test_wrong_tries_wait() {
+  const v = new Vault(place("tries"));
+  const wrap = stretch("correct horse battery", utf8Encode("s"), 2);
+  v.setUp("cw==", 2, wrap, 0);
+  for (let i = 0; i < 5; i++) {
+    v.trying(1000);
+  }
+  let said = "";
+  try {
+    v.trying(2000);
+  } catch (e) {
+    said = status(e);
+  }
+  assert(said.includes("try again in"));
+  v.trying(40000);
+  v.unlock(wrap, 40000);
+  v.trying(40001);
+}
+
+export function test_a_grant_covers_its_session_project_and_names_only() {
+  const v = new Vault(place("grant"));
+  v.setUp("cw==", 2, stretch("correct horse battery", utf8Encode("s"), 2), 0);
+  v.put("acme", "A_KEY", "value-a", "", 0);
+  v.put("acme", "B_KEY", "value-b", "", 0);
+  v.put("other", "A_KEY", "value-o", "", 0);
+  const priv = randomBytes(32);
+  const pub = base64Encode(x25519PublicKey(priv));
+  v.allow(1, "acme", ["A_KEY"], "s1", pub, true, 0);
+  const got = v.pickUp(1, 0);
+  const grant = got == null ? "" : JSON.parse<Bundle>(openSealed(priv, got, "use 1") ?? "").grant;
+  assertEq(grant.length, 64);
+  assert(v.allowByGrant(2, "acme", ["A_KEY"], "s1", pub, grant, 1));
+  assert(!v.allowByGrant(3, "acme", ["B_KEY"], "s1", pub, grant, 1));
+  assert(!v.allowByGrant(3, "acme", ["A_KEY", "B_KEY"], "s1", pub, grant, 1));
+  assert(!v.allowByGrant(3, "other", ["A_KEY"], "s1", pub, grant, 1));
+  assert(!v.allowByGrant(3, "acme", ["A_KEY"], "s2", pub, grant, 1));
+  assert(!v.allowByGrant(3, "acme", ["A_KEY"], "s1", pub, "", 1));
+  v.dropGrants("s1");
+  assert(!v.allowByGrant(3, "acme", ["A_KEY"], "s1", pub, grant, 1));
+}
+
+export function test_a_file_it_cannot_read_is_never_replaced() {
+  const path = place("broken");
+  writeFileSync(path, "{ not json");
+  const v = new Vault(path);
+  assert(v.isSetUp() && v.broken !== "");
+  let said = "";
+  try {
+    v.setUp("cw==", 2, stretch("x", [1], 2), 0);
+  } catch (e) {
+    said = status(e);
+  }
+  assert(said !== "");
+  assertEq(readFileSync(path), "{ not json");
+}
+
+export function test_names() {
+  assertEq(secretName(" GITHUB_TOKEN "), "GITHUB_TOKEN");
+  let bad = 0;
+  for (const n of ["", "1A", "A-B", "PATH", "LD_PRELOAD", "CREW_TOKEN", "A B", "A=B"]) {
+    try {
+      secretName(n);
+    } catch (e) {
+      bad++;
+    }
+  }
+  assertEq(bad, 8);
+}

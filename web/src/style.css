@@ -883,3 +883,11 @@ a.line:hover { background: var(--hover); text-decoration: none; }
   .steer > .btn { flex: 1 1 40%; }
   .steer .push { margin-left: 0; }
 }
+
+/* The secret store. */
+.secret-form { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
+.card.pad { padding: 18px 20px; } .card.pad .secret-form { margin-top: 0; }
+.secret-form .end { align-self: flex-end; }
+.hidden-value { -webkit-text-security: disc; resize: vertical; }
+.secret-cmd { margin: 8px 0 4px; white-space: pre-wrap; max-height: 220px; overflow: auto; }
+.secret-past { padding: 10px 20px; border-top: 1px solid var(--line-soft); }

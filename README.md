@@ -889,6 +889,44 @@ it doesn't matter how the hub itself is reached. Hub and runner both need a crew
   page that calls another port as `http://localhost:<port>` calls the visitor's own device: send
   those calls through the dev server's proxy.
 
+## Secrets: keys the agents use without reading them
+
+An agent that needs a GitHub token asks crew for it, not you in the chat:
+
+```sh
+crew secret ask GITHUB_TOKEN "to set the deploy secret on acme/app; needs repo rights"
+crew secret run GITHUB_TOKEN --stdin -- gh secret set DEPLOY_TOKEN --repo acme/app
+crew secret run API_KEY -- sh -c 'curl -H "Authorization: Bearer $API_KEY" https://api.example.com'
+```
+
+- `ask` puts a field on the dashboard (Home, and the project's Secrets page). You type the value in;
+  the agent hears that it is there.
+- `run` shows you the agent, the secret, the command and why. You allow it once, or for that
+  session (any command of its, until it ends or for 12 hours), or say no. The command gets the
+  value in a variable of that name, or with `--stdin` on its input, and crew takes the value out of
+  what it prints: as it is, and written as base64, hex, JSON or in an address.
+- While you are away it waits. The agent's command stops after 100 seconds (`--wait`) with exit code
+  75, a message tells the agent when you have allowed it, and the same command then runs. An allowed
+  use waits 10 minutes to be picked up.
+- Each secret belongs to one project.
+
+**The passphrase.** The first time, you choose one. It protects every secret, and it is what tells
+you from an agent: every agent has the crew token, so that alone allows nothing here. The store is
+unlocked in that browser tab for 12 hours, and locked again when the hub restarts. Nobody can bring
+a lost passphrase back: delete `secrets.json` beside the hub's data and type the secrets in again.
+
+**Where they are.** `secrets.json` beside the hub's data (`--data`), encrypted (X25519, AES-256-GCM,
+the key wrapped with the passphrase through PBKDF2). They are never in the hub's state, its backups,
+the log or crew's messages, so a backup of the state doesn't bring them back: keep the originals.
+A value goes to the machine that uses it encrypted to a key made for that one use. You can type
+secrets in and allow them only over https (the tunnel) or on the hub's own machine.
+
+**What it doesn't stop.** It keeps keys out of chats, logs and transcripts. It is no wall against an
+agent that means harm: the command you allow has the value and could write it to a file or send it
+somewhere, and the command shown is what the agent says it runs. Read it before you allow it, give
+keys only the rights they need, and use "for its session" only for work you would leave alone.
+With a Cloudflare tunnel, what you type passes through Cloudflare, as everything on that address.
+
 ## Commands
 
 `crew help` has them all: `join`, `leave`, `who`, `status`, `post`, `tasks`, `show`, `claim`,

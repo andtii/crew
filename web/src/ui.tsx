@@ -12,6 +12,7 @@ const PATHS: Record<string, string> = {
     settings: 'M4 7h10M18 7h2M4 17h2M10 17h10M14 7a2 2 0 1 0 4 0 2 2 0 0 0-4 0zM6 17a2 2 0 1 0 4 0 2 2 0 0 0-4 0z',
     down: 'm6 9 6 6 6-6',
     lock: 'M7 11h10a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2zM8 11V8a4 4 0 0 1 8 0v3',
+    secrets: 'M14.5 4a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11zM10.6 13.4 4 20v-3M7 17l2 2M16 8.5h.01',
     overview: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
     sessions: 'M3 4h18v16H3zM7 9l3 3-3 3M13 15h4',
     tasks: 'M3 4h5v16H3zM10 4h5v11h-5zM17 4h4v7h-4z',
