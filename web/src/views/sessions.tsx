@@ -513,7 +513,7 @@ const LineView = (l: Line) => {
             </li>
         );
     if (l.kind === 'user') {
-        // "(andii-alien01-s1) text": said by someone other than who started it; "[crew] ...": crew's own.
+        // "(windows-pc-01-s1) text": said by someone other than who started it; "[crew] ...": crew's own.
         const m = /^\(([^)\s]+)\) ([\s\S]*)$/.exec(l.text);
         const from = m ? m[1] : '';
         const text = m ? m[2] : l.text;

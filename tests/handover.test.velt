@@ -130,7 +130,7 @@ export function test_failed_successor_and_second_relieve() {
 
 // A brief pasted from crew handoffs show: the title says what it continues (crew#48 B8).
 export function test_title_from_a_pasted_handoff() {
-  assertEq(titleFrom("#8 28s ago: andii-alien01-s4 (s4) -> mac-s26 (s26 on mac/claude2)  tasks #258  sessions -\n\nTokio track A: rebase #3798 onto main", 80), "continues s4: Tokio track A: rebase #3798 onto main");
+  assertEq(titleFrom("#8 28s ago: windows-pc-01-s4 (s4) -> mac-s26 (s26 on mac/claude2)  tasks #258  sessions -\n\nTokio track A: rebase #3798 onto main", 80), "continues s4: Tokio track A: rebase #3798 onto main");
   assertEq(titleFrom("#3 2h ago: win-coordinator -> pc-s9 (s9 on pc/default)  tasks -", 80), "continues win-coordinator");
   assertEq(titleFrom("fix #12: the flaky test", 80), "fix #12: the flaky test");
   assertEq(titleFrom("#12 is broken: look", 80), "#12 is broken: look");
