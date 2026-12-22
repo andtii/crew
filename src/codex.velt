@@ -29,12 +29,22 @@ export function codexModel(m: string): bool {
   return x.length >= 2 && x.charAt(0) === "o" && x.charAt(1) >= "0" && x.charAt(1) <= "9";
 }
 
-// crew's permission modes, as Codex's sandbox. A headless session has nobody to approve
-// anything, so Codex never asks ("never"); the mode decides what it may do without asking:
-// bypassPermissions everything, plan only read, the others write in the checkout (and crew's own
-// directory, which crew commands write to) with the network on (git push, gh, package installs).
+// crew's permission modes, as Codex's sandbox: bypassPermissions may do everything, plan only
+// read, the others write in the checkout (and crew's own directory, which crew commands write to)
+// with the network on (git push, gh, package installs). What goes past it: see approvals.
 export function codexSandbox(mode: string): string {
   return mode === "bypassPermissions" ? "danger-full-access" : mode === "plan" ? "read-only" : "workspace-write";
+}
+
+// Who allows what the sandbox doesn't. A headless session has nobody to ask, so Codex doesn't
+// ("never"), except in auto: there Codex's own reviewer decides, as Claude Code's does in its
+// auto mode. Without it a session can't commit (.git is read-only in the sandbox), make a
+// worktree beside the checkout or start a browser.
+function approvals(p: JsonValue, mode: string): void {
+  p.set("approvalPolicy", JsonValue.of(mode === "auto" ? "on-request" : "never"));
+  if (mode === "auto") {
+    p.set("approvalsReviewer", JsonValue.of("auto_review"));
+  }
 }
 
 function sandboxPolicy(mode: string, writable: string[]): JsonValue {
@@ -90,7 +100,7 @@ export function threadFrame(id: string, cwd: string, mode: string, model: string
     p.set("threadId", JsonValue.of(resume));
   }
   p.set("cwd", JsonValue.of(cwd));
-  p.set("approvalPolicy", JsonValue.of("never"));
+  approvals(p, mode);
   p.set("sandbox", JsonValue.of(codexSandbox(mode)));
   if (system !== "") {
     p.set("developerInstructions", JsonValue.of(system));
@@ -133,7 +143,7 @@ export function turnFrame(id: string, thread: string, text: string, images: Code
   if (effort !== "") {
     p.set("effort", JsonValue.of(effort));
   }
-  p.set("approvalPolicy", JsonValue.of("never"));
+  approvals(p, mode);
   p.set("sandboxPolicy", sandboxPolicy(mode, writable));
   return request(id, "turn/start", p);
 }

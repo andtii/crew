@@ -103,6 +103,11 @@ export function test_requests() {
   assertEq(start.get("params")?.get("developerInstructions")?.asString() ?? "", "be brief");
   const resume = JsonValue.parse(threadFrame("thread", "/w", "auto", "", "", "abc").trim());
   assertEq(resume.get("method")?.asString() ?? "", "thread/resume");
+  // auto: Codex's own reviewer decides on what the sandbox stops; nobody is asked in the others.
+  assertEq(resume.get("params")?.get("approvalPolicy")?.asString() ?? "", "on-request");
+  assertEq(resume.get("params")?.get("approvalsReviewer")?.asString() ?? "", "auto_review");
+  assertEq(start.get("params")?.get("approvalPolicy")?.asString() ?? "", "never");
+  assert(start.get("params")?.get("approvalsReviewer") == null);
   assertEq(resume.get("params")?.get("threadId")?.asString() ?? "", "abc");
   assert(resume.get("params")?.get("model") == null);
   const turn = JsonValue.parse(turnFrame("turn-1", "abc", "hi \"there\"", [{ mediaType: "image/png", data: "AAAA" }], "", "high", "auto", ["/h/.crew"]).trim());
@@ -111,6 +116,7 @@ export function test_requests() {
   assertEq(input?.at(0)?.get("url")?.asString() ?? "", "data:image/png;base64,AAAA");
   assertEq(input?.at(1)?.get("text")?.asString() ?? "", "hi \"there\"");
   assertEq(turn.get("params")?.get("effort")?.asString() ?? "", "high");
+  assertEq(turn.get("params")?.get("approvalsReviewer")?.asString() ?? "", "auto_review");
   const sp = turn.get("params")?.get("sandboxPolicy");
   assertEq(sp?.get("type")?.asString() ?? "", "workspaceWrite");
   assertEq(sp?.get("networkAccess")?.asBool() ?? false, true);
