@@ -26,6 +26,7 @@ import { ledgerEvent, prRows, markPr, parseSyncPage, mergeSync, dueTextOf, SYNC_
 import { PrState, TreeInfo, QuestionOption, Share, ProjectRepo, repoKey } from "./store";
 import { Vault } from "./vault";
 import { secretOp, secretsDue, secretsShown } from "./secrets";
+import { withoutOutsiders } from "./outsiders";
 import { ask, answer, getQuestion, decideDue, escalate, askRelay } from "./questions";
 import { projectRows, addProject, setProject, patchProject, archiveProject, copyMemory, copyStart, removeProject, moveTo, makeCoordinator, needProject, ProjectPatch } from "./projects";
 import { planSetup, applySetup, SetupPlan } from "./setup";
@@ -990,10 +991,11 @@ export async function startHub(port: number, dataPath: string, token: string, gh
       if (ghSecret === "" && req.headers.get("cf-connecting-ip") != null) {
         return new Response("set CREW_GITHUB_SECRET to take webhooks through the tunnel\n", { status: 403 });
       }
-      const body = await req.text();
-      if (!verify(ghSecret, body, req.headers.get("x-hub-signature-256"))) {
+      const sent = await req.text();
+      if (!verify(ghSecret, sent, req.headers.get("x-hub-signature-256"))) {
         return new Response("bad signature\n", { status: 401 });
       }
+      const body = withoutOutsiders(sent);
       const event = req.headers.get("x-github-event") ?? "";
       const line = describe(event, body);
       const self = setting("CREW_GITHUB_SELF");

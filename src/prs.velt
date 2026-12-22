@@ -11,6 +11,7 @@
 // repeat across repositories, so an entry is found by both: `repo` is "" for the hub's own, whose
 // entries carry none (as before projects), else owner/name.
 
+import { isOutsider, WITHHELD } from "./outsiders";
 import { Store, PrState, PrSync, Project, CrewError, repoKey } from "./store";
 import { reposOf, repoLabel, labelled, pickRepo } from "./repos";
 import { countPr } from "./stats";
@@ -496,24 +497,24 @@ export const SYNC_QUERY = `query($owner: String!, $name: String!, $cursor: Strin
     pullRequests(states: OPEN, first: 50, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number title isDraft createdAt headRefOid author { login }
+        number title isDraft createdAt headRefOid authorAssociation author { login __typename }
         commits(last: 1) { nodes { commit { committedDate } } }
-        comments(last: 30) { nodes { author { login } body createdAt } }
-        reviews(last: 10) { nodes { author { login } body state submittedAt } }
+        comments(last: 30) { nodes { authorAssociation author { login __typename } body createdAt } }
+        reviews(last: 10) { nodes { authorAssociation author { login __typename } body state submittedAt } }
       }
     }
   }
 }`;
 
-type GAuthor = { login?: string };
+type GAuthor = { login?: string; __typename?: string };
 type GCommitInner = { committedDate?: string };
 type GCommit = { commit?: GCommitInner };
 type GCommits = { nodes?: GCommit[] };
-type GComment = { author?: GAuthor | null; body?: string; createdAt?: string };
+type GComment = { authorAssociation?: string; author?: GAuthor | null; body?: string; createdAt?: string };
 type GComments = { nodes?: GComment[] };
-type GReview = { author?: GAuthor | null; body?: string; state?: string; submittedAt?: string };
+type GReview = { authorAssociation?: string; author?: GAuthor | null; body?: string; state?: string; submittedAt?: string };
 type GReviews = { nodes?: GReview[] };
-type GPr = { number?: i64; title?: string; isDraft?: bool; createdAt?: string; headRefOid?: string; author?: GAuthor | null; commits?: GCommits; comments?: GComments; reviews?: GReviews };
+type GPr = { authorAssociation?: string; number?: i64; title?: string; isDraft?: bool; createdAt?: string; headRefOid?: string; author?: GAuthor | null; commits?: GCommits; comments?: GComments; reviews?: GReviews };
 type GPage = { hasNextPage?: bool; endCursor?: string | null };
 type GPrs = { pageInfo?: GPage; nodes?: GPr[] };
 type GRepo = { pullRequests?: GPrs };
@@ -521,6 +522,11 @@ type GData = { repository?: GRepo | null };
 type GReply = { data?: GData | null };
 
 export type SyncPage = { prs: PrState[]; next: string };
+
+// The text, unless someone outside the repository wrote it (outsiders.velt).
+function wrote(text: string | undefined, association: string | undefined, by: GAuthor | null | undefined): string {
+  return isOutsider(association, by?.__typename) ? WITHHELD : (text ?? "");
+}
 
 // One page of SYNC_QUERY's answer as ledger entries (no marks: those are the hub's own).
 export function parseSyncPage(text: string, now: i64, self: string = "", since: i64 = 0): SyncPage {
@@ -539,7 +545,7 @@ export function parseSyncPage(text: string, now: i64, self: string = "", since: 
     let verdictAt: i64 = 0;
     let verdictBy = "";
     for (const c of g.comments?.nodes ?? []) {
-      const v = verdictOf(c.body ?? "");
+      const v = verdictOf(wrote(c.body, c.authorAssociation, c.author));
       const at = ms(c.createdAt, 0);
       if (v !== "" && at >= verdictAt) {
         verdict = v;
@@ -548,18 +554,19 @@ export function parseSyncPage(text: string, now: i64, self: string = "", since: 
       }
     }
     const e: PrState = {
-      number: n, title: g.title ?? "", author: g.author?.login ?? "", draft: g.isDraft ?? false,
+      number: n, title: wrote(g.title, g.authorAssociation, g.author), author: g.author?.login ?? "", draft: g.isDraft ?? false,
       head: g.headRefOid ?? "", openedAt: opened, readyAt: 0, pushedAt: pushed,
       verdict, verdictAt, verdictBy, verdictHead: "", review: "", reviewAt: 0,
       mark: "", markBy: "", markAt: 0, updated: now,
     };
     for (const c of g.comments?.nodes ?? []) {
-      if (verdictOf(c.body ?? "") === "") {
-        heard(e, c.body ?? "", c.author?.login ?? "", ms(c.createdAt, 0), "comment", self, since);
+      const said = wrote(c.body, c.authorAssociation, c.author);
+      if (verdictOf(said) === "") {
+        heard(e, said, c.author?.login ?? "", ms(c.createdAt, 0), "comment", self, since);
       }
     }
     for (const r of g.reviews?.nodes ?? []) {
-      heard(e, r.body ?? "", r.author?.login ?? "", ms(r.submittedAt, 0), `review (${(r.state ?? "").toLowerCase().replace("_", " ")})`, self, since);
+      heard(e, wrote(r.body, r.authorAssociation, r.author), r.author?.login ?? "", ms(r.submittedAt, 0), `review (${(r.state ?? "").toLowerCase().replace("_", " ")})`, self, since);
     }
     out.push(e);
   }
