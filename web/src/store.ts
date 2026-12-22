@@ -20,12 +20,13 @@ import { MODEL_CHOICES, EFFORT_CHOICES, CODEX_EFFORT_CHOICES, codexModel, sessio
     type Preview,
     RpcError,
     type PrRow, type CoordinatorSetup, type Memory, type Question, type Todo, type CloudStart, type HubInfo , type Stats, type Projects, type ProjectRow, type PrSync,
+    vaultToken, keepVaultToken, deviceKey, keepDeviceKey, type SecretAsk, type SecretInfo, type SecretState,
     type SetupPlan, type SetupDone, type ProjectPatch, type ProjectRepo, type Layout, type RepoPlace, type RepoAt, type Follow } from './api';
 import { refsIn } from './util';
 
 // A project's own pages, and the ones every project shares.
-export type View = 'home' | 'overview' | 'sessions' | 'tasks' | 'prs' | 'messages' | 'memory' | 'settings' | 'fleet' | 'setup' | 'new';
-export const PAGES: View[] = ['overview', 'sessions', 'tasks', 'prs', 'messages', 'memory', 'settings'];
+export type View = 'home' | 'overview' | 'sessions' | 'tasks' | 'prs' | 'messages' | 'memory' | 'secrets' | 'settings' | 'fleet' | 'setup' | 'new';
+export const PAGES: View[] = ['overview', 'sessions', 'tasks', 'prs', 'messages', 'memory', 'secrets', 'settings'];
 export const VIEWS: View[] = ['home', ...PAGES, 'fleet', 'setup', 'new'];
 
 export const st = signal({
@@ -51,6 +52,7 @@ export const st = signal({
     cloudStarts: [] as CloudStart[],
     memories: [] as Memory[],
     questions: [] as Question[],
+    secretAsks: [] as SecretAsk[],
     contextLimit: 500000,
     coordinatorTodos: [] as Todo[],
     projects: [] as Projects, // none: the hub works as one
@@ -150,6 +152,7 @@ export const ui = signal({
     sessTab: 'chat' as SessTab, // the session page's tab: the chat first
     fleetTab: 'shares' as FleetTab, // the Fleet page's tab
     answering: 0, // Home: the question whose answers are open
+    secretAsk: 0, // the secret request being answered
     msgFilter: 'all' as 'all' | 'handoff' | 'outside', // Messages: which ones
     memory: '', // Memory: the one that is open (its ref, velt/crew)
     showGone: false, // Fleet > Members: the agents not seen for half an hour too
@@ -382,6 +385,10 @@ function readHash() {
         ui.project = project;
         if (project) expandProject(project, true);
         co.open = false;
+        // What was being typed for the last project must not land in this one.
+        typeIn('');
+        sec.removing = '';
+        ui.secretAsk = 0;
         mem.editing = '';
         ui.memory = '';
         ui.filter = '';
@@ -406,6 +413,7 @@ function readHash() {
 
 // What a page needs once the hub's snapshot is in: its own project, its drafts, its messages.
 function enter() {
+    if (ui.view === 'secrets') void loadSecrets();
     if (ui.project && !projectOf(ui.project)) return go('home');
     if (!ui.project && st.projects.length > 0) {
         const of = ui.view === 'sessions' && ui.session ? projectOfWho(ui.session) : ui.view === 'tasks' && ui.task ? st.tasks.find((t) => t.id === ui.task)?.project : '';
@@ -462,6 +470,8 @@ export async function refresh() {
     st.cloudStarts = s.cloudStarts ?? [];
     st.memories = s.memories ?? [];
     st.questions = s.questions ?? [];
+    st.secretAsks = s.secretAsks ?? [];
+    if (ui.view === 'secrets' || st.secretAsks.some((a) => a.status === 'open')) void loadSecrets();
     st.contextLimit = s.contextLimit ?? 500000;
     st.coordinatorTodos = s.coordinatorTodos ?? [];
     st.projects = s.projects ?? [];
@@ -874,6 +884,104 @@ export async function answerQuestion(id: number, choice: number, text = '') {
     }
     other.busy = 0;
 }
+
+// ---------- the secret store ----------
+
+export const sec = signal({
+    loaded: false,
+    setUp: false,
+    open: false, // unlocked, in this tab
+    broken: '',
+    since: 0,
+    list: [] as SecretInfo[],
+    busy: false,
+    pass: '',
+    again: '',
+    adding: '', // the row being typed in: "ask:<id>", "new", or "<project>/<name>"
+    project: '', // whose it will be: the page may change under the form
+    name: '',
+    value: '',
+    note: '',
+    removing: '',
+});
+
+/** Whether what is typed here reaches the hub encrypted, or stays on this machine. */
+export const safeLine = () => window.isSecureContext;
+
+export async function loadSecrets() {
+    const sent = vaultToken();
+    try {
+        const s = await rpc<SecretState>('secret-list', { project: '*' });
+        // Asked before an unlock and answered after it: it says nothing about now.
+        if (sent !== vaultToken()) return;
+        if (!s.open && sent) keepVaultToken('');
+        Object.assign(sec, { loaded: true, setUp: s.setUp, open: s.open, broken: s.broken, since: s.since, list: s.secrets });
+    } catch (e) {
+        // A hub from before the store: nothing to show.
+        sec.loaded = false;
+    }
+}
+
+async function secretAct(op: string, args: Record<string, unknown>): Promise<boolean> {
+    if (sec.busy) return false;
+    sec.busy = true;
+    const done = await act(op, args);
+    sec.busy = false;
+    await refresh();
+    await loadSecrets();
+    return done;
+}
+
+/** Opens the store in this tab with the passphrase, or starts it with a new one. */
+export async function openStore(isNew: boolean) {
+    if (sec.busy) return;
+    if (isNew && sec.pass !== sec.again) {
+        st.error = 'The two passphrases differ.';
+        return;
+    }
+    sec.busy = true;
+    try {
+        const r = await rpc<{ token: string; device: string }>(isNew ? 'secret-setup' : 'secret-unlock', { secret: sec.pass, grant: deviceKey() });
+        keepVaultToken(r.token);
+        keepDeviceKey(r.device);
+        st.error = '';
+        sec.pass = '';
+        sec.again = '';
+    } catch (e) {
+        st.error = (e as Error).message;
+    }
+    sec.busy = false;
+    await loadSecrets();
+}
+
+export async function lockStore() {
+    await secretAct('secret-lock', {});
+    keepVaultToken('');
+    sec.open = false;
+}
+
+export function typeIn(what: string, project = '', name = '', note = '') {
+    // One form at a time: they share what is typed.
+    if (!what.startsWith('ask:')) ui.secretAsk = 0;
+    sec.adding = what;
+    sec.project = project;
+    sec.name = name;
+    sec.value = '';
+    sec.note = note;
+}
+
+export async function putSecret() {
+    // What a copied line brings along isn't part of the key; a key of several lines stays as it is.
+    const one = sec.value.trim();
+    const value = one.includes('\n') ? sec.value : one;
+    if (await secretAct('secret-put', { project: sec.project, name: sec.name.trim(), secret: value, text: sec.note })) typeIn('');
+}
+
+export async function removeSecret(project: string, name: string) {
+    if (await secretAct('secret-remove', { project, name })) sec.removing = '';
+}
+
+export const decideSecret = (id: number, mode: 'once' | 'session' | 'no') => secretAct('secret-decide', { id, mode });
 
 // ---------- memories ----------
 

@@ -330,6 +330,24 @@ export type Question = {
     share?: { project: string; runner: string }; // may it start one session more there?
 };
 
+// What an agent asked the secret store for: a value to type in, or to use one in a command.
+export type SecretAsk = {
+    id: number;
+    kind: 'value' | 'use';
+    from: string;
+    project: string;
+    names: string[];
+    why: string;
+    command: string;
+    where: string;
+    at: number;
+    status: 'open' | 'given' | 'allowed' | 'denied' | 'gone';
+    endedAt: number;
+    how: '' | 'once' | 'session' | 'again';
+};
+export type SecretInfo = { project: string; name: string; note: string; at: number; usedAt: number; usedBy: string; uses: number };
+export type SecretState = { setUp: boolean; open: boolean; broken: string; since: number; secrets: SecretInfo[] };
+
 // A memory the hub keeps: "coordinator" goes to every coordinator, "crew" to every session, of its
 // project ('' = shared by all).
 export type Memory = { name: string; text: string; updated: number; by: string; project?: string };
@@ -365,6 +383,7 @@ export type Snapshot = {
     coordinatorTodos?: Todo[];
     projects?: { row: ProjectRow; todos: Todo[] }[];
     questions?: Question[];
+    secretAsks?: SecretAsk[];
     prsSyncedAt?: number;
     prsSyncNote?: string;
     prSyncs?: PrSync[];
@@ -430,10 +449,20 @@ export class RpcError extends Error {
     }
 }
 
+// What the hub gave this tab for the secret store's passphrase: gone with the tab, and after 12 hours.
+const VAULT = 'crew.vault';
+export const vaultToken = () => sessionStorage.getItem(VAULT) ?? '';
+export const keepVaultToken = (t: string) => (t ? sessionStorage.setItem(VAULT, t) : sessionStorage.removeItem(VAULT));
+
+// What tells this browser from an agent that guesses at the passphrase.
+const DEVICE = 'crew.device';
+export const deviceKey = () => localStorage.getItem(DEVICE) ?? '';
+export const keepDeviceKey = (k: string) => localStorage.setItem(DEVICE, k);
+
 export async function rpc<T>(op: string, args: Record<string, unknown> = {}): Promise<T> {
     const res = await fetch('/rpc', {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-crew-token': token() },
+        headers: { 'content-type': 'application/json', 'x-crew-token': token(), ...(op.startsWith('secret-') && vaultToken() ? { 'x-crew-vault': vaultToken() } : {}) },
         body: JSON.stringify({ op, as: OPERATOR, ...args }),
     });
     const text = await res.text();

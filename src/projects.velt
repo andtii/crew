@@ -208,6 +208,10 @@ function adopt(st: Store, id: string, now: i64): Moved {
   for (const q of st.s.questions ?? []) {
     q.project = id.clone();
   }
+  st.s.secretHome = id.clone();
+  for (const a of st.s.secretAsks ?? []) {
+    a.project = id.clone();
+  }
   for (const m of st.s.memories ?? []) {
     if (m.name !== "owner") {
       m.project = id.clone();

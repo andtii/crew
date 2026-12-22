@@ -24,6 +24,8 @@ import { repoInfo, wantedOn, foundOn, pickRepo, askClone, cloned } from "./repos
 import { FoundRepo } from "./checkouts";
 import { ledgerEvent, prRows, markPr, parseSyncPage, mergeSync, dueTextOf, SYNC_QUERY, followed, followOf, isExtra, toldLine, ledgersOf, ledgerFor, ledgerLabel, prRowsOf, ledgerRepo, ledgerProject, syncOf, saveSync, wantSync, dropUnfollowed } from "./prs";
 import { PrState, TreeInfo, QuestionOption, Share, ProjectRepo, repoKey } from "./store";
+import { Vault } from "./vault";
+import { secretOp, secretsDue, secretsShown } from "./secrets";
 import { ask, answer, getQuestion, decideDue, escalate, askRelay } from "./questions";
 import { projectRows, addProject, setProject, patchProject, archiveProject, copyMemory, copyStart, removeProject, moveTo, makeCoordinator, needProject, ProjectPatch } from "./projects";
 import { planSetup, applySetup, SetupPlan } from "./setup";
@@ -126,6 +128,12 @@ export type Rpc = {
   hours?: i64;
   key?: string;
   previews?: string[]; // runner-join: those it holds
+  // the secret store (secrets.velt)
+  name?: string;
+  names?: string[];
+  secret?: string; // secret-setup, secret-unlock: the passphrase; secret-put: the value
+  pub?: string;
+  grant?: string;
 };
 
 type Reply = { status: number; body: string };
@@ -349,6 +357,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
         memories: st.s.memories ?? [],
         contextLimit: st.contextLimit,
         questions: (st.s.questions ?? []).filter((q) => q.status === "open" || now - q.answeredAt < 86400000),
+        secretAsks: secretsShown(st, now),
         repoAt: st.s.repoAt ?? [],
         prs: prRows(st, false),
         prsSyncedAt: st.s.prsSyncedAt ?? 0,
@@ -876,6 +885,13 @@ export type TunnelOptions = { mode: string; publicUrl: string };
 // directory of crew-<os>-<uname -m> files), and the /crew command text.
 export type ServeOptions = { self: string; dist: string; commandFile: string };
 
+// Whether what was typed came encrypted, or never left this machine: the tunnel's https, a proxy
+// that says so, or a browser on the hub's own machine.
+function overSafeLine(req: Request): bool {
+  const host = req.headers.get("host") ?? "";
+  return (req.headers.get("cf-visitor") ?? "").includes("https") || req.headers.get("x-forwarded-proto") === "https" || /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(host);
+}
+
 // The hub's address as a client should use it: the tunnel's, else what the request came to.
 function publicBase(store: shared<Mutex<Store>>, req: Request): string {
   const pub: string = store.with((s) => fresh(s.publicUrl));
@@ -942,6 +958,8 @@ export async function startHub(port: number, dataPath: string, token: string, gh
   const trial = setting("CREW_TRIAL") === "1";
   const ctx: HubCtx = { dataPath, port: port as i64, log: logPath, self: files.self, dist: files.dist };
   const store = shared(new Mutex<Store>(initial));
+  // A trial run works on a copy of the state: it leaves the real secrets alone.
+  const vault = shared(new Mutex<Vault>(new Vault(trial ? "" : `${dirname(dataPath)}/secrets.json`)));
   // Bodies up to 24 MB: a message with pasted images (each at most 5 MB as base64).
   const server = await serve({ port, host: "0.0.0.0", maxBodySize: 25165824 }, async (req: Request): Promise<Response> => {
     const path = new URL(req.url).pathname;
@@ -1035,6 +1053,16 @@ export async function startHub(port: number, dataPath: string, token: string, gh
       r = JSON.parse<Rpc>(await req.text());
     } catch (e) {
       return new Response(JSON.stringify({ error: `bad request: ${e.message}` }), { status: 400 });
+    }
+    if (r.op.startsWith("secret-")) {
+      const said = await secretOp(store.clone(), vault.clone(), r, req.headers.get("x-crew-vault") ?? "", overSafeLine(req));
+      return jsonResponse(said.body, said.status as number);
+    }
+    if (r.op === "project-remove") {
+      const said = await secretOp(store.clone(), vault.clone(), r, "", true);
+      if (said.status !== 200) {
+        return jsonResponse(said.body, said.status as number);
+      }
     }
     if (r.op === "update-check") {
       // ~/.crew/env and the release `crew dist pull` put in the dist folder, read again: both
@@ -1208,6 +1236,7 @@ export async function startHub(port: number, dataPath: string, token: string, gh
   }
   spawn(goFirstHub(logPath));
   spawn(watchdog(store.clone(), logPath));
+  spawn(secretsDue(store.clone(), vault.clone()));
   spawn(prLoop(store.clone(), logPath));
   if (tunnel.mode !== "") {
     spawn(runTunnel(tunnel.mode, server.port, tunnel.publicUrl, store.clone(), logPath));

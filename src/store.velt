@@ -470,6 +470,9 @@ export type State = {
   placed?: Placed[];
   questions?: Question[];
   nextQuestion?: i64;
+  secretAsks?: SecretAsk[]; // what agents asked the secret store for (secrets.velt); never a value
+  nextSecretAsk?: i64;
+  secretHome?: string; // the first project: what the secret store had before it is its
   todoDone?: TodoDone[]; // loose ends an agent said it handled (todos.velt)
   reminded?: Reminded[]; // the last REMIND per agent
 
@@ -494,6 +497,24 @@ export type State = {
   releasesNote?: string; // why the last read failed ("" = fine)
   releasesRepo?: string; // the repository they were read from (CREW_RELEASE_REPO)
   releasesWanted?: bool; // crew update check / the dashboard asked for a read now
+};
+
+// What an agent asked the secret store for: kind "value" (a person types one in) or "use" (a
+// person lets a command have it). status: open | given | allowed | denied | gone.
+export type SecretAsk = {
+  id: i64;
+  kind: string;
+  from: string;
+  project: string;
+  names: string[];
+  why: string;
+  command: string; // use: what it says it will run
+  where: string; // use: the machine and folder it says it runs in
+  pub: string; // use: the public key the values are sealed to
+  at: i64;
+  status: string;
+  endedAt: i64;
+  how: string; // allowed: "once", "session" (and later uses), "again" (by such a permission)
 };
 
 // phase: "" | downloading | checking | testing | restarting | done | failed | rolled-back

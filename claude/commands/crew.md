@@ -70,6 +70,13 @@ question it opens. Shares, settings and projects are the user's to change.
 - `crew note n "<progress or question>"` at milestones and whenever you're blocked; the poster
   sees it as `NOTE T-n`. Answers come back as `NOTE T-n` on your watch, and so does GitHub:
   `NOTE T-n from github: changes asked on #12` means go back to work on it.
+- Need a key, token or password? Never ask for it in the chat, a message or `crew ask`, and don't
+  look for one on the machine: `crew secret ask NAME "<what for, and which rights it needs>"` lets
+  the operator type it in on the dashboard, and a message tells you when it is there. Then
+  `crew secret run NAME [--stdin] -- <command>` runs one command with it in `$NAME` (or on its input)
+  once the operator allows it; crew takes the value out of the output. Exit code 75: not allowed yet,
+  so carry on with something else and run exactly the same command again when a message says it is.
+  77: they said no. Don't print a secret, write it to a file or send it anywhere they didn't agree to.
 - Started a web server the operator should look at? `crew preview <port>` opens it to them wherever
   they are (they open it from the dashboard); keep the server running while they look, and
   `crew preview close <id>` when they're done.

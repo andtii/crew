@@ -110,6 +110,17 @@ export function conditions(st: Store, now: i64): Cond[] {
       });
     }
   }
+  // A secret somebody waits for: typed in, or allowed. The command stays on the dashboard.
+  for (const a of st.s.secretAsks ?? []) {
+    if (a.status === "open") {
+      const what = a.names.join(", ");
+      out.push({
+        key: `secret:s${a.id}`, severity: "warning", sustain: false,
+        title: a.kind === "value" ? `${a.from} needs the secret ${what}` : `${a.from} wants to use the secret ${what}`,
+        text: a.kind === "value" ? "Type it in on the dashboard: it is kept encrypted and the agent doesn't see it." : "Allow or deny it on the dashboard.",
+      });
+    }
+  }
   for (const r of st.runners) {
     const mine = st.sessions.filter((s) => s.runner === r.name && !ended(s));
     const away = now - r.lastSeen;

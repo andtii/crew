@@ -2,7 +2,7 @@
 // much of each machine it uses.
 
 import { computed } from 'sigx';
-import { ended, OPERATOR, type Agent, type Alert, type CloudStart, type CrewEvent, type Memory, type PrRow, type Question, type Runner, type Session } from './api';
+import { type SecretAsk, ended, OPERATOR, type Agent, type Alert, type CloudStart, type CrewEvent, type Memory, type PrRow, type Question, type Runner, type Session } from './api';
 import { st, now, projectOf, openProjects, prsOf, coordinatorOf, unackedAlerts, repoOf, repoLabel, liveRunners } from './store';
 import { about, liveness, usagePct } from './util';
 
@@ -232,6 +232,7 @@ export const chars = (n: number) => n.toLocaleString('en-US');
 export type Need =
     | { key: string; kind: 'question'; tile: Tile; project: string; tone: Tone; label: string; at: number; q: Question }
     | { key: string; kind: 'agent'; tile: Tile; project: string; tone: Tone; label: string; at: number; a: Agent; dir: string }
+    | { key: string; kind: 'secret'; tile: Tile; project: string; tone: Tone; label: string; at: number; s: SecretAsk }
     | { key: string; kind: 'alert'; tile: Tile; project: string | null; tone: Tone; label: string; at: number; alert: Alert };
 
 const SEV: Record<string, { label: string; tone: Tone }> = { critical: { label: 'Critical', tone: 'bad' }, warning: { label: 'Warning', tone: 'warn' }, info: { label: 'Info', tone: 'info' } };
@@ -261,6 +262,9 @@ export const needs = computed<Need[]>(() => {
     for (const q of st.questions.filter((x) => x.status === 'open' && !x.to).sort((a, b) => a.at - b.at)) {
         out.push({ key: `q${q.id}`, kind: 'question', tile: of(q.project), project: q.project ?? '', tone: 'info', label: 'Your call', at: q.at, q });
     }
+    for (const s of st.secretAsks.filter((x) => x.status === 'open').sort((a, b) => a.at - b.at)) {
+        out.push({ key: `s${s.id}`, kind: 'secret', tile: of(s.project), project: s.project, tone: 'info', label: s.kind === 'use' ? 'Allow it?' : 'Type it in', at: s.at, s });
+    }
     for (const a of loose.value) {
         out.push({ key: `a${a.name}`, kind: 'agent', tile: NO_PROJECT, project: '', tone: 'warn', label: 'Place it', at: a.lastSeen, a, dir: st.sessions.find((s) => s.agent === a.name)?.dir ?? a.dir });
     }
@@ -268,6 +272,7 @@ export const needs = computed<Need[]>(() => {
     for (const x of unackedAlerts.value) {
         // A question that waits long raises an alert of its own: it is in the list already.
         if (x.key.startsWith('question:') && asked.has(x.key.slice(9))) continue;
+        if (x.key.startsWith('secret:') && asked.has(x.key.slice(7))) continue;
         const s = SEV[x.severity] ?? SEV.info;
         const p = alertProject(x);
         out.push({ key: `x${x.id}`, kind: 'alert', tile: of(p), project: p, tone: s.tone, label: s.label, at: x.firstAt, alert: x });
