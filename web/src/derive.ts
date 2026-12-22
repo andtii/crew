@@ -73,7 +73,7 @@ export const joinedOf = (project: string): Agent[] => cloudsOf(project).flatMap(
 /** Sessions in a terminal of someone's own: on the crew, not started by it. */
 export function ownOf(project: string): Agent[] {
     const crew = new Set([...st.sessions.map((s) => s.agent), ...st.cloudStarts.map((c) => c.agent)]);
-    return st.agents.filter((a) => a.name !== OPERATOR && !isCloud(a) && !crew.has(a.name) && (a.project ?? '') === project && liveness(a, now.value) !== 'gone');
+    return st.agents.filter((a) => a.name !== OPERATOR && !!a.host && !isCloud(a) && !crew.has(a.name) && (a.project ?? '') === project && liveness(a, now.value) !== 'gone');
 }
 
 export function peopleOf(project: string): Person[] {
@@ -240,10 +240,12 @@ export function alertProject(a: Alert): string | null {
     return null;
 }
 
-/** Sessions the hub couldn't place: no messages and no memories reach them. */
+/** Sessions the hub couldn't place: no messages and no memories reach them. Only those still there: one
+ *  that is gone needs no project, and asks again when it is back. One with no machine never joined: a
+ *  session that left, whose last request came after. */
 export const loose = computed<Agent[]>(() => {
     if (st.projects.length === 0) return [];
-    return st.agents.filter((a) => a.name !== OPERATOR && !a.project && now.value - a.lastSeen < 3 * 86400000 && !st.sessions.some((s) => s.agent === a.name && ended(s)));
+    return st.agents.filter((a) => a.name !== OPERATOR && !a.project && !!a.host && now.value - a.lastSeen < 1800000 && !st.sessions.some((s) => s.agent === a.name && ended(s)));
 });
 
 export const needs = computed<Need[]>(() => {

@@ -33,7 +33,12 @@ export function test_tidy_keeps_what_is_live() {
   const t3 = st.post("lead", "still open", "", "agent-old-but-needed", null, [], 0);
   // Agents: gone for days, recent, gone but named in an open task.
   st.touch("agent-gone", 0);
-  st.touch("agent-recent", 19 * DAY);
+  st.join("agent-recent", "h", "darwin", [], "/x", 19 * DAY);
+  // Left, and a late request put its name back: gone after an hour, not after days.
+  st.join("agent-left", "h", "darwin", [], "/x", 19 * DAY);
+  st.leave("agent-left", 19 * DAY);
+  st.touch("agent-left", 19 * DAY);
+  st.touch("agent-left-just-now", 20 * DAY - 60000);
   const t = tidy(st, 20 * DAY, 14);
   assertEq(st.sessions.map((s) => s.id).join(","), `${recent.id},${live.id}`);
   assertEq(st.sessions[0].lines.length, 100);
@@ -42,6 +47,8 @@ export function test_tidy_keeps_what_is_live() {
   const names = st.s.agents.map((a) => a.name);
   assert(!names.includes("agent-gone"));
   assert(names.includes("agent-recent"));
+  assert(!names.includes("agent-left"));
+  assert(names.includes("agent-left-just-now"));
   assert(names.includes("agent-old-but-needed"));
   assertEq(`${t.sessions}/${t.tasks}`, "1/2"); // the old one's own task went with it
 }

@@ -182,7 +182,7 @@ function scopeOf(st: Store, r: Rpc): string {
 function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Reply {
   const me = r.as ?? "";
   // A runner is not an agent: its requests don't put it on the crew.
-  const byRunner = r.op.startsWith("runner-") || r.op === "session-out" || r.op === "profile-usage" || r.op === "login-report" || r.op === "preview-report";
+  const byRunner = r.op.startsWith("runner-") || r.op === "session-out" || r.op === "profile-usage" || r.op === "login-report" || r.op === "preview-report" || r.op === "cloud-report";
   if (me !== "" && me !== OPERATOR && r.op !== "leave" && !byRunner) {
     const closed = st.closedCloud(me, r.op === "join" ? r.link ?? "" : "");
     if (closed == null) {
