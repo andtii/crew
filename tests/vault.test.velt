@@ -125,6 +125,26 @@ export function test_a_file_it_cannot_read_is_never_replaced() {
   assertEq(readFileSync(path), "{ not json");
 }
 
+// A write the machine lost: the copy before it is used, and the damaged one is kept aside.
+export function test_a_damaged_file_falls_back_to_the_one_before() {
+  const path = place("prev");
+  const wrap = stretch("correct horse battery", utf8Encode("s"), 2);
+  const v = new Vault(path);
+  v.setUp("cw==", 2, wrap, 0);
+  v.put("acme", "A_KEY", "value-a", "", 0);
+  v.put("acme", "B_KEY", "value-b", "", 0);
+  writeFileSync(path, "");
+  const w = new Vault(path);
+  assertEq(w.broken, "");
+  assertEq(w.list("acme").map((s) => s.name).join(" "), "A_KEY");
+  w.unlock(wrap, 0);
+  w.put("acme", "C_KEY", "value-c", "", 0);
+  assertEq(new Vault(path).list("acme").map((s) => s.name).join(" "), "A_KEY C_KEY");
+  assertEq(new Vault(`${path}.prev`).list("acme").length, 1);
+  w.remove("acme", "A_KEY");
+  assert(!readFileSync(`${path}.prev`).includes("A_KEY"));
+}
+
 export function test_names() {
   assertEq(secretName(" GITHUB_TOKEN "), "GITHUB_TOKEN");
   let bad = 0;

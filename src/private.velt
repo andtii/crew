@@ -1,0 +1,21 @@
+// Files only this user may read. Windows has no such mode: there it is the folder that decides
+// (the user's own), and what is kept in such a file for long is encrypted.
+
+import { existsSync, removeSync, writeFileSync } from "velt/fs";
+import { platform } from "velt/os";
+import { execSync } from "velt/process/child";
+
+/** Writes `text` to a new file at `path`, closed to others before anything is in it. */
+export function writePrivate(path: string, text: string) {
+  if (existsSync(path)) {
+    removeSync(path);
+  }
+  writeFileSync(path, "");
+  if (platform() !== "win32") {
+    const r = execSync("chmod", ["600", path]);
+    if (!r.ok) {
+      throw new Error(`can't close ${path} to others: ${r.stderr.trim()}`);
+    }
+  }
+  writeFileSync(path, text);
+}

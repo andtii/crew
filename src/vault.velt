@@ -12,7 +12,8 @@
 
 import { AesGcm, hkdfSha256, hmacSha256, randomBytes, sha256Hex, timingSafeEqual, x25519, x25519PublicKey } from "velt/crypto";
 import { base64Decode, base64Encode, hexEncode, utf8Decode, utf8DecodeLossy, utf8Encode } from "velt/encoding";
-import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, removeSync, writeSync } from "velt/fs";
+import { existsSync, readFileSync, renameSync } from "velt/fs";
+import { writePrivate } from "./private";
 import { CrewError } from "./store";
 
 /** Something sealed to a public key: the sender's one-time public key, and nonce + ciphertext. */
@@ -158,17 +159,31 @@ export class Vault {
 
   constructor(path: string) {
     this.path = path;
-    if (path !== "" && existsSync(path)) {
+    if (path === "") {
+      return;
+    }
+    const prev = `${path}.prev`;
+    let why = "";
+    for (const p of [path, prev]) {
+      if (!existsSync(p)) {
+        continue;
+      }
       try {
-        const f = JSON.parse<VaultFile>(readFileSync(path));
+        const f = JSON.parse<VaultFile>(readFileSync(p));
         if (f.version !== 1) {
           throw new CrewError(500, `version ${f.version} is newer than this crew`);
         }
+        // Kept for a look: the next save would put it in the place of the good copy.
+        if (p === prev && existsSync(path)) {
+          renameSync(path, `${path}.unreadable-${Date.now()}`);
+        }
         this.file = f;
+        return;
       } catch (e) {
-        this.broken = own(`the secret store ${path} can't be read: ${e.message}`);
+        why = why === "" ? `the secret store ${p} can't be read: ${e.message}` : why;
       }
     }
+    this.broken = own(why);
   }
 
   isSetUp(): bool {
@@ -186,22 +201,17 @@ export class Vault {
     return f;
   }
 
-  // Written whole to a file only this user can read, then put in place.
+  // Written whole beside it and read back before it takes its place; the one before it stays as
+  // .prev, for a write the machine lost (a crash, a bad disk).
   private save(f: VaultFile) {
     const tmp = `${this.path}.new`;
-    if (existsSync(tmp)) {
-      removeSync(tmp);
+    const text = JSON.stringify(f);
+    writePrivate(tmp, text);
+    if (readFileSync(tmp) !== text) {
+      throw new CrewError(500, "it did not read back as written");
     }
-    const fd = openSync(tmp, "wx", 0o600);
-    try {
-      const bytes = utf8Encode(JSON.stringify(f));
-      let at = 0;
-      while (at < bytes.length) {
-        at += writeSync(fd, bytes, at);
-      }
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
+    if (existsSync(this.path)) {
+      renameSync(this.path, `${this.path}.prev`);
     }
     renameSync(tmp, this.path);
   }
@@ -324,6 +334,8 @@ export class Vault {
       throw new CrewError(404, `no secret ${name} here`);
     }
     this.replace(f, f.secrets.filter((s) => s.project !== project || s.name !== name));
+    // Once more: gone from the copy before it as well.
+    this.replace(f, f.secrets);
     // A permission that covered it ends: a new value under the same name is asked for again.
     this.grants = this.grants.filter((g) => g.project !== project || !g.names.includes(name));
   }

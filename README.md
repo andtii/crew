@@ -913,10 +913,10 @@ crew secret run API_KEY -- sh -c 'curl -H "Authorization: Bearer $API_KEY" https
 **The passphrase.** The first time, you choose one. It protects every secret, and it is what tells
 you from an agent: every agent has the crew token, so that alone allows nothing here. The store is
 unlocked in that browser tab for 12 hours, and locked again when the hub restarts. Nobody can bring
-a lost passphrase back: delete `secrets.json` beside the hub's data and type the secrets in again.
+a lost passphrase back: delete `secrets.json` and `secrets.json.prev` beside the hub's data and type the secrets in again.
 
 **Where they are.** `secrets.json` beside the hub's data (`--data`), encrypted (X25519, AES-256-GCM,
-the key wrapped with the passphrase through PBKDF2). They are never in the hub's state, its backups,
+the key wrapped with the passphrase through PBKDF2), with the copy before it as `secrets.json.prev`. They are never in the hub's state, its backups,
 the log or crew's messages, so a backup of the state doesn't bring them back: keep the originals.
 A value goes to the machine that uses it encrypted to a key made for that one use. You can type
 secrets in and allow them only over https (the tunnel) or on the hub's own machine.
