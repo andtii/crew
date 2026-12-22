@@ -1,6 +1,6 @@
 // A project's own settings. Where it says nothing, the crew's setting counts.
 
-import { FOLLOW, RepoRows, Places, Arranged } from './repos';
+import { FOLLOW, RepoRows, Places, Arranged, FromOwner, Worktrees } from './repos';
 import { MODES, modelLabel, MODEL_CHOICES } from '../api';
 import { st, ui, now, set, saveSettings, archiveProject, projectOf, openProjects, openSettings } from '../store';
 import { tileOf, accounts, fits, isUp, machineOf } from '../derive';
@@ -81,12 +81,15 @@ export function Settings() {
                         <span class="chip">Main</span>
                     </div>
                     {RepoRows(set.repos, (l) => (set.repos = l), makeMain)}
+                    {FromOwner()}
                 </div>,
             )}
 
             {Places([set.repo, ...set.repos.map((r) => r.repo)])}
 
             {Arranged(p.id)}
+
+            {Worktrees(p.id)}
 
             {Card(
                 { title: 'Folders', id: 'set-dirs', right: <span class="sm muted">A session started in one of these belongs to {name}.</span> },

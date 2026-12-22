@@ -23,8 +23,8 @@ import { readSeq, writeSeq } from "./client";
 import { checkoutRepo } from "./cloud";
 import { VERSION } from "./version";
 import { findCheckouts, nativePath, placeOf } from "./checkouts";
-import { prepareWork, mainCheckout, treeText } from "./worktrees";
-import { RepoWork, TreeInfo } from "./store";
+import { prepareWork, mainCheckout, treeText, checkTree, removeWorktree } from "./worktrees";
+import { RepoWork, TreeInfo, TreeJob, TreeSeen } from "./store";
 import { RepoWants } from "./repos";
 import { remember, forget, endLeftovers } from "./leftovers";
 import { exit } from "velt/process";
@@ -502,6 +502,41 @@ async function cloneRepo(o: RunnerOptions, w: RepoWork, m: Making): Promise<void
   for (let i = 0; i < 5; i++) {
     try {
       await call({ op: "runner-cloned", as: o.name, repo: w.repo, dir, error });
+      return;
+    } catch (e) {
+      await delay(3000);
+    }
+  }
+}
+
+// Looks at a worktree crew made, or removes it (cleanup.velt), and tells the hub.
+async function tidyTree(o: RunnerOptions, j: TreeJob, remove: bool, m: Making): Promise<void> {
+  const roots = o.roots.map((r) => placeOf(r, [], o.home));
+  let seen: TreeSeen | undefined = undefined;
+  let error = "";
+  await takeRepo(m, j.repo);
+  try {
+    if (remove) {
+      await removeWorktree(j, roots);
+    } else {
+      seen = await checkTree(j, roots);
+    }
+  } catch (e) {
+    error = e.message;
+  }
+  made(m, `repo:${j.repo}`);
+  if (remove) {
+    tell(o.log, `crew runner ${o.name}: ${error !== "" ? `${j.dir} stays: ${error}` : `removed the worktree ${j.dir}`}`);
+  } else if (seen == null) {
+    seen = { gone: false, head: "", own: -1, why: `${error}`, ignored: [] };
+  }
+  for (let i = 0; i < 5; i++) {
+    try {
+      if (seen != null) {
+        await call({ op: "runner-tree", as: o.name, id: j.id, seen });
+      } else {
+        await call({ op: "runner-tree", as: o.name, id: j.id, error });
+      }
       return;
     } catch (e) {
       await delay(3000);
@@ -1473,6 +1508,13 @@ async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now:
     }
     return;
   }
+  if (c.kind === "tree-check" || c.kind === "tree-remove") {
+    const j = c.job;
+    if (j != null) {
+      spawn(tidyTree(o, j.clone(), c.kind === "tree-remove", m));
+    }
+    return;
+  }
   if (c.kind === "start" && c.work != null) {
     const w = c.work.clone();
     const held: bool = making(m, c.session) || procs.with((x) => x.has(c.session));
@@ -1603,7 +1645,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
             live.push(id);
           }
         }
-        await call({ op: "runner-join", as: o.name, host: hostname(), os: platform(), roots: o.roots, bypass: o.bypass, ids: live, profileInfo: now.info, version: VERSION, build: versionDirOf(o.self), supervised: supervised("runner"), previews: heldIds(previews), trees: true });
+        await call({ op: "runner-join", as: o.name, host: hostname(), os: platform(), roots: o.roots, bypass: o.bypass, ids: live, profileInfo: now.info, version: VERSION, build: versionDirOf(o.self), supervised: supervised("runner"), previews: heldIds(previews), trees: true, tidies: true });
         joined = true;
         offered = key;
         tell(o.log, `crew runner ${o.name}: on the hub at ${hub}`);

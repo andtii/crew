@@ -1,10 +1,11 @@
 // The other repositories of a project, as rows to edit: on its settings page and for a new one.
 
 import { signal } from 'sigx';
-import type { Follow, ProjectRepo, Runner } from '../api';
+import type { Follow, OwnerRepo, ProjectRepo, Runner } from '../api';
+import { rpc } from '../api';
 import { st, set, act, refresh, shortRepo, sameRepo } from '../store';
 import { isUp } from '../derive';
-import { Icon, Card } from '../ui';
+import { Icon, Card, Chip } from '../ui';
 
 export const FOLLOW: [Follow, string][] = [
     ['on', 'Remind the coordinator'],
@@ -129,6 +130,107 @@ export function Arranged(id: string) {
                     A session started in a repository gets a worktree of its own, like <span class="mono">{show(set.layout.tree || usual.tree)}</span> on branch <span class="mono">{show(set.layout.branch || usual.branch)}</span>. Paths are relative to the project’s folder on each machine, with / on every system. What is there already stays where it is.
                 </span>
             </div>
+        </div>,
+    );
+}
+
+const own = signal({ open: false, name: '', busy: false, error: '', from: '', list: [] as OwnerRepo[], ticked: [] as string[], follow: 'quiet' as Follow });
+
+async function listOwner() {
+    own.busy = true;
+    own.error = '';
+    try {
+        const list = (await rpc('owner-repos', { name: own.name.trim() })) as OwnerRepo[];
+        own.list = list;
+        own.from = own.name.trim();
+        own.ticked = list.filter((r) => !r.fork && !r.archived && free(r)).map((r) => r.repo);
+        if (list.length === 0) own.error = 'It has no repository this hub’s GitHub login can see.';
+    } catch (e) {
+        own.list = [];
+        own.error = (e as Error).message;
+    }
+    own.busy = false;
+}
+
+const free = (r: OwnerRepo) => !r.project && !sameRepo(r.repo, set.repo) && !set.repos.some((x) => sameRepo(x.repo, r.repo));
+
+/** Adds every repository of an organisation, or the ones ticked, to the rows above. */
+export function FromOwner() {
+    if (!own.open) {
+        return (
+            <div class="line wrap">
+                <span class="sm muted grow">Or pick from everything an organisation or user has on GitHub.</span>
+                <button class="btn" type="button" onClick={() => own.$set({ ...own, open: true, name: own.name || set.repo.split('/')[0] || '', list: [], error: '' })}>{Icon('plus', 16)} Add an organisation</button>
+            </div>
+        );
+    }
+    const picked = own.list.filter((r) => free(r) && own.ticked.includes(r.repo));
+    const add = () => {
+        const rows = picked.map((r) => ({ repo: r.repo, follow: own.follow }));
+        if (!set.repo.trim() && rows.length > 0) {
+            set.repo = rows.shift()!.repo;
+        }
+        set.repos = [...set.repos, ...rows];
+        own.open = false;
+    };
+    return (
+        <div class="owner-pick">
+            <div class="line wrap repo-row">
+                <label class="grow">
+                    <span class="sr-only">Organisation or user on GitHub</span>
+                    <input class="full mono" placeholder="organisation or user" value={own.name} onInput={(e: Event) => (own.name = (e.target as HTMLInputElement).value)} onKeyDown={(e: KeyboardEvent) => { if (e.key === 'Enter') { e.preventDefault(); void listOwner(); } }} />
+                </label>
+                <button class="btn" type="button" disabled={own.busy || !own.name.trim()} onClick={listOwner}>{own.busy ? 'Asking GitHub…' : 'List'}</button>
+                <button class="btn" type="button" onClick={() => (own.open = false)}>Cancel</button>
+            </div>
+            {own.error && <div class="line"><span class="sm warn">{own.error}</span></div>}
+            {own.list.length > 0 && (
+                <div class="owner-list" role="group" aria-label={`Repositories of ${own.from}`}>
+                    {own.list.map((r) => (
+                        <label key={r.repo} class="line owner-row">
+                            <input type="checkbox" disabled={!free(r)} checked={free(r) && own.ticked.includes(r.repo)} onChange={(e: Event) => (own.ticked = (e.target as HTMLInputElement).checked ? [...own.ticked, r.repo] : own.ticked.filter((x) => x !== r.repo))} />
+                            <span class="grow ellipsis">
+                                <span class="mono sm strong">{shortRepo(r.repo)}</span> <span class="sm muted">{r.description}</span>
+                            </span>
+                            {r.private && Chip('off', 'Private')}
+                            {r.fork && Chip('off', 'Fork')}
+                            {r.archived && Chip('off', 'Archived')}
+                            {!free(r) && <span class="xs dim">{r.project && r.project !== set.id ? `In ${r.project}` : 'Here already'}</span>}
+                        </label>
+                    ))}
+                </div>
+            )}
+            {own.list.length > 0 && (
+                <div class="line wrap repo-row">
+                    <button class="btn" type="button" onClick={() => (own.ticked = picked.length > 0 ? [] : own.list.filter(free).map((r) => r.repo))}>{picked.length > 0 ? 'Tick none' : 'Tick all'}</button>
+                    <span class="sm muted grow">Saved with the rest of the page.</span>
+                    <select aria-label="Follow their pull requests" value={own.follow} onChange={(e: Event) => (own.follow = (e.target as HTMLSelectElement).value as Follow)}>
+                        {FOLLOW.map(([v, text]) => <option key={v} value={v} selected={v === own.follow}>{text}</option>)}
+                    </select>
+                    <button class="btn primary" type="button" disabled={picked.length === 0} onClick={add}>Add {picked.length}</button>
+                </div>
+            )}
+        </div>
+    );
+}
+
+/** The worktrees crew made for this project's sessions, and which of them can go. */
+export function Worktrees(id: string) {
+    const list = st.trees.filter((t) => t.project === id);
+    if (list.length === 0) return null;
+    return Card(
+        { title: 'Worktrees of sessions', id: 'set-trees', right: <button class="btn sm" type="button" onClick={() => act('trees-look', { project: id }).then(() => refresh())}>Look again</button> },
+        <div>
+            {list.map((t) => (
+                <div key={t.id} class="line wrap">
+                    <span class="grow set-share">
+                        <span class="mono sm strong block tree-dir">{t.dir}</span>
+                        <span class="xs dim">{t.runner} · {t.session}{t.pr > 0 ? ` · ${shortRepo(t.repo)}#${t.pr} merged` : ''} · {t.state}</span>
+                    </span>
+                    {t.ready && <button class="btn sm" type="button" onClick={() => confirm(`Remove ${t.dir} on ${t.runner}? Its machine checks once more that everything in it is committed.`) && act('tree-remove', { id: t.id }).then(() => refresh())}>Remove</button>}
+                </div>
+            ))}
+            <div class="line"><span class="sm muted">Once the work in one is merged, everything is committed and no session uses it, crew asks you on Home before it removes it. The branch on GitHub stays.</span></div>
         </div>,
     );
 }

@@ -149,6 +149,9 @@ export function answer(st: Store, who: string, id: i64, choice: i64, text: strin
   if (share != null && (!st.manages(who) || who === q.from)) {
     throw new CrewError(403, `q${id} asks a person for more of a machine than the project's share: the operator answers it`);
   }
+  if (q.tidy != null && !st.manages(who)) {
+    throw new CrewError(403, `q${id} asks a person whether folders may be removed: the operator answers it`);
+  }
   const said = choice > 0 ? `${q.options[choice - 1].label}${text.trim() !== "" ? ` (${text.trim()})` : ""}` : text.trim();
   if (said === "") {
     throw new CrewError(400, "which option, or what answer?");

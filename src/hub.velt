@@ -21,10 +21,11 @@ import { evaluate, worthPushing, push, ack, Notice } from "./alerts";
 import { setting } from "./client";
 import { ImageIn } from "./claude";
 import { exec } from "velt/process/child";
+import { noteTrees, lookAtTrees, askTidy, treeSeen, treeRemoved, tidyAnswered, removeTree, treeRows, lookAgain, headsToFind, headFound, findMerged, mergedIn, checkOwner, reposOfOwner, ownerRepos } from "./cleanup";
 import { repoInfo, wantedOn, foundOn, pickRepo, askClone, cloned } from "./repos";
 import { FoundRepo } from "./checkouts";
 import { ledgerEvent, prRows, markPr, parseSyncPage, mergeSync, dueTextOf, SYNC_QUERY, followed, followOf, isExtra, toldLine, ledgersOf, ledgerFor, ledgerLabel, prRowsOf, ledgerRepo, ledgerProject, syncOf, saveSync, wantSync, dropUnfollowed } from "./prs";
-import { PrState, TreeInfo, QuestionOption, Share, ProjectRepo, repoKey } from "./store";
+import { PrState, TreeInfo, TreeSeen, QuestionOption, Share, ProjectRepo, repoKey } from "./store";
 import { Vault } from "./vault";
 import { secretOp, secretsDue, secretsShown } from "./secrets";
 import { withoutOutsiders } from "./outsiders";
@@ -112,6 +113,8 @@ export type Rpc = {
   tree?: TreeInfo; // session-out: the folder it got; spawn: `here` = the clone itself, no worktree
   here?: bool;
   trees?: bool; // runner-join: it can clone and make worktrees
+  tidies?: bool; // runner-join: it can look at them and remove them
+  seen?: TreeSeen; // runner-tree
   found?: FoundRepo[]; // runner-found
   repos?: ProjectRepo[]; // project-add: its other repositories
   dirs?: string[];
@@ -361,6 +364,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
         questions: (st.s.questions ?? []).filter((q) => q.status === "open" || now - q.answeredAt < 86400000),
         secretAsks: secretsShown(st, now),
         repoAt: st.s.repoAt ?? [],
+        trees: treeRows(st, "", now),
         prs: prRows(st, false),
         prsSyncedAt: st.s.prsSyncedAt ?? 0,
         prsSyncNote: st.s.prsSyncNote ?? "",
@@ -449,8 +453,11 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       return ok(ask(st, need(r.as, "name"), r.text ?? "", r.options ?? [], r.recommend ?? 0, r.decideAfter ?? 0, now, r.person ?? false));
     case "escalate":
       return ok(escalate(st, need(r.as, "name"), r.id ?? 0, r.text ?? "", now));
-    case "answer":
-      return ok(answer(st, need(r.as, "name"), r.id ?? 0, r.choice ?? 0, r.text ?? "", now));
+    case "answer": {
+      const q = answer(st, need(r.as, "name"), r.id ?? 0, r.choice ?? 0, r.text ?? "", now);
+      tidyAnswered(st, q, now);
+      return ok(q);
+    }
     case "questions":
       return ok((st.s.questions ?? []).filter((q) => (r.all ?? false) || q.status === "open"));
     case "question":
@@ -512,6 +519,21 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
     case "runner-cloned":
       cloned(st, need(r.as, "runner name"), need(r.repo, "repository"), r.dir ?? "", r.error ?? "", now);
       return ok({ ok: true });
+    // The worktrees crew made (cleanup.velt).
+    case "trees":
+      noteTrees(st, now);
+      return ok(treeRows(st, needProject(st, scopeOf(st, r)).id, now));
+    case "trees-look":
+      return ok({ n: lookAgain(st, needProject(st, scopeOf(st, r)).id) });
+    case "tree-remove":
+      return ok({ dir: removeTree(st, need(r.as, "name"), needId(r), now).dir });
+    case "runner-tree":
+      if (r.seen != null) {
+        treeSeen(st, need(r.as, "runner name"), needId(r), r.seen);
+      } else {
+        treeRemoved(st, need(r.as, "runner name"), needId(r), r.error ?? "", now);
+      }
+      return ok({ ok: true });
     // A runner asks what to look for on its machine, and says where it is (checkouts.velt).
     case "runner-repos":
       return ok(wantedOn(st, need(r.as, "runner name")));
@@ -556,6 +578,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
         rn.build = fresh(r.build ?? "");
         rn.supervised = r.supervised ?? false;
         rn.trees = r.trees ?? false;
+        rn.tidies = r.tidies ?? false;
       }
       previewsJoined(st, need(r.as, "runner name"), r.previews ?? null, now);
       return ok(rn);
@@ -1029,6 +1052,9 @@ export async function startHub(port: number, dataPath: string, token: string, gh
         if (due != null) {
           s.emit(now, "gh", "github", null, 0, due, of);
         }
+        if (event === "pull_request" && line != null && line.startsWith("MERGED")) {
+          mergedIn(s, about);
+        }
         s.dirty = true;
       });
       return new Response("ok\n");
@@ -1092,6 +1118,31 @@ export async function startHub(port: number, dataPath: string, token: string, gh
       }
       spawn(restartHub(store.clone(), ctx, fresh(r.as ?? "")));
       return jsonResponse(`{"ok":true}`, 200);
+    }
+    if (r.op === "owner-repos") {
+      // Asks GitHub, so outside the lock. It lists private ones too: for a person.
+      const by = fresh(r.as ?? "");
+      try {
+        const owner = checkOwner(r.name ?? "");
+        const may: bool = store.with((s) => s.manages(by));
+        if (!may) {
+          throw new CrewError(403, "a person lists an account's repositories: the operator, or a trusted session of their own");
+        }
+        const text = await reposOfOwner(owner);
+        const out: string = store.with((s) => {
+          try {
+            return fresh(JSON.stringify(ownerRepos(s, text)));
+          } catch (e) {
+            return "";
+          }
+        });
+        if (out === "") {
+          throw new CrewError(409, "gh's answer doesn't read");
+        }
+        return jsonResponse(out, 200);
+      } catch (e) {
+        return jsonResponse(JSON.stringify({ error: e.message }), 409);
+      }
     }
     if (r.op === "update-hub" || r.op === "update-rollback") {
       // Runs outside the lock (downloads, a trial hub) and ends with this hub exiting into the
@@ -1248,6 +1299,7 @@ export async function startHub(port: number, dataPath: string, token: string, gh
   spawn(watchdog(store.clone(), logPath));
   spawn(secretsDue(store.clone(), vault.clone()));
   spawn(prLoop(store.clone(), logPath));
+  spawn(treeLoop(store.clone()));
   if (tunnel.mode !== "") {
     spawn(runTunnel(tunnel.mode, server.port, tunnel.publicUrl, store.clone(), logPath));
   }
@@ -1317,6 +1369,41 @@ async function syncPrs(store: shared<Mutex<Store>>, repo: string, led: string): 
     return complete ? "" : `partial: the first ${got} open PRs (closed ones beyond them stay until a webhook says)`;
   } catch (e) {
     return `cannot run gh: ${e.message}`;
+  }
+}
+
+// Every minute: the worktrees whose sessions are done (cleanup.velt).
+async function treeLoop(store: shared<Mutex<Store>>): Promise<void> {
+  await delay(30000); // runners report in first
+  while (true) {
+    const heads: string = store.with((s) => {
+      if (lookAtTrees(s, nowMs())) {
+        s.dirty = true;
+      }
+      return fresh(headsToFind(s).join("\n"));
+    });
+    for (const line of heads.split("\n")) {
+      const f = line.split(" ");
+      if (f.length === 3) {
+        const pr = await findMerged(f[1], f[2]);
+        const id = parseInt(f[0], 10) as i64;
+        const head = fresh(f[2]);
+        store.with((s) => {
+          headFound(s, id, head, pr);
+          s.dirty = true;
+        });
+      }
+    }
+    store.with((s) => {
+      try {
+        if (askTidy(s, nowMs())) {
+          s.dirty = true;
+        }
+      } catch (e) {
+        // a question that can't be asked now is asked the next time
+      }
+    });
+    await delay(60000);
   }
 }
 
