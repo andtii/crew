@@ -2,8 +2,9 @@ import { writeFileSync, mkdirSync, readFileSync, removeSync, renameSync, existsS
 import { tmpdir, platform } from "velt/os";
 import { spawn as spawnChild } from "velt/process/child";
 import { delay } from "velt/time";
+import { serve } from "http-server";
 import { parseSums, checkSum, sha256File, versionDirOf, validName, startTrial, afterTrialExit, versionOf, RoleState, otherAlive, ALIVE_FOR_MS, watchExit, childEnd } from "../src/update";
-import { pickRelease, queueRunnerUpdates, runnerUpdateReport, parseReleases, setUpdate, updateBusy, queueRunnerRestarts, copyState } from "../src/hubupdate";
+import { pickRelease, queueRunnerUpdates, runnerUpdateReport, parseReleases, setUpdate, updateBusy, queueRunnerRestarts, copyState, endInterrupted, trialPort } from "../src/hubupdate";
 import { emptyState, Store, OPERATOR } from "../src/store";
 import { runnerJoin, takeCommands } from "../src/fleet";
 import { conditions } from "../src/alerts";
@@ -159,6 +160,42 @@ export function test_pick_release() {
   assertThrows(() => pickRelease(st, "v0.3.2", MIN));
   // Stuck for 15 minutes (the hub died mid-way): free again.
   assert(!updateBusy(st, 16 * MIN));
+}
+
+// A hub that stopped mid-update: the next start ends that update, so another can begin at once.
+export function test_interrupted_update() {
+  for (const p of ["downloading", "checking", "testing", "restarting"]) {
+    const st = hub(true);
+    setUpdate(st, p, "v0.3.2", "going on", OPERATOR, 0);
+    const rs: RoleState = { state: "good", current: "v0.3.1", from: "v0.3.0" };
+    assert(endInterrupted(st, rs, "v0.3.1", MIN).includes("interrupted"));
+    assertEq((st.s.update?.phase) ?? "", "failed");
+    assert(!updateBusy(st, MIN));
+    assertEq((st.s.updates ?? []).length, 1);
+    // Once.
+    assertEq(endInterrupted(st, rs, "v0.3.1", MIN), "");
+  }
+  // The supervisor goes on with it: probation says how it ends.
+  for (const state of ["staged", "trial", "rolled-back"]) {
+    const st = hub(true);
+    setUpdate(st, "restarting", "v0.3.2", "going on", OPERATOR, 0);
+    const rs: RoleState = { state, current: "v0.3.2" };
+    assertEq(endInterrupted(st, rs, "", MIN), "");
+    assert(updateBusy(st, MIN));
+  }
+  // Kept, and stopped before it said so.
+  const st = hub(true);
+  setUpdate(st, "restarting", "v0.3.2", "going on", OPERATOR, 0);
+  const rs: RoleState = { state: "good", current: "v0.3.2", from: "v0.3.1" };
+  assert(endInterrupted(st, rs, "v0.3.1", MIN).includes("crew dist pull"));
+  assertEq((st.s.update?.phase) ?? "", "done");
+}
+
+// A trial hub left on its port doesn't stop the next trial: it takes the port after it.
+export async function test_trial_port() {
+  const server = await serve({ port: 0, host: "127.0.0.1" }, async (req: Request): Promise<Response> => new Response("crew ok\n"));
+  const taken = server.port as i64;
+  assert((await trialPort(taken)) > taken);
 }
 
 // Runners update to what the hub hands out: the live, supervised ones not on it yet.

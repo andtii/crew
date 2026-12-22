@@ -3,6 +3,7 @@
 
 import { statsOf, sampleStats } from "./stats";
 import { serve, serveFile, resolveUnder, HttpServer } from "http-server";
+import { readRole } from "./update";
 import { bindUdp } from "velt/net/udp";
 import { existsSync, readFileSync, writeFile, rename, renameSync, mkdirSync, removeSync, readDirSync } from "velt/fs";
 import { dirname } from "velt/path";
@@ -35,7 +36,7 @@ import { tidy, tidiedText } from "./housekeeping";
 import { taskRow, adoptWork } from "./work";
 import { linkEvent, linkWritten, linkTask, unlinkTask, crewLabel, parseLink, addLink } from "./links";
 import { keepCoordinator } from "./keeper";
-import { hubInfo, queueRunnerUpdates, runnerUpdateReport, hubSelfOf, ownWeb, ownCommandFile, pickRelease, updateHub, rollbackHub, restartHub, queueRunnerRestarts, probation, releaseLoop, releaseRepoNow, distVersion, newestBackup, updateBusy, HubCtx } from "./hubupdate";
+import { hubInfo, queueRunnerUpdates, runnerUpdateReport, hubSelfOf, ownWeb, ownCommandFile, pickRelease, updateHub, rollbackHub, restartHub, queueRunnerRestarts, probation, releaseLoop, releaseRepoNow, distVersion, newestBackup, updateBusy, endInterrupted, endTrialHub, HubCtx } from "./hubupdate";
 
 export { say } from "./log";
 
@@ -958,6 +959,12 @@ export async function startHub(port: number, dataPath: string, token: string, gh
   // A trial run of a new build (hubupdate.velt's trialHub): only serve, touch nothing outside.
   const trial = setting("CREW_TRIAL") === "1";
   const ctx: HubCtx = { dataPath, port: port as i64, log: logPath, self: files.self, dist: files.dist };
+  if (!trial) {
+    const ended = endInterrupted(initial, readRole("hub"), initial.hubSelf.dist, nowMs());
+    if (ended !== "") {
+      say(logPath, `update: ${ended}`);
+    }
+  }
   const store = shared(new Mutex<Store>(initial));
   // A trial run works on a copy of the state: it leaves the real secrets alone.
   const vault = shared(new Mutex<Vault>(new Vault(trial ? "" : `${dirname(dataPath)}/secrets.json`)));
@@ -1234,6 +1241,7 @@ export async function startHub(port: number, dataPath: string, token: string, gh
   spawn(saver(store.clone(), dataPath, logPath));
   spawn(stallLog(store.clone(), logPath));
   if (trial) {
+    spawn(endTrialHub());
     return server;
   }
   spawn(goFirstHub(logPath));
