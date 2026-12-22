@@ -20,8 +20,10 @@ import { evaluate, worthPushing, push, ack, Notice } from "./alerts";
 import { setting } from "./client";
 import { ImageIn } from "./claude";
 import { exec } from "velt/process/child";
-import { ledgerEvent, prRows, markPr, parseSyncPage, mergeSync, dueText, SYNC_QUERY, followed, ledgerRepo, ledgerProject, syncOf, saveSync, wantSync, dropUnfollowed } from "./prs";
-import { PrState, QuestionOption, Share, repoKey } from "./store";
+import { repoInfo, wantedOn, foundOn } from "./repos";
+import { FoundRepo } from "./checkouts";
+import { ledgerEvent, prRows, markPr, parseSyncPage, mergeSync, dueTextOf, SYNC_QUERY, followed, followOf, isExtra, toldLine, ledgersOf, ledgerFor, ledgerLabel, prRowsOf, ledgerRepo, ledgerProject, syncOf, saveSync, wantSync, dropUnfollowed } from "./prs";
+import { PrState, QuestionOption, Share, ProjectRepo, repoKey } from "./store";
 import { ask, answer, getQuestion, decideDue, escalate, askRelay } from "./questions";
 import { projectRows, addProject, setProject, patchProject, archiveProject, copyMemory, copyStart, removeProject, moveTo, makeCoordinator, needProject, ProjectPatch } from "./projects";
 import { planSetup, applySetup, SetupPlan } from "./setup";
@@ -100,6 +102,8 @@ export type Rpc = {
   // the caller on the crew, who is looking
   project?: string;
   viewer?: string;
+  found?: FoundRepo[]; // runner-found
+  repos?: ProjectRepo[]; // project-add: its other repositories
   dirs?: string[];
   dropDirs?: string[];
   between?: string;
@@ -222,7 +226,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       if (from !== "") {
         needProject(st, from);
       }
-      const made = addProject(st, need(r.as, "name"), need(r.title, "project id"), r.text ?? "", r.repo ?? "", r.dirs ?? [], r.between ?? "", now);
+      const made = addProject(st, need(r.as, "name"), need(r.title, "project id"), r.text ?? "", r.repo ?? "", r.dirs ?? [], r.between ?? "", now, r.repos ?? []);
       if (from !== "") {
         for (const m of copyStart(st, need(r.as, "name"), from, made.project, now)) {
           made.memories.push(m);
@@ -310,6 +314,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
         memories: st.s.memories ?? [],
         contextLimit: st.contextLimit,
         questions: (st.s.questions ?? []).filter((q) => q.status === "open" || now - q.answeredAt < 86400000),
+        repoAt: st.s.repoAt ?? [],
         prs: prRows(st, false),
         prsSyncedAt: st.s.prsSyncedAt ?? 0,
         prsSyncNote: st.s.prsSyncNote ?? "",
@@ -421,25 +426,51 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       if (of == null) {
         return ok({ prs: prRows(st, r.due ?? false, st.hasProjects() ? null : ""), syncedAt: st.s.prsSyncedAt ?? 0, note: st.s.prsSyncNote ?? "", repo });
       }
-      const led = ledgerRepo(st, of.repo);
-      const y = syncOf(st, led);
-      const on = of.repo !== "" && followed(st).includes(led);
-      return ok({ prs: on ? prRows(st, r.due ?? false, led) : [], syncedAt: on ? y.at : 0, note: on ? y.note : of.repo === "" ? `${of.name} has no repository` : `${of.name} doesn't follow its pull requests`, repo: of.repo });
+      const leds = ledgersOf(st, of, r.repo ?? "");
+      const off = of.repo === "" ? `${of.name} has no repository` : `${of.name} doesn't follow ${(r.repo ?? "") !== "" ? `${r.repo ?? ""}'s` : "its"} pull requests`;
+      // Read when all of them were: the one that waited longest.
+      let at: i64 = 0;
+      const notes: string[] = [];
+      for (let i = 0; i < leds.length; i++) {
+        const y = syncOf(st, leds[i]);
+        at = i === 0 || y.at < at ? y.at : at;
+        if (y.note !== "") {
+          const label = ledgerLabel(st, leds[i]);
+          // The same trouble everywhere (gh logged out) is said once.
+          if (!notes.some((x) => x === y.note || x.endsWith(`: ${y.note}`))) {
+            notes.push(label !== "" ? `${label}: ${y.note}` : y.note);
+          }
+        }
+      }
+      return ok({
+        prs: prRowsOf(st, r.due ?? false, leds), syncedAt: at, note: leds.length > 0 ? notes.join("; ") : off, repo: of.repo,
+        labels: leds.map((x) => ({ repo: x !== "" ? x : st.hubRepo, label: ledgerLabel(st, x) })),
+      });
     }
-    case "pr-mark":
+    case "pr-mark": {
+      const of = st.project((r.project ?? "") !== "" ? needProject(st, r.project ?? "").id : st.projectOf(need(r.as, "name")));
+      const led = of != null ? ledgerFor(st, of, r.id ?? 0, r.repo ?? "") : "";
       try {
-        const of = st.project((r.project ?? "") !== "" ? needProject(st, r.project ?? "").id : st.projectOf(need(r.as, "name")));
-        return ok(markPr(st, need(r.as, "name"), r.id ?? 0, r.text ?? "", now, of != null && of.repo !== "" ? ledgerRepo(st, of.repo) : ""));
+        return ok(markPr(st, need(r.as, "name"), r.id ?? 0, r.text ?? "", now, led));
       } catch (e) {
         throw new CrewError(404, e.message);
       }
+    }
+    case "repos":
+      return ok(repoInfo(st, needProject(st, scopeOf(st, r))));
+    case "repos-look":
+      st.s.repoLook = now;
+      return ok({ ok: true });
+    // A runner asks what to look for on its machine, and says where it is (checkouts.velt).
+    case "runner-repos":
+      return ok(wantedOn(st, need(r.as, "runner name")));
+    case "runner-found":
+      return ok({ changed: foundOn(st, need(r.as, "runner name"), r.found ?? [], now) });
     case "prs-sync":
     {
       const of = st.project(scopeOf(st, r));
-      for (const x of followed(st)) {
-        if (of == null || ledgerRepo(st, of.repo) === x) {
-          wantSync(st, x);
-        }
+      for (const x of of != null ? ledgersOf(st, of, r.repo ?? "") : followed(st)) {
+        wantSync(st, x);
       }
       return ok({ ok: true, repo: of != null ? of.repo : repo });
     }
@@ -899,13 +930,15 @@ export async function startHub(port: number, dataPath: string, token: string, gh
         const home = s.projectForRepo(s.hubRepo);
         const named = s.projectForRepo(about);
         const of = named !== "" ? named : home;
-        if (line != null) {
-          s.emit(now, "gh", "github", null, 0, line, of);
+        const led = named !== "" ? ledgerRepo(s, about) : "";
+        const said = toldLine(s, line, led);
+        if (said != null) {
+          s.emit(now, "gh", "github", null, 0, said, of);
         }
         // The PR ledger remembers what the line only mentions; a push that makes a re-review due
         // is said as well. Numbers repeat across repositories: each project's is its own.
-        const led = named !== "" && named !== home ? ledgerRepo(s, about) : "";
-        const due = led === "" || followed(s).includes(led) ? ledgerEvent(s, event, body, now, self, led) : null;
+        const change = led === "" || followed(s).includes(led) ? ledgerEvent(s, event, body, now, self, led) : null;
+        const due = toldLine(s, change, led);
         if (due != null) {
           s.emit(now, "gh", "github", null, 0, due, of);
         }
@@ -1188,6 +1221,9 @@ async function syncPrs(store: shared<Mutex<Store>>, repo: string, led: string): 
   }
 }
 
+// A repository that is only listed is read this much less often: a project can have many.
+const QUIET_TIMES: i64 = 4;
+
 // Every minute, for each repository the ledger follows: a sync from GitHub when one is due (at
 // start, every CREW_PR_SYNC_HOURS, default 1, or when crew prs --sync asks), and every
 // CREW_PR_REMIND_HOURS (default 2) a DUE line to its project's maintainers listing what has needed
@@ -1208,7 +1244,7 @@ async function prLoop(store: shared<Mutex<Store>>, logPath: string): Promise<voi
       }
       return fresh(followed(s).filter((x) => {
         const y = syncOf(s, x);
-        return first || y.wanted || (now - y.at >= syncEvery && now - y.tried >= 900000);
+        return first || y.wanted || (now - y.at >= (isExtra(s, x) && followOf(s, x) === "quiet" ? syncEvery * QUIET_TIMES : syncEvery) && now - y.tried >= 900000);
       }).map((x) => `${x} ${x !== "" ? x : s.hubRepo}`).join("\n"));
     });
     for (const line of due.split("\n").filter((x) => x.trim() !== "")) {
@@ -1234,17 +1270,28 @@ async function prLoop(store: shared<Mutex<Store>>, logPath: string): Promise<voi
     const dueMs = hours("CREW_PR_DUE_HOURS", 1.0);
     store.with((s) => {
       const t = nowMs();
-      for (const x of followed(s)) {
-        const y = syncOf(s, x);
+      const on = followed(s).filter((x) => followOf(s, x) === "on");
+      const projects: string[] = [];
+      for (const x of on) {
         const of = ledgerProject(s, x);
-        if (t - y.reminded < remindEvery || (s.project(of)?.follow ?? "") === "quiet") {
+        if (!projects.includes(of)) {
+          projects.push(of);
+        }
+      }
+      // One line per project, however many repositories it has.
+      for (const of of projects) {
+        const its = on.filter((x) => ledgerProject(s, x) === of);
+        if (its.some((x) => t - syncOf(s, x).reminded < remindEvery)) {
           continue;
         }
-        const text = dueText(s, t, dueMs, x);
+        const text = dueTextOf(s, t, dueMs, its);
         if (text !== "") {
           s.emit(t, "pr.due", "github", null, 0, text, of);
-          y.reminded = t;
-          saveSync(s, y);
+          for (const x of its) {
+            const y = syncOf(s, x);
+            y.reminded = t;
+            saveSync(s, y);
+          }
           s.dirty = true;
         }
       }

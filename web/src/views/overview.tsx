@@ -247,7 +247,7 @@ export function Overview(project: string) {
         <div class="stack">
             {Header(
                 p.name,
-                <span class="mono sm dim">{p.repo ? <a class="quiet" href={`https://github.com/${p.repo}`} target="_blank" rel="noreferrer">{p.repo}</a> : 'no repository'}</span>,
+                <span class="mono sm dim">{p.repo ? <a class="quiet" href={`https://github.com/${p.repo}`} target="_blank" rel="noreferrer">{p.repo}</a> : 'no repository'}{(p.repos?.length ?? 0) > 1 && <span title={p.repos?.slice(1).map((r) => r.repo).join(', ')}> +{(p.repos?.length ?? 1) - 1} more</span>}</span>,
                 <>
                     <button class="btn" onClick={() => { ui.task = 0; form.title = ''; go('tasks'); }}>New task</button>
                     <button class="btn primary" onClick={() => { go('sessions'); ui.spawning = true; }}>{Icon('plus', 16)} New session in {p.name}</button>

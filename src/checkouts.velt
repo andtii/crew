@@ -1,0 +1,280 @@
+// Finds a machine's checkouts of the projects' repositories. By the address of their remotes, not
+// by folder names, so it doesn't matter how a person arranges their folders, or on which system.
+// It looks under the runner's roots (crew runner --root, default the home folder), reads folder
+// listings and .git files only, and runs no git.
+
+import { readDirEntries, readFile } from "velt/fs";
+import { repoKey } from "./store";
+
+// What the hub asks a runner for. dir: where a person said it is on this machine ("" = find it);
+// under: the project's folders, whose checkouts come first.
+export type WantedRepo = { repo: string; dir: string; under: string[] };
+// The answer: dir "" = none here; note: what is wrong with the folder a person named.
+export type FoundRepo = { repo: string; dir: string; note: string; others: string[] };
+
+// One checkout. keys: the repositories of its remotes, origin's first; linked: a git worktree.
+export type Checkout = { dir: string; keys: string[]; linked: bool };
+
+const DEPTH: i64 = 6;
+const MOST: i64 = 40000; // folders looked into
+const LONGEST: i64 = 90000; // ms
+const OTHERS: i64 = 5;
+
+/// "owner/name" in lower case from a remote's address: https, ssh, or host:owner/name (the host may
+/// be a name from ~/.ssh/config). A folder or file:// is no address: "".
+export function remoteKey(url: string): string {
+  const u = url.trim().split("\\").join("/");
+  const far = u.includes("://");
+  const colon = u.indexOf(":");
+  const slash = u.indexOf("/");
+  if (u.startsWith("file:") || (!far && (colon < 2 || (slash >= 0 && slash < colon)))) {
+    return "";
+  }
+  const path = far ? u.slice(u.indexOf("://") + 3) : u.slice(colon + 1);
+  const parts = path.split("/").filter((x) => x !== "");
+  // With a scheme the first part is the host.
+  return parts.length < (far ? 3 : 2) ? "" : repoKey(parts.slice(parts.length - 2).join("/"));
+}
+
+/// The repositories of a git config's remotes, origin's first.
+export function remotesOf(config: string): string[] {
+  const first: string[] = [];
+  const rest: string[] = [];
+  let remote = "";
+  for (const raw of config.split("\n")) {
+    const line = raw.trim();
+    if (line.startsWith("[")) {
+      remote = line.startsWith("[remote ") ? line : "";
+      continue;
+    }
+    const eq = line.indexOf("=");
+    if (remote === "" || eq < 0 || line.slice(0, eq).trim().toLowerCase() !== "url") {
+      continue;
+    }
+    const k = remoteKey(line.slice(eq + 1));
+    if (k !== "" && !first.includes(k) && !rest.includes(k)) {
+      if (remote.includes(`"origin"`)) {
+        first.push(k);
+      } else {
+        rest.push(k);
+      }
+    }
+  }
+  return [...first, ...rest];
+}
+
+/// A path with one kind of slash, joined and with "." and ".." worked out: "a/b" + "../c" = "a/c".
+export function joinPath(base: string, rel: string): string {
+  const r = rel.trim().split("\\").join("/");
+  const b = base.split("\\").join("/");
+  const whole = isAbsolute(r) ? r : `${b}/${r}`;
+  const root = whole.startsWith("//") ? "//" : whole.startsWith("/") ? "/" : "";
+  const out: string[] = [];
+  for (const p of whole.split("/")) {
+    if (p === "" || p === ".") {
+      continue;
+    }
+    if (p === ".." && out.length > 0) {
+      out.pop();
+    } else if (p !== "..") {
+      out.push(p);
+    }
+  }
+  return `${root}${out.join("/")}`;
+}
+
+/// "/x", "\\server\x" or "C:/x".
+export function isAbsolute(p: string): bool {
+  return p.startsWith("/") || p.startsWith("\\") || (p.length > 2 && p.slice(1, 2) === ":" && (p.slice(2, 3) === "/" || p.slice(2, 3) === "\\"));
+}
+
+// As the system writes it, for a person to read and a session to start in.
+export function nativePath(p: string, os: string): string {
+  return os === "win32" ? p.split("/").join("\\") : p;
+}
+
+async function textOf(path: string): Promise<string> {
+  try {
+    return await readFile(path);
+  } catch (e) {
+    return "";
+  }
+}
+
+// The checkout at `dir`, whose .git is a folder, or (`linked`) a file that says where it is: a
+// worktree. null when it has no remote, or only holds a bare repository for worktrees beside it.
+async function checkoutAt(dir: string, linked: bool): Promise<Checkout | null> {
+  let git = `${dir}/.git`;
+  if (linked) {
+    const said = (await textOf(git)).trim();
+    if (!said.startsWith("gitdir:")) {
+      return null;
+    }
+    const at = joinPath(dir, said.slice(7));
+    const common = (await textOf(`${at}/commondir`)).trim();
+    if (common === "" && at.startsWith(`${dir}/`)) {
+      return null;
+    }
+    git = common !== "" ? joinPath(at, common) : at;
+  }
+  const keys = remotesOf(await textOf(`${git}/config`));
+  return keys.length > 0 ? { dir: dir.clone(), keys, linked } : null;
+}
+
+// Folders that hold programs, caches or other people's code, never a checkout of one's own.
+function skipped(name: string, os: string, home: bool): bool {
+  const n = name.toLowerCase();
+  if (n.startsWith(".") || n.startsWith("$") || ["node_modules", "target", "dist", "build", "vendor", "venv", "__pycache__"].includes(n)) {
+    return true;
+  }
+  if (os === "win32") {
+    return ["appdata", "windows", "program files", "program files (x86)", "programdata", "system volume information"].includes(n);
+  }
+  // macOS asks the person at the screen before a program may look into these.
+  return os === "darwin" && home && ["library", "applications", "documents", "desktop", "downloads", "movies", "music", "pictures", "public"].includes(n);
+}
+
+/// Every checkout under `roots`, not looking inside one. `also`: folders to look into even where
+/// they would be skipped (a project's own).
+export async function scan(roots: string[], also: string[], home: string, os: string): Promise<Checkout[]> {
+  const out: Checkout[] = [];
+  const seen: string[] = [];
+  let level: string[] = [];
+  for (const r of [...also, ...roots]) {
+    const p = joinPath("/", r);
+    if (!level.includes(p)) {
+      level.push(p);
+    }
+  }
+  const tops = level.slice();
+  const homeKey = joinPath("/", home);
+  const until = (Date.now() as i64) + LONGEST;
+  let looked: i64 = 0;
+  for (let depth: i64 = 0; depth <= DEPTH && level.length > 0; depth++) {
+    const next: string[] = [];
+    for (const dir of level) {
+      if (looked >= MOST || (Date.now() as i64) > until) {
+        return out;
+      }
+      looked++;
+      const subs: string[] = [];
+      let git = 0; // 1: a folder, 2: a file
+      try {
+        for (const e of await readDirEntries(dir)) {
+          if (e.name === ".git") {
+            git = e.isDirectory() ? 1 : 2;
+          } else if (e.isDirectory() && !skipped(e.name, os, dir === homeKey)) {
+            subs.push(e.name.clone());
+          }
+        }
+      } catch (e) {
+        continue; // gone, or not ours to read
+      }
+      if (git > 0) {
+        const c = await checkoutAt(dir, git === 2);
+        if (c != null) {
+          if (!seen.includes(c.dir)) {
+            seen.push(c.dir.clone());
+            out.push(c);
+          }
+          continue;
+        }
+        // A new repository without a remote is one too; only a holder of worktrees is looked into.
+        if (git === 1) {
+          continue;
+        }
+      }
+      for (const n of subs) {
+        const p = dir === "/" ? `/${n}` : `${dir}/${n}`;
+        if (!tops.includes(p)) {
+          next.push(p);
+        }
+      }
+    }
+    level = next;
+  }
+  return out;
+}
+
+// How good a checkout is for a repository, less is better: in the project's folder before
+// elsewhere, a repository of its own before a worktree, its origin before another remote (a fork's
+// upstream), then the shortest path.
+function rank(c: Checkout, key: string, under: string[]): i64 {
+  return (within(c.dir, under) ? 0 : 10000) + (c.linked ? 1000 : 0) + (c.keys[0] === key ? 0 : 100) + (c.dir.split("/").length as i64);
+}
+
+/// The checkouts of one repository, the best first.
+export function pickCheckout(all: Checkout[], key: string, under: string[]): Checkout[] {
+  return all.filter((c) => c.keys.includes(key)).toSorted((a, b) => {
+    const d = rank(a, key, under) - rank(b, key, under);
+    return (d !== 0 ? d : a.dir < b.dir ? -1 : 1) as f64;
+  });
+}
+
+/// A folder on this machine: "~/x" in the home folder, "x/y" in the first root.
+export function placeOf(dir: string, roots: string[], home: string): string {
+  const d = dir.trim();
+  if (d === "~" || d.startsWith("~/") || d.startsWith("~\\")) {
+    return joinPath(home, d.length > 2 ? d.slice(2) : ".");
+  }
+  return joinPath(roots.length > 0 ? roots[0] : home, d);
+}
+
+function within(dir: string, roots: string[]): bool {
+  const d = dir.toLowerCase();
+  return roots.some((r) => {
+    const k = r.toLowerCase();
+    return d === k || d.startsWith(k.endsWith("/") ? k : `${k}/`);
+  });
+}
+
+/// Where each wanted repository is on this machine.
+export async function findCheckouts(wanted: WantedRepo[], rootDirs: string[], home: string, os: string): Promise<FoundRepo[]> {
+  const roots = rootDirs.map((r) => placeOf(r, [], home));
+  // A project's folders may be another machine's: those that aren't here aren't looked into.
+  const also: string[] = [];
+  for (const w of wanted) {
+    for (const u of w.under) {
+      const p = placeOf(u, roots, home);
+      if (within(p, roots) && !also.includes(p)) {
+        also.push(p);
+      }
+    }
+  }
+  const all = wanted.some((w) => w.dir === "") ? await scan(roots, also, home, os) : [];
+  const out: FoundRepo[] = [];
+  for (const w of wanted) {
+    const key = repoKey(w.repo);
+    if (w.dir !== "") {
+      const p = placeOf(w.dir, roots, home);
+      out.push({ repo: w.repo.clone(), dir: nativePath(p, os), note: await wrong(p, key, roots), others: [] });
+      continue;
+    }
+    const best = pickCheckout(all, key, w.under.map((u) => placeOf(u, roots, home)));
+    out.push({
+      repo: w.repo.clone(), dir: best.length > 0 ? nativePath(best[0].dir, os) : "", note: "",
+      // Worktrees of the one that was picked aren't copies.
+      others: best.slice(1).filter((c) => !c.linked).slice(0, OTHERS).map((c) => nativePath(c.dir, os)),
+    });
+  }
+  return out;
+}
+
+// What is wrong with a folder a person named ("" = nothing).
+async function wrong(dir: string, key: string, roots: string[]): Promise<string> {
+  if (!within(dir, roots)) {
+    return "outside the folders this machine’s runner may use (crew runner --root)";
+  }
+  let git = 0;
+  try {
+    for (const e of await readDirEntries(dir)) {
+      if (e.name === ".git") {
+        git = e.isDirectory() ? 1 : 2;
+      }
+    }
+  } catch (e) {
+    return "no such folder";
+  }
+  const c = git > 0 ? await checkoutAt(dir, git === 2) : null;
+  return c == null ? "not a checkout with a remote" : c.keys.includes(key) ? "" : `a checkout of ${c.keys[0]}`;
+}

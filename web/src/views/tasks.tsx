@@ -2,9 +2,9 @@
 // for a new one, or the task that is picked.
 
 import { modelLabel, taskFor, type Task } from '../api';
-import { st, ui, form, now, go, act, post, refresh, coordinatorOf, cloudForTask, modelChoices, tasks, label, projectOf, startForTask, NEW_SESSION } from '../store';
+import { ghRefs, st, ui, form, now, go, act, post, refresh, coordinatorOf, cloudForTask, modelChoices, tasks, label, projectOf, startForTask, NEW_SESSION } from '../store';
 import { reachOf, short, tileOf } from '../derive';
-import { ago, osLabel, refsIn } from '../util';
+import { ago, osLabel } from '../util';
 import { Icon, Ref, Header, ProjectField, Tile, Chip } from '../ui';
 
 const STATUS_TEXT: Record<Task['status'], string> = {
@@ -210,7 +210,7 @@ function NewTask() {
 
 function TaskDetail(t: Task) {
     const live = t.status === 'open' || t.status === 'claimed';
-    const refs = refsIn(t.title, t.doing, t.body);
+    const refs = ghRefs(t.project ?? '', t.title, t.doing, t.body);
     return (
         <div class="pane-body">
             <div class="row-gap">

@@ -6,7 +6,7 @@
 
 import { Store, Session, OPERATOR } from "./store";
 import { ended, coordinatorOf } from "./fleet";
-import { unanswered, ledgerProject } from "./prs";
+import { unanswered, ledgerProject, ledgerLabel, followOf, isExtra } from "./prs";
 import { spoken } from "./questions";
 
 export type Todo = { key: string; text: string; since: i64 };
@@ -68,9 +68,14 @@ export function todosFor(st: Store, who: string, now: i64): Todo[] {
       if (st.hasProjects() && ledgerProject(st, p.repo ?? "") !== of) {
         continue;
       }
+      const led = p.repo ?? "";
+      if (isExtra(st, led) && followOf(st, led) !== "on") {
+        continue; // listed only
+      }
+      const label = ledgerLabel(st, led);
       const at = p.otherAt ?? 0;
       if (unanswered(p) && now - at >= COMMENT_MS) {
-        out.push({ key: `prc:${p.number}:${at}`, since: at, text: `#${p.number}: ${p.otherKind ?? "comment"} by ${p.otherBy ?? "?"} ${spoken(now - at)} ago, unanswered: ${p.otherText ?? ""} (answer on GitHub ending with <!-- crew -->, or crew todo done prc:${p.number}:${at})` });
+        out.push({ key: `prc:${label !== "" ? `${label}#` : ""}${p.number}:${at}`, since: at, text: `${label}#${p.number}: ${p.otherKind ?? "comment"} by ${p.otherBy ?? "?"} ${spoken(now - at)} ago, unanswered: ${p.otherText ?? ""} (answer on GitHub ending with <!-- crew -->, or crew todo done prc:${label !== "" ? `${label}#` : ""}${p.number}:${at})` });
       }
     }
   }

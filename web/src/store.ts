@@ -20,7 +20,8 @@ import { MODEL_CHOICES, EFFORT_CHOICES, CODEX_EFFORT_CHOICES, codexModel, sessio
     type Preview,
     RpcError,
     type PrRow, type CoordinatorSetup, type Memory, type Question, type Todo, type CloudStart, type HubInfo , type Stats, type Projects, type ProjectRow, type PrSync,
-    type SetupPlan, type SetupDone, type ProjectPatch } from './api';
+    type SetupPlan, type SetupDone, type ProjectPatch, type ProjectRepo, type RepoPlace, type RepoAt, type Follow } from './api';
+import { refsIn } from './util';
 
 // A project's own pages, and the ones every project shares.
 export type View = 'home' | 'overview' | 'sessions' | 'tasks' | 'prs' | 'messages' | 'memory' | 'settings' | 'fleet' | 'setup' | 'new';
@@ -44,6 +45,7 @@ export const st = signal({
     prsSyncedAt: 0,
     prsSyncNote: '',
     prSyncs: [] as PrSync[],
+    repoAt: [] as RepoAt[],
     loaded: false, // the first snapshot is in
     coordinatorSetup: null as CoordinatorSetup | null,
     cloudStarts: [] as CloudStart[],
@@ -272,11 +274,28 @@ export const activeSessions = computed(() => sessions.value.filter((s) => !ended
 /** The repository a project's `#n` means: its own, else the hub's. */
 export const repoOf = (project: string): string => (project ? projectOf(project)?.repo ?? '' : st.repo);
 export const repo = computed(() => repoOf(ui.project));
+/** Every repository of a project, the main one first ('' = all the projects'). */
+export const reposOf = (project: string): ProjectRepo[] => {
+    if (!project) {
+        const all = st.projects.flatMap((p) => reposOf(p.row.id));
+        return st.repo && !all.some((r) => sameRepo(r.repo, st.repo)) ? [{ repo: st.repo, follow: 'on' }, ...all] : all;
+    }
+    const p = projectOf(project);
+    return !p ? [] : p.repos ?? (p.repo ? [{ repo: p.repo, follow: p.follow }] : []);
+};
+export const sameRepo = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+export const shortRepo = (repo: string) => repo.split('/').pop() ?? repo;
+/** What stands before a repository's numbers in a project: '' for its main one, else its name. */
+export const repoLabel = (repo: string, project = ui.project): string => {
+    const all = reposOf(project);
+    if (!repo || (project ? sameRepo(repo, repoOf(project)) : all.length < 2)) return '';
+    return all.filter((r) => sameRepo(shortRepo(r.repo), shortRepo(repo))).length > 1 ? repo : shortRepo(repo);
+};
 /** A project's open pull requests, as far as the hub follows them. */
 export const prsOf = (project: string): PrRow[] => {
     if (!project) return st.prs;
-    const r = repoOf(project).toLowerCase();
-    return r ? st.prs.filter((p) => (p.repo || st.repo).toLowerCase() === r) : [];
+    const rs = reposOf(project).map((r) => r.repo.toLowerCase());
+    return st.prs.filter((p) => rs.includes((p.repo || st.repo).toLowerCase()));
 };
 export const prs = computed(() => prsOf(ui.project));
 export const duePrs = computed(() => prs.value.filter((p) => p.due));
@@ -286,17 +305,44 @@ export const openTasks = computed(() => tasks.value.filter((t) => t.status === '
 export const claimedTasks = computed(() => tasks.value.filter((t) => t.status === 'claimed'));
 export const agentTasks = (name: string) => st.tasks.filter((t) => t.claimedBy === name && t.status === 'claimed');
 
+/** A number on GitHub: "#12" of the project's main repository, "router#12" of another. */
+export type GhRef = { key: string; label: string; repo: string; n: number };
+
+const WORDS = /^(prs?|issues?|pull|gh|bug|fix(es|ed)?|close[sd]?)$/i;
+
+/** The repository a name before "#n" means: the project's own, then one of another project here. */
+function repoNamed(word: string, project: string): string {
+    if (!word || WORDS.test(word)) return repoOf(project);
+    if (word.includes('/')) return word;
+    for (const list of [reposOf(project), reposOf('')]) {
+        const hits = list.filter((r) => sameRepo(shortRepo(r.repo), word));
+        if (hits.length === 1) return hits[0].repo;
+    }
+    return '';
+}
+
 // Task ids are not PR numbers; a "#n" in a task title could be either. Taken as GitHub refs
-// only when a repo is configured.
-export const ghUrl = (n: number, project = ui.project) => (repoOf(project) ? `https://github.com/${repoOf(project)}/issues/${n}` : '');
+// only when a repo is configured, and never when the name before it is nobody's here: a link to
+// the wrong repository is worse than none.
+export function ghRefs(project: string, ...texts: (string | null | undefined)[]): GhRef[] {
+    const out = new Map<string, GhRef>();
+    for (const x of refsIn(...texts)) {
+        const repo = repoNamed(x.word, project);
+        if (!repo && x.word && !WORDS.test(x.word)) continue;
+        const key = `${repo.toLowerCase()}#${x.n}`;
+        if (!out.has(key)) out.set(key, { key, label: `${repoLabel(repo, project)}#${x.n}`, repo, n: x.n });
+    }
+    return [...out.values()];
+}
+export const ghUrl = (r: GhRef) => (r.repo ? `https://github.com/${r.repo}/issues/${r.n}` : '');
 export const prUrl = (p: PrRow) => (p.repo || st.repo ? `https://github.com/${p.repo || st.repo}/pull/${p.number}` : '');
 
 // Latest GitHub line per ref, so an agent's PR shows "PUSH", "MERGED", "QUEUE FAIL"...
 export const ghByRef = computed(() => {
-    const m = new Map<number, CrewEvent>();
+    const m = new Map<string, CrewEvent>();
     for (const e of events.value) {
         if (e.kind !== 'gh') continue;
-        for (const x of (e.text.match(/#\d+/g) ?? [])) m.set(Number(x.slice(1)), e);
+        for (const r of ghRefs(e.project ?? '', e.text)) m.set(r.key, e);
     }
     return m;
 });
@@ -420,6 +466,7 @@ export async function refresh() {
     st.coordinatorTodos = s.coordinatorTodos ?? [];
     st.projects = s.projects ?? [];
     st.prSyncs = s.prSyncs ?? [];
+    st.repoAt = s.repoAt ?? [];
     st.publicUrl = s.publicUrl ?? '';
     st.previews = s.previews ?? [];
     st.defaultModel = s.defaultModel ?? '';
@@ -870,7 +917,7 @@ export async function copyMemoryTo(m: Memory, to: string) {
 
 // The settings page's draft: a copy of the project, saved as a whole.
 export const set = signal({
-    id: '', name: '', repo: '', follow: 'on', dirs: [] as string[], between: 'coordinators', shares: {} as Record<string, number>, some: false, profiles: [] as string[],
+    id: '', name: '', repo: '', follow: 'on' as Follow, repos: [] as ProjectRepo[], places: [] as RepoPlace[], dirs: [] as string[], between: 'coordinators', shares: {} as Record<string, number>, some: false, profiles: [] as string[],
     model: '', mode: '', cloudRepo: '', coOn: '', coDir: '', coProfile: '', coPrompt: '', coKeep: false, busy: false, saved: 0,
 });
 
@@ -879,7 +926,7 @@ export function openSettings() {
     if (!p) return;
     const c = p.setup;
     set.$set({
-        id: p.id, name: p.name, repo: p.repo, follow: p.follow, dirs: [...p.dirs], between: p.between, shares: Object.fromEntries(p.shares.map((s) => [s.runner, s.max])),
+        id: p.id, name: p.name, repo: p.repo, follow: p.follow, repos: reposOf(p.id).slice(p.repo ? 1 : 0).map((r) => ({ ...r })), places: (p.places ?? []).map((x) => ({ ...x })), dirs: [...p.dirs], between: p.between, shares: Object.fromEntries(p.shares.map((s) => [s.runner, s.max])),
         some: p.profiles.length > 0, profiles: [...p.profiles], model: p.model, mode: p.mode, cloudRepo: p.cloudRepo,
         coOn: c?.runner ?? '', coDir: c?.dir ?? '', coProfile: c?.profile ?? '', coPrompt: c?.prompt ?? '', coKeep: c?.keep ?? false, busy: false, saved: 0,
     });
@@ -891,7 +938,7 @@ export async function saveSettings(ev?: Event) {
     if (!p || set.busy) return;
     set.busy = true;
     const patch: ProjectPatch = {
-        name: set.name, repo: set.repo.trim(), dirs: set.dirs.map((d) => d.trim()).filter(Boolean), between: set.between, follow: set.follow,
+        name: set.name, repo: set.repo.trim(), repos: set.repos.map((r) => ({ repo: r.repo.trim(), follow: r.follow })).filter((r) => r.repo), places: set.places.filter((x) => x.dir.trim()), dirs: set.dirs.map((d) => d.trim()).filter(Boolean), between: set.between, follow: set.follow,
         shares: Object.entries(set.shares).filter(([, max]) => max > 0).map(([runner, max]) => ({ runner, max })),
         profiles: set.some ? [...set.profiles] : [], model: set.model, mode: set.mode, cloudRepo: set.cloudRepo.trim(),
     };
@@ -923,10 +970,10 @@ export async function moveWho(who: string, to: string) {
 }
 
 // The New project page.
-export const np = signal({ repo: '', name: '', dirs: {} as Record<string, string>, from: '', lead: false, on: '', prompt: '', busy: false });
+export const np = signal({ repo: '', repos: [] as ProjectRepo[], name: '', dirs: {} as Record<string, string>, from: '', lead: false, on: '', prompt: '', busy: false });
 
 export function newProject(repo = '', name = '', dir = '', runner = '') {
-    np.$set({ repo, name, dirs: dir && runner ? { [runner]: dir } : {}, from: '', lead: false, on: '', prompt: '', busy: false });
+    np.$set({ repo, repos: [], name, dirs: dir && runner ? { [runner]: dir } : {}, from: '', lead: false, on: '', prompt: '', busy: false });
     go('new');
 }
 
@@ -944,7 +991,7 @@ export async function createProject(ev: Event) {
     }
     np.busy = true;
     const dirs = Object.values(np.dirs).map((d) => d.trim()).filter(Boolean);
-    if (await act('project-add', { title: id, text: np.name.trim() || name, repo: np.repo.trim(), dirs, from: np.from })) {
+    if (await act('project-add', { title: id, text: np.name.trim() || name, repo: np.repo.trim(), repos: np.repos.map((r) => ({ repo: r.repo.trim(), follow: r.follow })).filter((r) => r.repo), dirs, from: np.from })) {
         await refresh();
         if (np.lead) {
             const on = np.on || Object.keys(np.dirs).find((r) => np.dirs[r].trim()) || liveRunners.value[0]?.name || '';

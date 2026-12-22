@@ -104,7 +104,11 @@ export function forgetRunner(st: Store, name: string, now: i64): string {
     throw new CrewError(409, `${name} still has sessions that didn't end: stop or remove them first`);
   }
   st.setRunners(st.runners.filter((x) => x.name !== name));
+  st.s.repoAt = (st.s.repoAt ?? []).filter((x) => x.runner !== name);
   for (const p of st.projects()) {
+    if ((p.places ?? []).some((x) => x.runner === name)) {
+      p.places = (p.places ?? []).filter((x) => x.runner !== name);
+    }
     if ((p.shares ?? []).some((s) => s.runner === name)) {
       p.shares = (p.shares ?? []).filter((s) => s.runner !== name);
     }

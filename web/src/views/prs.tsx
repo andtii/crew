@@ -2,7 +2,7 @@
 
 import { PR_STATUSES, type PrRow } from '../api';
 import { signal } from 'sigx';
-import { st, ui, now, prUrl, refresh, prs, repo, projectOf, coordinatorOf, act } from '../store';
+import { st, ui, now, prUrl, refresh, prs, repo, reposOf, repoLabel, shortRepo, sameRepo, projectOf, coordinatorOf, act } from '../store';
 import { prState, syncFor, short, tileOf } from '../derive';
 import { ago, splitTitle } from '../util';
 import { Icon, Header, Chip, To } from '../ui';
@@ -38,6 +38,8 @@ function Grouped(list: PrRow[]) {
 }
 const FIRST = 12;
 const reading = signal({ on: false });
+// The repository picked in a project of several ('' = all of them).
+const only = signal({ project: '', repo: '' });
 
 /** What is known about it, in a line: who has it, its verdict, who wrote it. */
 function markOf(p: PrRow): string {
@@ -57,7 +59,7 @@ const Row = (p: PrRow) => {
     const late = p.due && now.value - p.since > DAY;
     return (
         <a key={`${p.repo}#${p.number}`} class="pr line" href={prUrl(p) || undefined} target="_blank" rel="noreferrer">
-            <span class="mono sm accent pr-n">#{p.number}</span>
+            <span class="mono sm accent pr-n ellipsis" title={p.repo || undefined}>{repoLabel(p.repo || st.repo) || (reposOf(ui.project).length > 1 ? shortRepo(p.repo || st.repo) : '')}#{p.number}</span>
             <span class="pr-main">
                 <span class="strong block">{t.areas.length > 0 ? `${t.areas.join(', ')}: ` : ''}{t.text}{t.ref ? ` (${t.ref})` : ''}</span>
                 <span class="sm muted">{markOf(p)}</span>
@@ -84,7 +86,11 @@ async function readAgain() {
 export function Prs() {
     const p = projectOf(ui.project);
     const name = p?.name ?? '';
-    const newest = [...prs.value].sort((a, b) => b.since - a.since);
+    const rs = reposOf(ui.project).filter((r) => r.follow !== 'off');
+    const pick = only.project === ui.project && rs.some((r) => sameRepo(r.repo, only.repo)) ? only.repo : '';
+    const inRepo = (r: string) => prs.value.filter((x) => sameRepo(x.repo || st.repo, r));
+    const mine = pick ? inRepo(pick) : prs.value;
+    const newest = [...mine].sort((a, b) => b.since - a.since);
     // Due ones by how they need someone (a re-review before a first review), newest first in each.
     const order = (x: PrRow) => { const i = PR_STATUSES.indexOf(x.status); return i < 0 ? PR_STATUSES.length : i; };
     const due = newest.filter((x) => x.due).sort((a, b) => order(a) - order(b));
@@ -98,9 +104,9 @@ export function Prs() {
         ? p ? `${name} has no repository yet.` : 'No repository configured: start the hub with CREW_REPO=owner/name.'
         : off === 'off'
         ? `${name} doesn’t follow its pull requests.`
-        : `${prs.value.length} open. ${lead ? `${lead.id} works through them; a mark says who has one.` : 'Without a coordinator, reviews wait for you.'}${p?.follow === 'quiet' ? ' It isn’t reminded of them.' : ''}`;
+        : `${prs.value.length} open${rs.length > 1 ? ` in ${rs.length} repositories` : ''}. ${lead ? `${lead.id} works through them; a mark says who has one.` : 'Without a coordinator, reviews wait for you.'}${p?.follow === 'quiet' ? ' It isn’t reminded of them.' : ''}`;
     return (
-        <div class="stack">
+        <div class={`stack ${rs.length > 1 ? 'many-repos' : ''}`}>
             {Header(
                 name ? `${name} pull requests` : 'Pull requests',
                 sub,
@@ -120,12 +126,27 @@ export function Prs() {
                 </section>
             ) : (
                 <>
+                    {rs.length > 1 && (
+                        <div class="row-gap wrap" role="group" aria-label="Repository">
+                            {['', ...rs.map((r) => r.repo)].map((r) => {
+                                const on = pick === r;
+                                const n = (r ? inRepo(r) : prs.value).length;
+                                // Only those with something open, and the one picked.
+                                if (r && n === 0 && !on) return null;
+                                return (
+                                    <button key={r} type="button" class={`pill-btn ${on ? 'on' : ''}`} aria-pressed={on ? 'true' : 'false'} title={r || undefined} onClick={() => { only.project = ui.project; only.repo = r; }}>
+                                        {r ? repoLabel(r) || shortRepo(r) : 'All'} <span class="count">{n}</span>
+                                    </button>
+                                );
+                            })}
+                        </div>
+                    )}
                     <section class="card" aria-labelledby="due">
                         <div class="card-head">
                             <h2 id="due">Review due <span class="count">{due.length}</span></h2>
                             <span class="sm muted">Re-reviews first, newest first</span>
                         </div>
-                        {due.length === 0 && <div class="empty-row">{Icon('check')} {prs.value.length === 0 ? 'No open pull requests.' : 'Nothing is due.'}</div>}
+                        {due.length === 0 && <div class="empty-row">{Icon('check')} {mine.length === 0 ? 'No open pull requests.' : 'Nothing is due.'}</div>}
                         {Grouped(shown)}
                         {due.length > shown.length && (
                             <button class="more-row" onClick={() => (ui.prAll = true)}>

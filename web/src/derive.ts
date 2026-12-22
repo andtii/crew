@@ -3,7 +3,7 @@
 
 import { computed } from 'sigx';
 import { ended, OPERATOR, type Agent, type Alert, type CloudStart, type CrewEvent, type Memory, type PrRow, type Question, type Runner, type Session } from './api';
-import { st, now, projectOf, openProjects, prsOf, coordinatorOf, unackedAlerts, repoOf, liveRunners } from './store';
+import { st, now, projectOf, openProjects, prsOf, coordinatorOf, unackedAlerts, repoOf, repoLabel, liveRunners } from './store';
 import { about, liveness, usagePct } from './util';
 
 /** ok = green, warn = amber, bad = red, info = blue, off = grey. */
@@ -111,8 +111,14 @@ export const reachOf = (project: string) => st.agents.filter((a) => a.name !== O
 
 export function syncFor(project: string): { at: number; note: string; on: boolean } {
     if (!project) return { at: st.prsSyncedAt, note: st.prsSyncNote, on: st.repo !== '' };
-    const x = st.prSyncs.find((y) => y.project === project);
-    return x ? { at: x.at, note: x.note, on: true } : { at: 0, note: '', on: false };
+    const xs = st.prSyncs.filter((y) => y.project === project);
+    if (xs.length === 0) return { at: 0, note: '', on: false };
+    // The same trouble everywhere (gh logged out) is said once.
+    const bad = xs.filter((x) => x.note);
+    const same = bad.length > 1 && bad.every((x) => x.note === bad[0].note);
+    const note = same ? bad[0].note : bad.map((x) => { const l = repoLabel(x.repo, project); return l ? `${l}: ${x.note}` : x.note; }).join('; ');
+    // All of them were read since: the one that waited longest.
+    return { at: Math.min(...xs.map((x) => x.at)), note, on: true };
 }
 
 export function prNote(project: string): { due: number; open: number; note: string } {
