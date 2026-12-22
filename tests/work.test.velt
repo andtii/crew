@@ -153,3 +153,26 @@ export function test_cloud_sessions_too() {
   assertEq(st.task(1).status, "claimed");
   assertEq(phase(st, 1), "check");
 }
+
+// A `claude -p` that a worker runs has the worker's name, and its hook says "leave" when it ends:
+// the worker stays, with the tasks it claimed, until its own process ends.
+export function test_a_helpers_end_is_not_the_sessions() {
+  const st = setUp();
+  const id = worker(st, "one thing");
+  const t = st.post("pc-s1", "more", "", "pc-s2", null, [], 2 * MIN);
+  st.claim("pc-s2", t.id, 2 * MIN);
+  assertEq(st.leave("pc-s2", 3 * MIN), 0);
+  assert(st.agent("pc-s2") != null);
+  assertEq(st.task(t.id).status, "claimed");
+  report(st, "pc", id, [], "exited", "", -1.0, "", "", 4 * MIN);
+  assert(st.agent("pc-s2") == null);
+  assertEq(st.task(t.id).status, "open");
+}
+
+// `crew leave` typed in the session itself still counts.
+export function test_a_session_can_leave() {
+  const st = setUp();
+  worker(st, "one thing");
+  st.leave("pc-s2", 3 * MIN, true);
+  assert(st.agent("pc-s2") == null);
+}

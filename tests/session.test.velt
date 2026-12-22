@@ -1,4 +1,4 @@
-import { stopReason, codexTuis, etimeSecs, relayRuns } from "../src/session";
+import { stopReason, isHelper, codexTuis, etimeSecs, relayRuns } from "../src/session";
 import { sessionName, codexProfileName } from "../src/client";
 
 // The Stop hook sends Claude back only when this session's watch has stopped, and only once.
@@ -58,4 +58,14 @@ export function test_codex_names() {
   assertEq(codexProfileName("/Users/x/.codex/"), "codex");
   assertEq(codexProfileName("/Users/x/.codex-work"), "codex-work");
   assertEq(codexProfileName("/srv/codexhome"), "codexhome");
+}
+
+export function test_helper_claude() {
+  assert(isHelper("a", "b", "startup"));
+  assert(isHelper("a", "b", "")); // SessionEnd and Stop don't say
+  assert(!isHelper("a", "a", "startup"));
+  assert(!isHelper("", "b", "startup")); // its first start
+  assert(!isHelper("a", "b", "clear"));
+  assert(!isHelper("a", "b", "resume"));
+  assert(!isHelper("a", "", ""));
 }
