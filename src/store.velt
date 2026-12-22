@@ -77,6 +77,10 @@ export type Task = {
   seenBy?: string[]; // who looked at it (crew show) since it finished: its poster's loose end ends
   model?: string; // the model the session doing it should run ("" = the subscription's default)
   project?: string; // whose task it is: only that project's sessions see and claim it
+  session?: string; // the session (s<n>, c<n>) started for it
+  auto?: bool; // crew keeps it for that session (work.velt)
+  phase?: string; // in lists: how its session does (working | check | stopped); not stored
+  doing?: string; // in lists: what its session says; not stored
 };
 
 // `to` null: every agent sees it (filtered by task match for task.new).
@@ -832,7 +836,8 @@ export class Store {
       }
     }
     let released: i64 = 0;
-    const mine = this.s.tasks.filter((t) => t.status === "claimed" && t.claimedBy === name).map((t) => t.id);
+    // (Not those crew keeps for a session: they follow the session, and a resumed one goes on.)
+    const mine = this.s.tasks.filter((t) => t.status === "claimed" && t.claimedBy === name && !(t.auto ?? false)).map((t) => t.id);
     for (const id of mine) {
       this.release(id, name, now, `${name} left`);
       released++;
@@ -1104,6 +1109,9 @@ export class Store {
     }
     t.status = "open";
     t.claimedBy = null;
+    // Handed back: anyone's from now on.
+    t.auto = false;
+    t.session = "";
     t.updated = now;
     t.notes.push({ at: now, by: name, text: `released: ${why}` });
     this.emit(now, "task.released", name, t.from, t.id, why);

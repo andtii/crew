@@ -5,6 +5,7 @@
 import { countCost, countTurn, countStarted, countHandoff } from "./stats";
 import { modelFor, modelOutUntil, familyOf, scopedFamily, modelLabel, plainModel, windowName, withSeen, newestId, plainId } from "./models";
 import { cloudBrief, sessionUrl } from "./cloudstart";
+import { trackWork, workStopped, workResumed, workMoved, workDropped } from "./work";
 import { ImageIn, checkImages, validEffort, effortsText } from "./claude";
 import { validCodexEffort, codexEffortsText, codexModel, effortsOf } from "./codex";
 import { shareRefusal, useGrant, askShare, askBack } from "./shares";
@@ -927,7 +928,7 @@ export function saveSetup(st: Store, project: string, setup: CoordinatorSetup): 
 
 // `project`: the one it works in (Store.pickProject says which; "" = none).
 // `engine`: claude | codex | "" (the profile's, else the model's, else usualEngine).
-export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64, asked: string = "", force: bool = false, role: string = "", tags: string[] = [], replacing: string = "", keep: bool = false, effort: string = "", project: string = "", engineAsked: string = ""): Session {
+export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64, asked: string = "", force: bool = false, role: string = "", tags: string[] = [], replacing: string = "", keep: bool = false, effort: string = "", project: string = "", engineAsked: string = "", hasTask: bool = false): Session {
   if (engineAsked !== "" && engineAsked !== "claude" && engineAsked !== "codex") {
     throw new CrewError(400, `unknown engine ${engineAsked} (claude, codex)`);
   }
@@ -1066,7 +1067,12 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
   countStarted(st, now);
   queue(st, s, "start", prompt, "");
   st.emit(now, "session.new", by, null, 0, `${id} on ${r.name}${dir !== "" ? ` in ${dir}` : ""}: ${s.title}`, project);
-  prune(st);
+  // Work of its own is on the board (work.velt): not a coordinator, not a successor (the task moves
+  // to it), and not one started for a task there is already.
+  if (role === "" && replacing === "" && !hasTask && prompt.trim() !== "") {
+    trackWork(st, id, s.agent, by, s.title, prompt, s.model, project, now);
+  }
+  prune(st, now);
   return s;
 }
 
@@ -1200,6 +1206,9 @@ export function say(st: Store, who: string, id: string, text: string, now: i64, 
   const pics = images.length > 0 ? `${text.trim() !== "" ? "\n\n" : ""}(${images.length} image${images.length === 1 ? "" : "s"})` : "";
   addLine(s, now, "user", `${who === s.by ? "" : `(${who}) `}${text}${pics}`);
   s.updated = now;
+  if (!text.startsWith("[crew]")) {
+    workResumed(st, s.id, who, now);
+  }
   return s;
 }
 
@@ -1216,6 +1225,7 @@ export function interrupt(st: Store, who: string, id: string, now: i64): Session
 export function stop(st: Store, who: string, id: string, now: i64): Session {
   const s = session(st, id);
   mayControl(st, s, who);
+  workStopped(st, s.id, who, now);
   if (ended(s)) {
     return s;
   }
@@ -1237,6 +1247,7 @@ export function stop(st: Store, who: string, id: string, now: i64): Session {
 export function kill(st: Store, who: string, id: string, now: i64): Session {
   const s = session(st, id);
   mayControl(st, s, who);
+  workStopped(st, s.id, who, now);
   if (ended(s)) {
     return s;
   }
@@ -1358,10 +1369,11 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
   const posted = st.s.tasks.filter((t) => t.from === who && (t.status === "open" || t.status === "claimed"));
   const held = st.s.tasks.filter((t) => t.status === "claimed" && t.claimedBy === who);
   const lines: string[] = [];
-  for (const t of held) {
+  // (Not the tasks crew keeps for sessions: they follow the sessions, listed below.)
+  for (const t of held.filter((x) => !(x.auto ?? false))) {
     lines.push(`- task #${t.id} (yours now; finish it with crew done ${t.id}): ${t.title}`);
   }
-  for (const t of posted) {
+  for (const t of posted.filter((x) => !(x.auto ?? false))) {
     lines.push(`- task #${t.id} you posted, ${t.status}${t.claimedBy != null ? ` by ${t.claimedBy}` : ""}: ${t.title}`);
   }
   for (const x of mine) {
@@ -1378,7 +1390,7 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
   const inherited = dir !== "" ? dir : (me != null && !moved ? plausibleDir(me.dir) : "");
   const next = spawnSession(st, by, target, os, inherited, `${header}${brief}`,
     mode !== "" ? mode : (me != null ? me.mode : ""), model !== "" ? model : (me != null && engineOfSession(me) === engine ? me.model : ""), role, now, profile,
-    !keep, me != null ? (me.role ?? "") : "", me != null ? (me.tags ?? []) : [], me != null ? me.id : "", false, me != null && engineOfSession(me) === engine ? (me.effort ?? "") : "", st.projectOf(who), engine);
+    !keep, me != null ? (me.role ?? "") : "", me != null ? (me.tags ?? []) : [], me != null ? me.id : "", false, me != null && engineOfSession(me) === engine ? (me.effort ?? "") : "", st.projectOf(who), engine, true);
   next.continues = me != null ? me.id : who;
   for (const x of mine) {
     x.by = next.agent;
@@ -1391,6 +1403,10 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
     t.updated = now;
     t.notes.push({ at: now, by: who, text: `handed over to ${next.agent}` });
   }
+  if (me != null) {
+    workMoved(st, me.id, next.id);
+  }
+  const passed = held.concat(posted).filter((t) => !(t.auto ?? false)).map((t) => t.id);
   const hid = st.s.nextHandoff ?? 1;
   st.s.nextHandoff = hid + 1;
   countHandoff(st, now);
@@ -1398,10 +1414,10 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
   records.push({
     id: hid, at: now, from: who, fromSession: me != null ? me.id : "", to: next.agent, toSession: next.id,
     runner: next.runner, profile: next.profile ?? "", notes: brief.length > 20000 ? `${brief.slice(0, 20000)}\n[cut]` : brief,
-    sessions: mine.map((x) => x.id), tasks: held.map((t) => t.id).concat(posted.map((t) => t.id)), auto,
+    sessions: mine.map((x) => x.id), tasks: passed, auto,
   });
   st.s.handoffs = records.length > 100 ? records.slice(records.length - 100) : records;
-  st.emit(now, "handoff", who, null, 0, `${who} handed over to ${next.agent} (${next.runner}/${next.profile ?? ""}${auto !== "" ? `, ${auto}` : ""}): ${held.length + posted.length} task(s), ${mine.length} session(s); crew handoffs show ${hid}`);
+  st.emit(now, "handoff", who, null, 0, `${who} handed over to ${next.agent} (${next.runner}/${next.profile ?? ""}${auto !== "" ? `, ${auto}` : ""}): ${passed.length} task(s), ${mine.length} session(s); crew handoffs show ${hid}`);
   let stopping = false;
   if (me != null && !ended(me) && !keep) {
     if (auto !== "") {
@@ -1412,7 +1428,7 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
     me.exit = `handed over to ${next.agent}`;
     stopping = true;
   }
-  return { successor: summary(next), sessions: mine.map((x) => x.id), tasks: held.map((t) => t.id).concat(posted.map((t) => t.id)), stopping, record: hid };
+  return { successor: summary(next), sessions: mine.map((x) => x.id), tasks: passed, stopping, record: hid };
 }
 
 // Asks session `id` to wind down and hand over (it writes the notes). With `now`, or when it
@@ -1552,7 +1568,7 @@ export function report(st: Store, runnerName: string, id: string, lines: LineIn[
       if (status === "failed" && s.claudeId === "" && (s.continues ?? "") !== "") {
         const back: Task[] = [];
         for (const t of st.s.tasks) {
-          if (t.status === "claimed" && t.claimedBy === s.agent) {
+          if (t.status === "claimed" && t.claimedBy === s.agent && !(t.auto ?? false)) {
             t.status = "open";
             t.claimedBy = null;
             t.to = COORDINATOR;
@@ -1590,12 +1606,13 @@ export function linesSince(s: Session, since: i64): Session {
 }
 
 // Keeps the newest sessions: ended ones go first.
-function prune(st: Store): void {
+function prune(st: Store, now: i64): void {
   if (st.sessions.length <= MAX_SESSIONS) {
     return;
   }
   const drop = st.sessions.length - MAX_SESSIONS;
   const old = st.sessions.filter((s) => ended(s)).slice(0, drop).map((s) => s.id);
+  workDropped(st, old, now);
   st.setSessions(st.sessions.filter((s) => !old.includes(s.id)));
 }
 
@@ -1964,6 +1981,9 @@ export function removeSessions(st: Store, who: string, ids: string[], now: i64):
     gone.push(s.id.clone());
   }
   if (gone.length > 0) {
+    for (const id of gone) {
+      workStopped(st, id, who, now);
+    }
     st.setSessions(st.sessions.filter((x) => !gone.includes(x.id)));
     st.setCommands(st.commands.filter((c) => !gone.includes(c.session)));
   }
@@ -2073,8 +2093,9 @@ export function spawnForTask(st: Store, by: string, id: i64, on: string | null, 
     throw new CrewError(403, `only ${t.from}, the coordinator or the operator starts a session for #${id}`);
   }
   const brief = `${t.title}\n\n${t.body}\n\nThis is crew task #${t.id} (crew show ${t.id}): crew claim ${t.id} first, post progress with crew note ${t.id} "...", and finish with crew done ${t.id} "<result, PR link>" (or crew fail ${t.id} "<why>").`;
-  const s = spawnSession(st, by, on, os ?? t.os, dir, brief, mode, model !== "" ? model : (t.model ?? ""), `#${t.id} ${t.title}`, now, profile, force, "", [], "", false, "", t.project ?? "", engine);
+  const s = spawnSession(st, by, on, os ?? t.os, dir, brief, mode, model !== "" ? model : (t.model ?? ""), `#${t.id} ${t.title}`, now, profile, force, "", [], "", false, "", t.project ?? "", engine, true);
   st.assign(by === t.from || by === OPERATOR ? by : lead, t.id, s.agent, now);
+  t.session = ownCopy(s.id);
   return s;
 }
 
@@ -2170,6 +2191,9 @@ export function spawnCloud(st: Store, by: string, text: string, task: i64, model
     list.splice(over >= 0 ? over : 0, 1);
   }
   st.s.cloudStarts = list;
+  if (task === 0) {
+    trackWork(st, id, id, by, title, text, m, project, now);
+  }
   // The routine needs a full id; the hub picks it, so a runner from before the model still starts it.
   const runs = newestId(st.s.seenModels ?? [], m);
   const c = st.s.nextCommand ?? 1;
@@ -2282,6 +2306,7 @@ export function cloudSay(st: Store, who: string, id: string, text: string, now: 
   const c = st.s.nextCommand ?? 1;
   st.s.nextCommand = c + 1;
   st.commands.push({ n: c, runner: cs.runner, session: cs.id, kind: "cloud-say", text: sent, dir: "", mode: "", model: "", resume: ownCopy(cs.session), profile: ownCopy(cs.profile), agent: "", by: ownCopy(who) });
+  workResumed(st, cs.id, who, now);
   cloudLine(cs, now, "user", `${who === cs.by || who === OPERATOR ? "" : `(${who}) `}${text}`);
   cs.updated = now;
   return cs;
@@ -2396,6 +2421,9 @@ export function removeClouds(st: Store, who: string, ids: string[], now: i64): s
     gone.push(cs.id.clone());
   }
   if (gone.length > 0) {
+    for (const id of gone) {
+      workStopped(st, id, who, now);
+    }
     for (const cs of st.s.cloudStarts ?? []) {
       if (gone.includes(cs.id)) {
         st.closeCloud(cs, cs.agent, `${who} took it off the hub`, now);
@@ -2442,6 +2470,11 @@ export function cloudStarted(st: Store, who: string, id: string, now: i64): Clou
   const me = st.agent(who);
   if (me != null && (cs.project ?? "") !== "") {
     me.project = ownCopy(cs.project ?? "");
+  }
+  for (const t of st.s.tasks) {
+    if ((t.auto ?? false) && (t.session ?? "") === cs.id) {
+      t.claimedBy = ownCopy(who);
+    }
   }
   if (cs.task > 0) {
     const t = st.task(cs.task);

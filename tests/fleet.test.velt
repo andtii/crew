@@ -459,7 +459,7 @@ export function test_usage_alerts_and_handoff() {
   assertEq(c2.dir, "/x/repo");
   assertEq(h.sessions.join(","), w.id);
   assertEq(st.sessions.find((x) => x.id === w.id)?.by ?? "", c2.agent);
-  assertEq(st.s.tasks[0].from, c2.agent);
+  assertEq(st.s.tasks.find((t) => t.title === "a task")?.from ?? "", c2.agent);
   assert(h.stopping);
   assertEq(st.sessions.find((x) => x.id === c1.id)?.status ?? "", "stopping");
   const start = takeCommands(st, "mac").find((c) => c.kind === "start");

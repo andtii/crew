@@ -57,7 +57,8 @@ Who you are (stored per directory; or --as <name> / CREW_AS):
 
 Tasks:
   crew post <title> [--body <text> | --body-file <f>] [--to <name>|coordinator] [--os darwin|linux|win32] [--tags a,b] [--model m]
-  crew tasks [--all]              open and claimed tasks (--all: finished ones too)
+  crew tasks [--all]              open and claimed tasks (--all: finished ones too); every session started
+                                  with crew spawn has one, which crew keeps
   crew show <id>                  a task with its notes and result
   crew claim [id]                 take a task (no id: the oldest open one that matches you)
   crew note <id> <text>           progress, a question, an answer
@@ -416,7 +417,10 @@ function taskLine(t: Task): string {
   if (t.tags.length > 0) where.push(`[${t.tags.join(",")}]`);
   const who = t.claimedBy != null && t.status !== "cancelled" && t.status !== "open" ? ` by ${t.claimedBy}` : "";
   const w = where.length > 0 ? ` (${where.join(" ")})` : "";
-  return `#${t.id} ${t.status}${who}: ${t.title}${w}  from ${t.from}, ${ago(t.updated)}`;
+  const phase = t.phase ?? "";
+  const how = phase === "check" ? " (check its result)" : phase !== "" && phase !== "working" ? ` (${phase})` : "";
+  const doing = (t.doing ?? "") !== "" ? `\n    ${t.session ?? ""}: ${t.doing ?? ""}` : "";
+  return `#${t.id} ${t.status}${who}${how}: ${t.title}${w}  from ${t.from}, ${ago(t.updated)}${doing}`;
 }
 
 function showTask(t: Task): void {

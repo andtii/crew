@@ -1,0 +1,155 @@
+import { emptyState, Store, Task, OPERATOR } from "../src/store";
+import { runnerJoin, spawnSession, report, stop, say, handoff, spawnForTask, removeSessions, spawnCloud, cloudStarted } from "../src/fleet";
+import { taskRow, adoptWork } from "../src/work";
+import { tidy } from "../src/housekeeping";
+import { todosFor } from "../src/todos";
+
+const MIN: i64 = 60000;
+const DAY: i64 = 86400000;
+
+function setUp(): Store {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 0, ["a"]);
+  spawnSession(st, OPERATOR, "pc", null, "", "/maintain", "", "", "coordinator", 0, "", true, "coordinator", [], "", true);
+  st.join("pc-s1", "h", "win32", ["maintainer"], "C:/Dev", 0);
+  return st;
+}
+
+// A worker of the coordinator's, at work.
+function worker(st: Store, brief: string): string {
+  const s = spawnSession(st, "pc-s1", "pc", null, "", brief, "", "", "", MIN, "", true);
+  report(st, "pc", s.id, [], "working", `c-${s.id}`, -1.0, "", "", 2 * MIN);
+  st.join(s.agent, "h", "win32", [], "C:/Dev", 2 * MIN);
+  return s.id;
+}
+
+function turnEnds(st: Store, id: string, said: string, at: i64): void {
+  report(st, "pc", id, [{ kind: "assistant", text: said }], "idle", "", -1.0, "", "", at);
+}
+
+function phase(st: Store, id: i64): string {
+  return taskRow(st, st.task(id)).phase ?? "";
+}
+
+// A spawn is on the board by itself, says how its worker does, and is done when it is stopped.
+export function test_a_spawn_keeps_its_task() {
+  const st = setUp();
+  assertEq(st.s.tasks.length, 0); // not the coordinator
+  const id = worker(st, "# Task: port the parser\n\nThe brief.");
+  assertEq(st.s.tasks.length, 1);
+  const t = st.task(1);
+  assertEq(t.title, "port the parser");
+  assertEq(t.from, "pc-s1");
+  assertEq(t.claimedBy ?? "", "pc-s2");
+  assertEq(phase(st, 1), "working");
+  assert(!st.eventsFor("pc-s1", 0).some((e) => e.task === 1)); // nobody is woken for it
+  st.agent("pc-s2")!.status = "on the lexer, PR #12";
+  assertEq(taskRow(st, st.task(1)).doing ?? "", "on the lexer, PR #12");
+  turnEnds(st, id, "Done: PR #12 is open.\nMore.", 3 * MIN);
+  assertEq(phase(st, 1), "check");
+  assertEq(taskRow(st, st.task(1)).doing ?? "", "Done: PR #12 is open.");
+  stop(st, "pc-s1", id, 4 * MIN);
+  assertEq(st.task(1).status, "done");
+  assert((st.task(1).result ?? "").startsWith("Done: PR #12"));
+  assert(!todosFor(st, "pc-s1", 60 * MIN).some((x) => x.key.startsWith("task:")));
+}
+
+// Stopped at work it is cancelled; more to do opens it again.
+export function test_stopped_at_work_and_resumed() {
+  const st = setUp();
+  const id = worker(st, "one thing");
+  stop(st, "pc-s1", id, 3 * MIN);
+  report(st, "pc", id, [], "exited", "", -1.0, "stopped", "", 3 * MIN);
+  assertEq(st.task(1).status, "cancelled");
+  say(st, "pc-s1", id, "go on", 4 * MIN);
+  assertEq(st.task(1).status, "claimed");
+  assertEq(phase(st, 1), "working");
+  assertEq(st.s.tasks.length, 1);
+}
+
+// The worker leaves the crew when its process ends: the task stays with the session.
+export function test_leaving_and_failing_keep_it() {
+  const st = setUp();
+  const id = worker(st, "one thing");
+  st.leave("pc-s2", 3 * MIN);
+  report(st, "pc", id, [], "failed", "", -1.0, "exit 1", "", 3 * MIN);
+  assertEq(st.task(1).status, "claimed");
+  assertEq(phase(st, 1), "stopped");
+  assertEq(taskRow(st, st.task(1)).doing ?? "", "exit 1");
+}
+
+export function test_a_handover_moves_it() {
+  const st = setUp();
+  const id = worker(st, "one thing");
+  const h = handoff(st, "pc-s2", "notes", null, null, "", "", "", "", false, 3 * MIN);
+  assertEq(h.tasks.length, 0); // its own goes without saying
+  report(st, "pc", id, [], "exited", "", -1.0, "", "", 4 * MIN);
+  assertEq(st.s.tasks.length, 1);
+  assertEq(st.task(1).status, "claimed");
+  assertEq(st.task(1).session ?? "", h.successor.id);
+  assertEq(st.task(1).claimedBy ?? "", h.successor.agent);
+  assertEq(phase(st, 1), "working");
+  // The coordinator's successor has the workers' tasks.
+  handoff(st, "pc-s1", "notes", null, null, "", "", "", "", false, 5 * MIN);
+  assertEq(st.s.tasks.length, 1);
+  assertEq(st.task(1).from, "pc-s4");
+}
+
+// Started for a task there is already: no second one.
+export function test_a_task_started_has_no_second() {
+  const st = setUp();
+  const t: Task = st.post(OPERATOR, "planned", "brief", "coordinator", null, [], MIN);
+  const s = spawnForTask(st, "pc-s1", t.id, "pc", null, "", "", "", "", true, 2 * MIN);
+  assertEq(st.s.tasks.length, 1);
+  report(st, "pc", s.id, [], "working", "c", -1.0, "", "", 3 * MIN);
+  st.join(s.agent, "h", "win32", [], "C:/Dev", 3 * MIN);
+  st.claim(s.agent, t.id, 4 * MIN);
+  assertEq(phase(st, t.id), "working");
+}
+
+// The hub drops ended sessions after a day: their tasks end as they stood.
+export function test_dropped_sessions_close_theirs() {
+  const st = setUp();
+  const a = worker(st, "finished");
+  const b = worker(st, "crashed");
+  turnEnds(st, a, "All good", 3 * MIN);
+  report(st, "pc", a, [], "exited", "", -1.0, "", "", 3 * MIN);
+  report(st, "pc", b, [], "failed", "", -1.0, "exit 1", "", 3 * MIN);
+  tidy(st, 2 * DAY, 14, 1);
+  assertEq(st.task(1).status, "done");
+  assertEq(st.task(1).result ?? "", "All good");
+  assertEq(st.task(2).status, "cancelled");
+  // Taken off the hub by hand: the same.
+  const c = worker(st, "third");
+  turnEnds(st, c, "ok", 3 * DAY);
+  report(st, "pc", c, [], "exited", "", -1.0, "", "", 3 * DAY);
+  removeSessions(st, "pc-s1", [c], 3 * DAY);
+  assertEq(st.task(3).status, "done");
+}
+
+// Sessions at work from before get theirs once, named after what their line was about.
+export function test_adopts_what_runs() {
+  const st = setUp();
+  worker(st, "the first of the line");
+  handoff(st, "pc-s2", "notes", null, null, "", "", "", "", false, 3 * MIN);
+  st.s.tasks = [];
+  const next = st.sessions.find((x) => x.id === "s3")!;
+  next.title = "continues s2";
+  assertEq(adoptWork(st, 4 * MIN), 1);
+  assertEq(st.s.tasks[0].title, "the first of the line");
+  assertEq(st.s.tasks[0].session ?? "", "s3");
+  assertEq(adoptWork(st, 5 * MIN), 0);
+}
+
+export function test_cloud_sessions_too() {
+  const st = setUp();
+  const c = spawnCloud(st, OPERATOR, "draw the pages", 0, "", "a", "https://github.com/x/y", MIN);
+  assertEq(st.task(1).title, "draw the pages");
+  assertEq(phase(st, 1), "working");
+  st.join("cloud-1", "vm", "linux", ["cloud"], "/w", 2 * MIN);
+  cloudStarted(st, "cloud-1", c.id, 2 * MIN);
+  assertEq(st.task(1).claimedBy ?? "", "cloud-1");
+  st.leave("cloud-1", 3 * MIN);
+  assertEq(st.task(1).status, "claimed");
+  assertEq(phase(st, 1), "check");
+}

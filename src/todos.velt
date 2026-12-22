@@ -47,7 +47,8 @@ export function todosFor(st: Store, who: string, now: i64): Todo[] {
     }
   }
   for (const t of st.s.tasks) {
-    if (t.from !== who) {
+    // (One crew keeps for a session: the session is the loose end, above.)
+    if (t.from !== who || ((t.auto ?? false) && t.claimedBy != null)) {
       continue;
     }
     if ((t.status === "done" || t.status === "failed") && !(t.seenBy ?? []).includes(who)) {

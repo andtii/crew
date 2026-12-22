@@ -418,6 +418,13 @@ hands it on to a running session (`crew assign`) or a new one (`crew spawn --tas
 directly; **Start a session for it** on an open task does it yourself. A task addressed to someone who
 has left goes to the coordinator.
 
+**The board keeps itself.** Every session started with a brief (`crew spawn`, New session, a cloud
+start) gets a task, tied to it: *In progress* while it works, *Waiting for a check* when it has finished
+its turn or stopped working (failed, lost). Stopping a session after its last turn closes its task as
+done, with what it said last; stopping it at work cancels it. A message with more to do opens it again, a
+handover moves it to the successor, and the worker or its starter can close it with `crew done`. Work
+that is planned but not started is an open task: `crew post`, then `crew spawn --task <id>`.
+
 The coordinator is a role, not a name: whoever coordinates now may claim, close, cancel and
 reassign any task, also those posted by or for an earlier coordinator's name, and what is
 addressed to an earlier coordinator (messages, task results) reaches it. A successor that fails

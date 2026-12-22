@@ -12,6 +12,7 @@
 //     reminder and loose-end records.
 
 import { Store } from "./store";
+import { closeOldWork, workDropped } from "./work";
 import { ended, endSilentClouds, fixTitles } from "./fleet";
 
 const DAY: i64 = 86400000;
@@ -44,6 +45,7 @@ export function tidy(st: Store, now: i64, keepDays: i64, sessionDays: i64 = 0): 
   const kept = st.sessions.filter((s) => !(ended(s) && (now - s.updated > keepSessions || (s.status === "failed" && s.claudeId === "" && now - s.updated > NEVER_RAN))));
   if (kept.length < before) {
     const ids = kept.map((s) => s.id);
+    workDropped(st, st.sessions.filter((s) => !ids.includes(s.id)).map((s) => s.id.clone()), now);
     st.setSessions(kept);
     st.s.handoffs = (st.s.handoffs ?? []).filter((h) => ids.includes(h.toSession) || now - h.at <= keep);
     out.sessions = (before - kept.length) as i64;
@@ -55,10 +57,13 @@ export function tidy(st: Store, now: i64, keepDays: i64, sessionDays: i64 = 0): 
   const cloudsKept = clouds.filter((c) => !((c.status === "left" || c.status === "failed") && now - c.updated > keep));
   if (cloudsKept.length < clouds.length) {
     out.clouds = (clouds.length - cloudsKept.length) as i64;
+    const ids = cloudsKept.map((c) => c.id);
+    workDropped(st, clouds.filter((c) => !ids.includes(c.id)).map((c) => c.id.clone()), now);
     st.s.cloudStarts = cloudsKept;
   }
 
   // Tasks: finished ones after `keep`, and beyond the newest MAX_FINISHED finished.
+  closeOldWork(st, now);
   const tasksBefore = st.s.tasks.length;
   let tasks = st.s.tasks.filter((t) => !(finished(t.status) && now - t.updated > keep));
   const done = tasks.filter((t) => finished(t.status)).toSorted((a, b) => (b.updated - a.updated) as f64);

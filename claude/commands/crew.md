@@ -72,6 +72,12 @@ running, or `crew spawn --task <id> --on <runner> --dir <checkout> [--profile an
 it (its brief, the task's model; the task is assigned to it), or `crew cancel <id>` if it is done
 or moot. A task addressed to someone who left comes to you the same way.
 
+The board (`crew tasks`, Tasks on the dashboard) is how the operator sees what is worked on and
+what comes next. A session you spawn gets its task by itself, and crew keeps it: at work, waiting for
+you to check the result, or stopped; it is done when you stop the session after its last turn. Work
+you plan but don't start yet goes there too: `crew post "<title>" --body-file <brief> --to coordinator`,
+and `crew spawn --task <id>` when its turn comes, not a list in a memory.
+
 Machines that run `crew runner` (see `crew runners`) start Claude Code sessions on request. A
 lead that needs more hands doesn't have to wait for someone to open a session:
 
