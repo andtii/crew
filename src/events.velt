@@ -4,7 +4,7 @@
 import { Event } from "./store";
 
 export function eventLine(e: Event): string {
-  const task = e.task > 0 ? ` #${e.task}` : "";
+  const task = e.task > 0 ? ` T-${e.task}` : "";
   switch (e.kind) {
     case "msg":
       return `MSG from ${e.from}${e.to == null ? " (to all)" : (e.to ?? "").startsWith("tag:") || (e.to ?? "").startsWith("machine:") ? ` (to ${e.to ?? ""})` : ""}: ${e.text}`;

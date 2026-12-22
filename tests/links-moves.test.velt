@@ -1,0 +1,77 @@
+import { emptyState, Store, Task, OPERATOR } from "../src/store";
+import { addProject } from "../src/projects";
+import { runnerJoin, spawnSession } from "../src/fleet";
+import { linkWritten, linkEvent, unlinkTask, linkTask } from "../src/links";
+import { eventLine } from "../src/events";
+
+function setUp(): Store {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 0, ["a"]);
+  addProject(st, OPERATOR, "shop", "Shop", "acme/core", ["C:/Dev/shop"], "", 1, []);
+  return st;
+}
+function working(st: Store, title: string, body: string): Task {
+  const t = st.post(OPERATOR, title, body, null, null, [], 2, "", "shop");
+  linkWritten(st, t, 2);
+  t.status = "claimed";
+  t.claimedBy = "mac-s9";
+  return t;
+}
+function pr(action: string, n: i64, title: string, body: string, merged: bool): string {
+  return JSON.stringify({ action, number: n, repository: { full_name: "acme/core" }, pull_request: { number: n, title, body, merged, draft: false, user: { login: "dev" }, head: { ref: "other", sha: "a" } } });
+}
+// A pull request the brief only mentions ("start when #99 has landed") doesn't close the task.
+export function test_a_pull_request_the_brief_mentions_moves_nothing() {
+  const st = setUp();
+  const t = working(st, "port the parser", "Start when #99 has landed; it changes the lexer.");
+  linkEvent(st, "pull_request", pr("closed", 99, "lexer", "", true), 10, "acme/core", "shop");
+  assertEq(t.status, "claimed");
+}
+// "Unlike T-12" in a pull request's text: only a mention.
+export function test_a_task_named_in_passing_moves_nothing() {
+  const st = setUp();
+  const t = working(st, "port the parser", "");
+  linkEvent(st, "pull_request", pr("closed", 50, "docs", `Unlike T-${t.id}, this only touches docs.`, true), 10, "acme/core", "shop");
+  assertEq(t.status, "claimed");
+}
+// Nor is the starter of a kept task told its session can stop, or its worker told of trouble.
+export function test_a_kept_task_hears_nothing_of_a_mentioned_pull_request() {
+  const st = setUp();
+  spawnSession(st, OPERATOR, "pc", null, "", "Port it once #99 is in.", "", "", "port", 3, "", true, "", [], "", false, "", "shop");
+  linkEvent(st, "pull_request", pr("closed", 99, "lexer", "", true), 10, "acme/core", "shop");
+  assertEq(st.s.events.filter((e) => e.kind === "task.note").map((e) => eventLine(e)).join("|"), "");
+}
+// "pr-" in an ordinary branch is not the merge queue's.
+export function test_only_merge_queue_branches_name_a_pull_request() {
+  const st = setUp();
+  const t = working(st, "x", "");
+  linkEvent(st, "pull_request", pr("opened", 5, `x T-${t.id}`, "", false), 9, "acme/core", "shop");
+  const run = JSON.stringify({ action: "completed", repository: { full_name: "acme/core" }, workflow_run: { id: 1, name: "CI", conclusion: "failure", head_branch: "expr-5-cleanup", event: "push", pull_requests: [] } });
+  assertEq(linkEvent(st, "workflow_run", run, 10, "acme/core", "shop").length, 0);
+}
+// Taken off by hand, a pull request isn't linked again by its next event.
+export function test_an_unlinked_pull_request_stays_unlinked() {
+  const st = setUp();
+  const t = working(st, "x", "");
+  linkEvent(st, "pull_request", pr("opened", 5, `x T-${t.id}`, "", false), 9, "acme/core", "shop");
+  unlinkTask(st, OPERATOR, t.id, "#5", 10);
+  linkEvent(st, "pull_request", pr("closed", 5, `x T-${t.id}`, "", true), 11, "acme/core", "shop");
+  assertEq(t.status, "claimed");
+}
+// "Blocked by task T-12", "the hotfix T-12": mentions, not closing words.
+export function test_words_that_only_mention_a_task() {
+  for (const say of ["Blocked by task", "See also task", "Same prefix as in the hotfix", "The prefix"]) {
+    const st = setUp();
+    const t = working(st, "port the parser", "");
+    linkEvent(st, "pull_request", pr("closed", 50, "docs", `${say} T-${t.id}.`, true), 10, "acme/core", "shop");
+    assertEq(`${say}: ${t.status}`, `${say}: claimed`);
+  }
+}
+// Linking by hand one the brief mentions makes it the one doing the task, without an error.
+export function test_linking_one_the_brief_mentions() {
+  const st = setUp();
+  const t = working(st, "port the parser", "Finish #99.");
+  let msg = "";
+  try { linkTask(st, OPERATOR, t.id, "99", 5); } catch (e) { msg = e.message; }
+  assertEq(`${msg}|${(t.links ?? [])[0].does ?? false}`, "|true");
+}

@@ -27,6 +27,7 @@ import { trustCodexHooks } from "./codexsetup";
 import { Agent, Task, Event, seen } from "./store";
 import { prRef, RepoInfo } from "./repos";
 import { eventLine } from "./events";
+import { taskNumber } from "./links";
 import {
   UsageError, ClosedError, onlyOptions, call, hubUrl, profileName, whoAmI, tagsSetting, derivedName, defaultName, rememberName, forgetName, readSeq, writeSeq, home, writeWatch, readWatch, forgetWatch, clock,
 } from "./client";
@@ -60,9 +61,12 @@ Tasks:
   crew post <title> [--body <text> | --body-file <f>] [--to <name>|coordinator] [--os darwin|linux|win32] [--tags a,b] [--model m]
             [--repo <r>]          which of the project's repositories it is about: a session started for it
                                   gets a worktree there
+            [--link 12,router#4]  issues and pull requests it does (a number written in the title or brief is
+                                  linked too, but only shown). Tasks are T-12; #12 is always GitHub's. In a
+                                  shell, # after a space starts a comment: write 12, or quote it
   crew tasks [--all]              open and claimed tasks (--all: finished ones too); every session started
                                   with crew spawn has one, which crew keeps
-  crew show <id>                  a task with its notes and result
+  crew show <id>                  a task with its notes, result, issues and pull requests (id: T-12 or 12)
   crew claim [id]                 take a task (no id: the oldest open one that matches you)
   crew note <id> <text>           progress, a question, an answer
   crew done <id> [text] [--result-file <f>]
@@ -71,6 +75,13 @@ Tasks:
   crew cancel <id> [why]          (poster only)
   crew assign <id> <name|anyone>  point a task at one agent (poster only; releases a claim)
   crew wait <id> [--minutes 60]   block until the task is done or failed, print the result
+  crew link <id> <12|router#12|url>   link an issue or pull request that does the task, by hand
+                                  (12 is #12; quote '#12' in a shell). Crew links most by itself: a pull
+                                  request from the branch crew made for the task's session, or one with
+                                  T-<id> in its branch or title, or "Fixes T-<id>" in its text. Its merge
+                                  closes the task; changes asked, a failed check or a close come to
+                                  whoever has it as NOTEs
+  crew unlink <id> <12|...>       take a link off; crew doesn't link it again by itself
 
 Claude Code and Codex hooks (install.sh / install.ps1 set them up; CREW_TAGS=a,b sets the tags):
   crew install-hooks [--project] [--exe <path>] [--engine claude|codex]
@@ -241,7 +252,7 @@ The coordinator and memory:
   crew spawn ... --repo <r>       in one of the project's repositories, in a git worktree of its own on a
                                   new branch; the machine that has it, or --on; cloned when it isn't
                                   there. --no-worktree: in the machine's main checkout
-  crew spawn --task <id> [...]    a session for task #id: its brief, its model; the task is assigned to it
+  crew spawn --task <id> [...]    a session for task T-<id>: its brief, its model; the task is assigned to it
   crew spawn ... --coordinator    start the coordinator: one at a time, joins as maintainer and
                                   github (or --tags), passes the role on when it hands over
   crew coordinator                who it is now
@@ -321,6 +332,7 @@ function parser(): ArgParser {
     .option("tags", {})
     .option("body", {})
     .option("body-file", {})
+    .option("link", {})
     .option("result-file", {})
     .option("to", {})
     .option("os", {})
@@ -427,12 +439,17 @@ function rest(a: ParsedArgs, from: i64): string {
 }
 
 function idArg(a: ParsedArgs, at: i64): i64 {
-  const v = a.positionals.length > at ? a.positionals[at].replace("#", "") : "";
-  const n = parseInt(v, 10);
-  if (v === "" || isNaN(n) || n <= 0) {
-    throw new UsageError(`expected a task id, got '${v}'`);
+  const v = a.positionals.length > at ? a.positionals[at] : "";
+  const n = taskNumber(v);
+  if (n <= 0) {
+    throw new UsageError(`expected a task id (T-12 or 12), got '${v}'`);
   }
-  return n as i64;
+  return n;
+}
+
+// "#5338 REVIEW DUE, router#4 merged": a task's links as one line.
+function linksText(t: Task): string {
+  return (t.linkRows ?? []).map((l) => `${l.ref}${l.state !== "" ? ` ${l.state}` : ""}`).join(", ");
 }
 
 // "11-24 09:34:12Z": a time to line things up by (ages alone can't be compared later).
@@ -452,7 +469,8 @@ function taskLine(t: Task): string {
   const phase = t.phase ?? "";
   const how = phase === "check" ? " (check its result)" : phase !== "" && phase !== "working" ? ` (${phase})` : "";
   const doing = (t.doing ?? "") !== "" ? `\n    ${t.session ?? ""}: ${t.doing ?? ""}` : "";
-  return `#${t.id} ${t.status}${who}${how}: ${t.title}${w}  from ${t.from}, ${ago(t.updated)}${doing}`;
+  const links = linksText(t);
+  return `T-${t.id} ${t.status}${who}${how}: ${t.title}${w}  from ${t.from}, ${ago(t.updated)}${links !== "" ? `\n    ${links}` : ""}${doing}`;
 }
 
 function showTask(t: Task): void {
@@ -461,6 +479,16 @@ function showTask(t: Task): void {
   if (t.body !== "") {
     console.log("");
     console.log(t.body);
+  }
+  if ((t.linkRows ?? []).length > 0) {
+    console.log("");
+    console.log("Issues and pull requests:");
+    for (const l of t.linkRows ?? []) {
+      console.log(`  ${l.kind === "pr" ? "PR" : l.kind === "issue" ? "issue" : "#"} ${l.ref}${l.state !== "" ? ` ${l.state}` : ""}${l.title !== "" ? `: ${l.title}` : ""}  (${l.how}) ${l.url}`);
+    }
+  }
+  if ((t.notes ?? []).length > 0) {
+    console.log("");
   }
   for (const n of t.notes) {
     console.log(`  - ${stamp(n.at)} ${n.by} (${ago(n.at)}): ${n.text}`);
@@ -1226,7 +1254,7 @@ async function run(argv: string[]): Promise<void> {
         throw new UsageError("crew started <cloud start id, from your brief>");
       }
       const cs = JSON.parse<CloudStart>(await call({ op: "cloud-started", as: whoAmI(asFlag), session: id }));
-      console.log(cs.task > 0 ? `you are ${cs.id} for ${cs.by}; task #${cs.task} is assigned to you: crew claim ${cs.task}, then crew show ${cs.task}` : `you are ${cs.id} for ${cs.by}; your brief is your work`);
+      console.log(cs.task > 0 ? `you are ${cs.id} for ${cs.by}; T-${cs.task} is assigned to you: crew claim ${cs.task}, then crew show ${cs.task}` : `you are ${cs.id} for ${cs.by}; your brief is your work`);
       return;
     }
     case "cloud": {
@@ -1943,9 +1971,11 @@ async function run(argv: string[]): Promise<void> {
         await call({
           op: "post", as: whoAmI(asFlag), title, body,
           to: a.get("to") ?? "", os: a.get("os") ?? "", tags: tagList(a.get("tags")), model: a.get("model") ?? "", project: a.get("in") ?? "", repo: a.get("repo") ?? "",
+          links: tagList(a.get("link")),
         }),
       );
-      console.log(`posted #${t.id}: ${t.title}`);
+      const links = linksText(t);
+      console.log(`posted T-${t.id}: ${t.title}${links !== "" ? `\n  linked: ${links}` : ""}`);
       return;
     }
     case "tasks": {
@@ -1966,7 +1996,7 @@ async function run(argv: string[]): Promise<void> {
     }
     case "note": {
       const t = JSON.parse<Task>(await call({ op: "note", as: whoAmI(asFlag), id: idArg(a, 1), text: rest(a, 2) }));
-      console.log(`noted on #${t.id}`);
+      console.log(`noted on T-${t.id}`);
       return;
     }
     case "done":
@@ -1977,6 +2007,13 @@ async function run(argv: string[]): Promise<void> {
       const text = rf != null ? readFileSync(rf) : rest(a, 2);
       const t = JSON.parse<Task>(await call({ op: cmd, as: whoAmI(asFlag), id: idArg(a, 1), text }));
       console.log(taskLine(t));
+      return;
+    }
+    case "link":
+    case "unlink": {
+      if (a.positionals.length < 3) throw new UsageError(`crew ${cmd} <id> <12|router#12|GitHub address> (a shell drops an unquoted #12: write 12 or '#12')`);
+      const t = JSON.parse<Task>(await call({ op: cmd, as: whoAmI(asFlag), id: idArg(a, 1), text: a.positionals[2] }));
+      console.log(`T-${t.id}: ${linksText(t) !== "" ? linksText(t) : "no links"}`);
       return;
     }
     case "assign": {

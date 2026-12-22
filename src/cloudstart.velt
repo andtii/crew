@@ -126,6 +126,6 @@ export function cloudBrief(id: string, by: string, task: i64, body: string, owne
   // questions too (crew#48).
   const lets = delegate.trim() !== "" ? `${owner.trim() !== "" ? "\n\n" : ""}The coordinator's answer counts as mine for these, under my standing rules: ${delegate.trim()}\nAsk it with \`crew ask\`; anything else waits for me.` : "";
   const fromMe = owner.trim() !== "" || lets !== "" ? `\n\n## From me, the owner\n\n${owner.trim()}${lets}` : "";
-  const what = task > 0 ? `Your task is crew task #${task}: \`crew started ${id}\` assigns it to you; then \`crew claim ${task}\`, post progress with \`crew note ${task} "..."\`, and finish with \`crew done ${task} "<result, PR link>"\` (or \`crew fail ${task} "<why>"\`).` : "Your work is the brief below.";
+  const what = task > 0 ? `Your task is crew task T-${task}: \`crew started ${id}\` assigns it to you; then \`crew claim ${task}\`, post progress with \`crew note ${task} "..."\`, and finish with \`crew done ${task} "<result, PR link>"\` (or \`crew fail ${task} "<why>"\`).` : "Your work is the brief below.";
   return `[crew] You are a crew cloud worker (cloud start ${id}, started by ${by}). This environment's setup installed crew and joined you to the crew. First run \`crew started ${id}\` (an older crew without it: \`crew claim\` your task, or ask the coordinator with \`crew send coordinator\`), then follow /crew: start \`crew watch\` with the Monitor tool, keep \`crew status\` current. ${what}${fromMe}${project.trim() !== "" ? `\n\n${project.trim()}` : ""}\n\n${body}`;
 }

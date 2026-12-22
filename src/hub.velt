@@ -30,6 +30,7 @@ import { planSetup, applySetup, SetupPlan } from "./setup";
 import { todosFor, todoDone, remind } from "./todos";
 import { tidy, tidiedText } from "./housekeeping";
 import { taskRow, adoptWork } from "./work";
+import { linkEvent, linkWritten, linkTask, unlinkTask, crewLabel, parseLink, addLink } from "./links";
 import { keepCoordinator } from "./keeper";
 import { hubInfo, queueRunnerUpdates, runnerUpdateReport, hubSelfOf, ownWeb, ownCommandFile, pickRelease, updateHub, rollbackHub, restartHub, queueRunnerRestarts, probation, releaseLoop, releaseRepoNow, distVersion, newestBackup, updateBusy, HubCtx } from "./hubupdate";
 
@@ -70,6 +71,7 @@ export type Rpc = {
   roots?: string[];
   bypass?: bool;
   ids?: string[];
+  links?: string[]; // post: issues and pull requests to link ("#12", "router#12", an address)
   lines?: LineIn[];
   claudeId?: string;
   cost?: f64;
@@ -228,8 +230,25 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       const of = scopeOf(st, r);
       return ok(whoList(st).filter((a) => of === "" || (a.project ?? "") === of));
     }
-    case "post":
-      return ok(st.post(need(r.as, "name"), need(r.title, "title"), r.body ?? "", orNull(r.to), orNull(r.os), r.tags ?? [], now, r.model ?? "", r.project ?? "", repoNamed(st, st.postProject(need(r.as, "name"), orNull(r.to), r.project ?? ""), r.repo ?? "")));
+    case "post": {
+      const by = need(r.as, "name");
+      const project = st.postProject(by, orNull(r.to), r.project ?? "");
+      // The links asked for are read first: one that can't be is an error, before anything is posted.
+      const asked = (r.links ?? []).filter((x) => x.trim() !== "").map((x) => parseLink(st, project, x));
+      const t = st.post(by, need(r.title, "title"), r.body ?? "", orNull(r.to), orNull(r.os), r.tags ?? [], now, r.model ?? "", r.project ?? "", repoNamed(st, project, r.repo ?? ""));
+      for (const x of asked) {
+        addLink(t, x.repo, x.n, x.kind, `linked by ${by}`, now);
+      }
+      linkWritten(st, t, now);
+      return ok(taskRow(st, t));
+    }
+    case "link":
+    case "unlink": {
+      const by = need(r.as, "name");
+      const text = need(r.text, "an issue or pull request");
+      const id = r.op === "link" ? linkTask(st, by, needId(r), text, now).id : unlinkTask(st, by, needId(r), text, now).id;
+      return ok(taskRow(st, st.task(id)));
+    }
     case "tasks": {
       const all = r.all ?? false;
       const of = scopeOf(st, r);
@@ -960,6 +979,7 @@ export async function startHub(port: number, dataPath: string, token: string, gh
       const event = req.headers.get("x-github-event") ?? "";
       const line = describe(event, body);
       const self = setting("CREW_GITHUB_SELF");
+      const label = crewLabel(setting("CREW_GITHUB_LABEL"));
       const about = repoOf(body);
       store.with((s) => {
         const now = nowMs();
@@ -968,7 +988,10 @@ export async function startHub(port: number, dataPath: string, token: string, gh
         const named = s.projectForRepo(about);
         const of = named !== "" ? named : home;
         const led = named !== "" ? ledgerRepo(s, about) : "";
-        const said = toldLine(s, line, led);
+        // The tasks it is about: linked, moved, their workers told (links.velt).
+        const tasks = linkEvent(s, event, body, now, named !== "" || repoKey(about) === repoKey(s.hubRepo) ? about : "", of, label);
+        const told = toldLine(s, line, led);
+        const said = told != null && tasks.length > 0 ? `${told} (${tasks.map((id) => `T-${id}`).join(", ")})` : told;
         if (said != null) {
           s.emit(now, "gh", "github", null, 0, said, of);
         }

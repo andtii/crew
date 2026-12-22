@@ -224,7 +224,7 @@ function AgentRow(a: Agent) {
                 <span class="sm">{a.status || <span class="dim">idle</span>}</span>
                 {tasks.map((t) => (
                     <a key={t.id} class="agent-task" href={`#/tasks/${t.id}`} onClick={(e: Event) => { e.preventDefault(); go('tasks', String(t.id)); }}>
-                        #{t.id} {t.title}
+                        T-{t.id} {t.title}
                     </a>
                 ))}
                 {refs.length > 0 && <span class="refs">{refs.map(Ref)}</span>}

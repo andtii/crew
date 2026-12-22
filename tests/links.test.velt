@@ -1,0 +1,212 @@
+import { emptyState, Store, Task, OPERATOR, COORDINATOR } from "../src/store";
+import { addProject } from "../src/projects";
+import { runnerJoin, spawnSession } from "../src/fleet";
+import { refsIn, taskRefsIn, taskNumber, linkWritten, linkEvent, linkRows, linkTask, unlinkTask } from "../src/links";
+import { ledgerEvent } from "../src/prs";
+import { eventLine } from "../src/events";
+
+function setUp(): Store {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 0, ["a"]);
+  addProject(st, OPERATOR, "shop", "Shop", "acme/core", ["C:/Dev/shop"], "", 1, [{ repo: "router", follow: "on" }]);
+  return st;
+}
+
+function post(st: Store, title: string, body: string): Task {
+  const t = st.post(OPERATOR, title, body, null, null, [], 2, "", "shop");
+  linkWritten(st, t, 2);
+  return t;
+}
+
+// A session the runner gave a worktree on `branch`.
+function sessionOn(st: Store, branch: string): string {
+  const s = spawnSession(st, OPERATOR, "pc", null, "", "the brief", "", "", "port the parser", 3, "", true, "", [], "", false, "", "shop");
+  for (const x of st.sessions) {
+    if (x.id === s.id) {
+      x.tree = { dir: "C:/Dev/shop/core/branches/x", main: "C:/Dev/shop/core/main", branch, base: "origin/main", cloned: false, note: "" };
+    }
+  }
+  return s.id;
+}
+
+function pr(action: string, n: i64, branch: string, title: string, body: string, merged: bool = false, repo: string = "acme/core"): string {
+  return JSON.stringify({
+    action, number: n, repository: { full_name: repo },
+    pull_request: { number: n, title, body, merged, draft: false, user: { login: "dev" }, head: { ref: branch, sha: "a1" }, created_at: "2026-12-01T10:00:00Z" },
+  });
+}
+
+function refs(t: Task): string {
+  return (t.links ?? []).map((l) => `${l.repo}#${l.number}`).join(" ");
+}
+
+function lines(st: Store, to: string): string[] {
+  return st.s.events.filter((e) => e.to === to).map((e) => eventLine(e));
+}
+
+export function test_numbers_in_text() {
+  const r = refsIn("Fixes #12, see router#4 and acme/x#7. Not &#38; nor #fff or #12a; T-5 is a task.");
+  assertEq(r.map((x) => `${x.name}#${x.n}`).join(" "), "#12 router#4 acme/x#7");
+  assertEq(taskRefsIn("crew/t-12-keepalive").join(), "12");
+  assertEq(taskRefsIn("For T-7 and task-9; not at-3, T-4b or T-").join(), "7,9");
+  assertEq(taskNumber("T-164"), 164);
+  assertEq(taskNumber("t164"), 164);
+  assertEq(taskNumber("#164"), 164);
+  assertEq(taskNumber("164"), 164);
+  assertEq(taskNumber("x164"), 0);
+}
+
+// The numbers a task's title and brief name are its links; another project's repository isn't.
+export function test_a_posted_task_links_what_it_names() {
+  const st = setUp();
+  const t = post(st, "keep-alive is slower", "Since #12. The router side is router#4; other/thing#3 is not ours.");
+  assertEq(refs(t), "acme/core#12 acme/router#4");
+  assertEq((t.links ?? [])[0].how, "written in the brief");
+  const rows = linkRows(st, t);
+  assertEq(rows.map((l) => l.ref).join(" "), "#12 router#4");
+  assertEq(rows[1].url, "https://github.com/acme/router/issues/4");
+}
+
+// A pull request from the branch crew made for a session links the task the session has (not the
+// one crew keeps for it), with the issues it fixes; its merge closes the task.
+export function test_a_session_pull_request_links_and_its_merge_closes() {
+  const st = setUp();
+  const id = sessionOn(st, "crew/port-the-parser");
+  const s = st.sessions.find((x) => x.id === id);
+  const t = post(st, "port the parser", "the brief");
+  t.status = "claimed";
+  t.claimedBy = s?.agent ?? "";
+  assertEq(linkEvent(st, "pull_request", pr("opened", 41, "crew/port-the-parser", "parser: ported", "Fixes #40."), 10, "acme/core", "shop").join(), `${t.id}`);
+  assertEq(refs(t), "acme/core#41 acme/core#40");
+  assertEq((t.links ?? [])[0].how, `opened by ${id}`);
+  assertEq((t.links ?? [])[0].kind, "pr");
+  assertEq((t.links ?? [])[1].how, "fixed by #41");
+  // The one crew keeps for the session is left alone.
+  const kept = st.s.tasks.find((x) => (x.auto ?? false) && (x.session ?? "") === id);
+  assertEq((kept?.links ?? []).length, 0);
+  // Open, the ledger says how it does.
+  ledgerEvent(st, "pull_request", pr("opened", 41, "crew/port-the-parser", "parser: ported", ""), 10, "", "acme/core");
+  assertEq(linkRows(st, t)[0].state, "REVIEW DUE");
+  linkEvent(st, "pull_request", pr("closed", 41, "crew/port-the-parser", "parser: ported", "Fixes #40.", true), 20, "acme/core", "shop");
+  assertEq(t.status, "done");
+  assertEq(t.result ?? "", "merged #41: parser: ported");
+  assertEq((t.links ?? [])[0].state, "merged");
+  assert(lines(st, OPERATOR).some((l) => l.startsWith(`DONE T-${t.id} by github`)), lines(st, OPERATOR).join("\n"));
+}
+
+// Only the task crew keeps for a session: its starter is told the session can stop.
+export function test_a_merge_for_a_kept_task_tells_its_starter() {
+  const st = setUp();
+  const id = sessionOn(st, "crew/port-the-parser");
+  linkEvent(st, "pull_request", pr("opened", 41, "crew/port-the-parser", "parser: ported", ""), 10, "acme/core", "shop");
+  const kept = st.s.tasks.find((x) => (x.auto ?? false) && (x.session ?? "") === id);
+  assertEq(refs(kept ?? st.task(1)), "acme/core#41");
+  linkEvent(st, "pull_request", pr("closed", 41, "crew/port-the-parser", "parser: ported", "", true), 20, "acme/core", "shop");
+  assertEq(kept?.status ?? "", "claimed");
+  assert(lines(st, OPERATOR).some((l) => l.includes(`#41 merged. ${id} can be stopped`)), lines(st, OPERATOR).join("\n"));
+}
+
+// A pull request that names T-n links it; trouble on it goes to whoever has the task.
+export function test_trouble_goes_to_the_worker() {
+  const st = setUp();
+  const t = post(st, "fix the router", "");
+  t.status = "claimed";
+  t.claimedBy = "mac-s9";
+  linkEvent(st, "pull_request", pr("opened", 7, "fix", `router: retries (T-${t.id})`, "", false, "acme/router"), 10, "acme/router", "shop");
+  assertEq(refs(t), "acme/router#7");
+  assertEq((t.links ?? [])[0].how, `names T-${t.id}`);
+  const review = JSON.stringify({ action: "submitted", repository: { full_name: "acme/router" }, pull_request: { number: 7 }, review: { state: "changes_requested", user: { login: "rev" } } });
+  linkEvent(st, "pull_request_review", review, 11, "acme/router", "shop");
+  const verdict = JSON.stringify({ action: "created", repository: { full_name: "acme/router" }, issue: { number: 7, pull_request: { url: "x" } }, comment: { user: { login: "rev" }, body: "Two bugs.\nVerdict: CHANGES NEEDED" } });
+  linkEvent(st, "issue_comment", verdict, 12, "acme/router", "shop");
+  const run = JSON.stringify({ action: "completed", repository: { full_name: "acme/router" }, workflow_run: { id: 99, name: "CI", conclusion: "failure", head_branch: "fix", event: "pull_request", pull_requests: [{ number: 7 }] } });
+  linkEvent(st, "workflow_run", run, 13, "acme/router", "shop");
+  linkEvent(st, "pull_request", pr("closed", 7, "fix", "router: retries", "", false, "acme/router"), 14, "acme/router", "shop");
+  const said = lines(st, "mac-s9");
+  assertEq(said.length, 4, said.join("\n"));
+  assertEq(said[0], `NOTE T-${t.id} from github: changes asked on router#7 by rev: they are yours to make (crew show ${t.id}).`);
+  assert(said[1].includes("CHANGES NEEDED on router#7"));
+  assert(said[2].includes("a check failed on router#7: CI (run 99)"));
+  assert(said[3].includes("router#7 was closed without a merge"));
+  assertEq(t.status, "claimed");
+  assertEq((t.links ?? [])[0].state, "closed");
+}
+
+// "Fixes T-n" in the text does the task; the merge queue's failure on it comes to its worker.
+export function test_fixes_in_the_text_and_the_merge_queue() {
+  const st = setUp();
+  const t = post(st, "fix the router", "");
+  t.status = "claimed";
+  t.claimedBy = "mac-s9";
+  linkEvent(st, "pull_request", pr("opened", 8, "retry", "router: retries", `Two changes.\n\nFixes T-${t.id}`, false), 10, "acme/core", "shop");
+  assertEq((t.links ?? [])[0].how, `says it does T-${t.id}`);
+  assert((t.links ?? [])[0].does ?? false);
+  const run = JSON.stringify({ action: "completed", repository: { full_name: "acme/core" }, workflow_run: { id: 7, name: "CI", conclusion: "failure", head_branch: "gh-readonly-queue/main/pr-8-abc123", event: "merge_group", pull_requests: [] } });
+  linkEvent(st, "workflow_run", run, 11, "acme/core", "shop");
+  assert(lines(st, "mac-s9").some((l) => l.includes("the merge queue failed on #8")), lines(st, "mac-s9").join("\n"));
+  linkEvent(st, "pull_request", pr("closed", 8, "retry", "router: retries", `Fixes T-${t.id}`, true), 12, "acme/core", "shop");
+  assertEq(t.status, "done");
+}
+
+// A number the brief mentions is shown, and moves into In review only when a pull request that
+// does the task links it.
+export function test_a_mentioned_link_becomes_doing() {
+  const st = setUp();
+  const id = sessionOn(st, "crew/port-it");
+  const s = st.sessions.find((x) => x.id === id);
+  const t = post(st, "port it", "Goes with #41.");
+  t.status = "claimed";
+  t.claimedBy = s?.agent ?? "";
+  assert(!((t.links ?? [])[0].does ?? false));
+  linkEvent(st, "pull_request", pr("opened", 41, "crew/port-it", "port", ""), 10, "acme/core", "shop");
+  assertEq((t.links ?? []).length, 1);
+  assert((t.links ?? [])[0].does ?? false);
+  assertEq((t.links ?? [])[0].how, `opened by ${id}`);
+}
+
+// An issue labelled crew becomes a task for the coordinator, once.
+export function test_a_labelled_issue_becomes_a_task() {
+  const st = setUp();
+  const issue = JSON.stringify({ action: "labeled", repository: { full_name: "acme/core" }, label: { name: "Crew" }, issue: { number: 50, title: "Bookings don't say which room", body: "See the picture.", html_url: "https://github.com/acme/core/issues/50" } });
+  assertEq(linkEvent(st, "issues", issue, 5, "acme/core", "shop").length, 1);
+  const t = st.s.tasks[st.s.tasks.length - 1];
+  assertEq(t.title, "Bookings don't say which room");
+  assertEq(t.to ?? "", COORDINATOR);
+  assertEq(t.from, COORDINATOR);
+  assert(lines(st, COORDINATOR).some((l) => l.startsWith(`NEW TASK T-${t.id} from github: Bookings`)), lines(st, COORDINATOR).join("\n"));
+  assertEq(t.project ?? "", "shop");
+  assert(t.body.includes("From GitHub: https://github.com/acme/core/issues/50"));
+  assertEq(refs(t), "acme/core#50");
+  assertEq(linkRows(st, t)[0].state, "open");
+  const n = st.s.tasks.length;
+  linkEvent(st, "issues", issue, 6, "acme/core", "shop");
+  assertEq(st.s.tasks.length, n);
+  linkEvent(st, "issues", JSON.stringify({ action: "closed", repository: { full_name: "acme/core" }, issue: { number: 50, title: "x" } }), 7, "acme/core", "shop");
+  assertEq((t.links ?? [])[0].state, "closed");
+}
+
+// By hand: a number, a name or an address; twice is an error.
+export function test_links_by_hand() {
+  const st = setUp();
+  const t = post(st, "a task", "");
+  linkTask(st, OPERATOR, t.id, "https://github.com/acme/router/pull/9", 3);
+  linkTask(st, OPERATOR, t.id, "#3", 3);
+  assertEq(refs(t), "acme/router#9 acme/core#3");
+  assertEq((t.links ?? [])[0].kind, "pr");
+  assertEq((t.links ?? [])[0].how, "linked by operator");
+  let msg = "";
+  try {
+    linkTask(st, OPERATOR, t.id, "router#9", 4);
+  } catch (e) {
+    msg = e.message;
+  }
+  assert(msg.includes("has router#9 already"), msg);
+  try {
+    linkTask(st, OPERATOR, t.id, "nowhere#9", 4);
+  } catch (e) {
+    msg = e.message;
+  }
+  assert(msg.includes("no repository nowhere"), msg);
+  unlinkTask(st, OPERATOR, t.id, "router#9", 5);
+  assertEq(refs(t), "acme/core#3");
+}
