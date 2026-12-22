@@ -1324,7 +1324,7 @@ export function autoNotes(s: Session, why: string, held: Task[]): string {
   const tail = s.lines.slice(s.lines.length > 40 ? s.lines.length - 40 : 0)
     .filter((l) => l.kind !== "tool-result" && !(l.kind === "user" && (l.text.startsWith("[crew handoff]") || l.text.includes("[crew] Wind down"))))
     .map((l) => `${l.kind}: ${l.text.length > 400 ? `${l.text.slice(0, 397)}...` : l.text}`);
-  const tasks = held.map((t) => `- #${t.id} ${t.title} (crew show ${t.id})`);
+  const tasks = held.map((t) => `- T-${t.id} ${t.title} (crew show T-${t.id})`);
   return `These notes were written by crew, not by ${s.agent}: it could not write its own (${why}).\n\n` +
     `Its brief was: ${s.title}\n` +
     `It worked in ${s.dir !== "" ? s.dir : "its runner's first root"}: check git status, git log and its branch there first; it may have left uncommitted work.\n` +
@@ -1411,10 +1411,10 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
   const lines: string[] = [];
   // (Not the tasks crew keeps for sessions: they follow the sessions, listed below.)
   for (const t of held.filter((x) => !(x.auto ?? false))) {
-    lines.push(`- task #${t.id} (yours now; finish it with crew done ${t.id}): ${t.title}`);
+    lines.push(`- T-${t.id} (yours now; finish it with crew done T-${t.id}): ${t.title}`);
   }
   for (const t of posted.filter((x) => !(x.auto ?? false))) {
-    lines.push(`- task #${t.id} you posted, ${t.status}${t.claimedBy != null ? ` by ${t.claimedBy}` : ""}: ${t.title}`);
+    lines.push(`- T-${t.id} you posted, ${t.status}${t.claimedBy != null ? ` by ${t.claimedBy}` : ""}: ${t.title}`);
   }
   for (const x of mine) {
     lines.push(`- session ${x.id} (${x.agent}) you started, on ${x.runner}/${x.profile ?? "default"}, ${x.status}: ${x.title}`);
@@ -2145,14 +2145,14 @@ export function followModels(st: Store, now: i64): i64 {
 export function spawnForTask(st: Store, by: string, id: i64, on: string | null, os: string | null, dir: string, mode: string, model: string, profile: string, force: bool, now: i64, engine: string = "", repo: string = "", tree: bool = true): Session {
   const t = st.task(id);
   if (t.status !== "open") {
-    throw new CrewError(409, `task #${id} is ${t.status}${t.claimedBy != null ? ` (by ${t.claimedBy})` : ""}`);
+    throw new CrewError(409, `T-${id} is ${t.status}${t.claimedBy != null ? ` (by ${t.claimedBy})` : ""}`);
   }
   const lead = st.lead(t.project ?? "");
   if (by !== t.from && by !== OPERATOR && !(lead !== "" && by === lead)) {
-    throw new CrewError(403, `only ${t.from}, the coordinator or the operator starts a session for #${id}`);
+    throw new CrewError(403, `only ${t.from}, the coordinator or the operator starts a session for T-${id}`);
   }
-  const brief = `${t.title}\n\n${t.body}\n\nThis is crew task #${t.id} (crew show ${t.id}): crew claim ${t.id} first, post progress with crew note ${t.id} "...", and finish with crew done ${t.id} "<result, PR link>" (or crew fail ${t.id} "<why>").`;
-  const s = spawnSession(st, by, on, os ?? t.os, dir, brief, mode, model !== "" ? model : (t.model ?? ""), `#${t.id} ${t.title}`, now, profile, force, "", [], "", false, "", t.project ?? "", engine, true, dir !== "" ? "" : repo, tree);
+  const brief = `${t.title}\n\n${t.body}\n\nThis is crew task T-${t.id} (crew show T-${t.id}): crew claim ${t.id} first, post progress with crew note ${t.id} "...". Write T-${t.id} in the title or text of your pull request: crew links it and closes the task when it merges. Without a pull request, finish with crew done ${t.id} "<result>" (or crew fail ${t.id} "<why>").`;
+  const s = spawnSession(st, by, on, os ?? t.os, dir, brief, mode, model !== "" ? model : (t.model ?? ""), `T-${t.id} ${t.title}`, now, profile, force, "", [], "", false, "", t.project ?? "", engine, true, dir !== "" ? "" : repo, tree);
   st.assign(by === t.from || by === OPERATOR ? by : lead, t.id, s.agent, now);
   t.session = ownCopy(s.id);
   return s;
@@ -2191,13 +2191,13 @@ export function spawnCloud(st: Store, by: string, text: string, task: i64, model
   if (task > 0) {
     const t = st.task(task);
     if (t.status !== "open") {
-      throw new CrewError(409, `task #${task} is ${t.status}${t.claimedBy != null ? ` (by ${t.claimedBy})` : ""}`);
+      throw new CrewError(409, `T-${task} is ${t.status}${t.claimedBy != null ? ` (by ${t.claimedBy})` : ""}`);
     }
     if ((t.project ?? "") !== project) {
-      throw new CrewError(403, `task #${task} is ${st.projectName(t.project ?? "")}'s, not ${st.projectName(project)}'s`);
+      throw new CrewError(403, `T-${task} is ${st.projectName(t.project ?? "")}'s, not ${st.projectName(project)}'s`);
     }
-    body =text !== "" ? `${text}\n\n# Task #${t.id}: ${t.title}\n\n${t.body}` : `# Task #${t.id}: ${t.title}\n\n${t.body}`;
-    title = `#${t.id} ${t.title}`;
+    body =text !== "" ? `${text}\n\n# Task T-${t.id}: ${t.title}\n\n${t.body}` : `# Task T-${t.id}: ${t.title}\n\n${t.body}`;
+    title = `T-${t.id} ${t.title}`;
     if (m === "") {
       m = t.model ?? "";
     }

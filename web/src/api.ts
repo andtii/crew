@@ -96,7 +96,17 @@ export type Task = {
     doing?: string;
     /** Which of its project's repositories it is about. */
     repo?: string;
+    /** The issues and pull requests it is about, with what GitHub last said (links.velt). */
+    linkRows?: LinkRow[];
 };
+
+/** An issue or pull request a task is about. `state`: an open pull request's ledger status
+ *  (REVIEW DUE, WAITING AUTHOR, DRAFT, APPROVED, NOT LANDED…), else open, merged, closed or ''. */
+export type LinkRow = { ref: string; repo: string; number: number; kind: '' | 'pr' | 'issue'; how: string; state: string; title: string; url: string };
+
+/** Whether a link is a pull request still in review: one that is open, not a draft, and not
+ *  waiting for its author's changes. */
+export const inReview = (l: LinkRow) => l.kind === 'pr' && !['merged', 'closed', 'DRAFT', 'WAITING AUTHOR', ''].includes(l.state);
 
 export type CrewEvent = {
     seq: number;

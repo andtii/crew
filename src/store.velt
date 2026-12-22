@@ -108,7 +108,24 @@ export type Task = {
   phase?: string; // in lists: how its session does (working | check | stopped); not stored
   doing?: string; // in lists: what its session says; not stored
   repo?: string; // which of the project's repositories it is about (owner/name)
+  links?: TaskLink[]; // the issues and pull requests it is about (links.velt)
+  linkRows?: LinkRow[]; // in lists: those links, with what GitHub last said; not stored
 };
+
+// An issue or pull request a task is about. Crew finds most by itself (links.velt).
+export type TaskLink = {
+  repo: string; // owner/name, lower case
+  number: i64;
+  kind: string; // "pr" | "issue" | "" (not known yet)
+  how: string; // "written in the brief", "opened by s672", "linked by operator", ...
+  state: string; // "" (open, as far as crew knows) | "merged" | "closed"
+  title: string;
+  at: i64;
+};
+
+// A link as lists show it: its label ("#12", "router#12") and its state now, from the PR ledger
+// while the pull request is open.
+export type LinkRow = { ref: string; repo: string; number: i64; kind: string; how: string; state: string; title: string; url: string };
 
 // `to` null: every agent sees it (filtered by task match for task.new).
 export type Event = {
@@ -620,7 +637,7 @@ export class Store {
   task(id: i64): Task {
     const t = this.s.tasks.find((t) => t.id === id);
     if (t == null) {
-      throw new CrewError(404, `no task #${id}`);
+      throw new CrewError(404, `no task T-${id}`);
     }
     return t;
   }
@@ -1094,19 +1111,19 @@ export class Store {
       t = this.task(id);
       if (t.status !== "open") {
         const who = t.claimedBy ?? "nobody";
-        throw new CrewError(409, `task #${id} is ${t.status} (by ${who})`);
+        throw new CrewError(409, `T-${id} is ${t.status} (by ${who})`);
       }
       if (!this.matches(t, a) && !this.overTasks(name, t)) {
         if (!this.sameProject(name, t)) {
-          throw new CrewError(403, `task #${id} is ${this.projectName(t.project ?? "")}'s; you work in ${this.projectName(this.projectOf(name))}`);
+          throw new CrewError(403, `T-${id} is ${this.projectName(t.project ?? "")}'s; you work in ${this.projectName(this.projectOf(name))}`);
         }
-        throw new CrewError(403, `task #${id} is for ${this.audience(t)}; you are ${a.os} [${a.tags.join(",")}]`);
+        throw new CrewError(403, `T-${id} is for ${this.audience(t)}; you are ${a.os} [${a.tags.join(",")}]`);
       }
     }
     t.status = "claimed";
     t.claimedBy = name;
     t.updated = now;
-    a.status = `on #${t.id}`;
+    a.status = `on T-${t.id}`;
     this.emit(now, "task.claimed", name, t.from, t.id, t.title);
     return t;
   }
@@ -1114,7 +1131,7 @@ export class Store {
   note(name: string, id: i64, text: string, now: i64): Task {
     const t = this.task(id);
     if (!this.sameProject(name, t) && name !== OPERATOR && name !== t.from && name !== t.claimedBy && name !== t.to) {
-      throw new CrewError(403, `task #${id} is ${this.projectName(t.project ?? "")}'s; you work in ${this.projectName(this.projectOf(name))}`);
+      throw new CrewError(403, `T-${id} is ${this.projectName(t.project ?? "")}'s; you work in ${this.projectName(this.projectOf(name))}`);
     }
     t.notes.push({ at: now, by: name, text });
     t.updated = now;
@@ -1127,15 +1144,15 @@ export class Store {
   finish(name: string, id: i64, status: string, result: string, now: i64): Task {
     const t = this.task(id);
     if (t.status !== "claimed" && t.status !== "open") {
-      throw new CrewError(409, `task #${id} is already ${t.status}`);
+      throw new CrewError(409, `T-${id} is already ${t.status}`);
     }
     if (status === "cancelled") {
       if (name !== t.from && !this.overTasks(name, t)) {
-        throw new CrewError(403, `only ${t.from}, the coordinator or the operator can cancel #${id}`);
+        throw new CrewError(403, `only ${t.from}, the coordinator or the operator can cancel T-${id}`);
       }
     } else if (t.claimedBy !== name) {
       if (!this.overTasks(name, t)) {
-        throw new CrewError(403, `task #${id} is not claimed by ${name}`);
+        throw new CrewError(403, `T-${id} is not claimed by ${name}`);
       }
       // The coordinator closes it for whoever held it (or nobody did).
       t.notes.push({ at: now, by: name, text: `${status} by ${name}${t.claimedBy != null ? ` for ${t.claimedBy}` : ""}` });
@@ -1174,10 +1191,10 @@ export class Store {
   unclaim(name: string, id: i64, why: string, now: i64): Task {
     const t = this.task(id);
     if (t.status !== "claimed") {
-      throw new CrewError(409, `task #${id} is ${t.status}`);
+      throw new CrewError(409, `T-${id} is ${t.status}`);
     }
     if (t.claimedBy !== name && t.from !== name && !this.overTasks(name, t)) {
-      throw new CrewError(403, `task #${id} is claimed by ${t.claimedBy ?? "nobody"}`);
+      throw new CrewError(403, `T-${id} is claimed by ${t.claimedBy ?? "nobody"}`);
     }
     this.release(id, name, now, why);
     return t;
@@ -1187,16 +1204,16 @@ export class Store {
   assign(name: string, id: i64, to: string, now: i64): Task {
     const t = this.task(id);
     if (t.status !== "open" && t.status !== "claimed") {
-      throw new CrewError(409, `task #${id} is ${t.status}`);
+      throw new CrewError(409, `T-${id} is ${t.status}`);
     }
     if (name !== t.from && !this.overTasks(name, t)) {
-      throw new CrewError(403, `only ${t.from}, the coordinator or the operator can reassign #${id}`);
+      throw new CrewError(403, `only ${t.from}, the coordinator or the operator can reassign T-${id}`);
     }
     if (to !== "" && to !== COORDINATOR && !this.present(to)) {
       throw new CrewError(404, `no agent ${to}`);
     }
     if (to !== "" && to !== COORDINATOR && !this.sameProject(to, t)) {
-      throw new CrewError(403, `${to} works in ${this.projectName(this.projectOf(to))}, #${id} is ${this.projectName(t.project ?? "")}'s: a task stays in its project`);
+      throw new CrewError(403, `${to} works in ${this.projectName(this.projectOf(to))}, T-${id} is ${this.projectName(t.project ?? "")}'s: a task stays in its project`);
     }
     if (t.status === "claimed") {
       this.release(id, name, now, to === "" ? "reassigned to anyone" : `reassigned to ${to}`);

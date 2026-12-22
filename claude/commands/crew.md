@@ -24,6 +24,24 @@ session from `CLAUDE_CODE_SESSION_ID` (`<host>-<first 4 of the id>`) and registe
 Keep `crew status "<what you're doing, with #PR / #issue numbers>"` current: the operator's
 dashboard links every `#n` to GitHub and shows its latest state next to your name.
 
+Tasks are written `T-12`; `#12` is always GitHub's (the project's main repository; `router#12`
+another of its repositories). `crew show`, `crew claim` and the rest take `T-12` or `12`.
+
+## Tasks and GitHub
+
+Crew links a task to its issues and pull requests by itself, and moves it when they change:
+- Numbers in a task's title and brief are its links (`crew show T-12` lists them with their state).
+- A pull request is linked when it comes from the branch crew made for the task's session, or when
+  its branch, title or text says `T-12`. **Write `T-12` in the title or text of every pull request
+  for a task** (a branch like `t-12-keepalive` does too); "Fixes #40" links the issue as well.
+  Anything else: `crew link T-12 <#n|router#n|address>` (`crew unlink` takes one off).
+- Merged: the task is done, with the merge as its result (its poster gets `DONE`). A task crew
+  keeps for a session stays until the session is stopped: its starter hears it can stop it.
+- Changes asked for (a review or `Verdict: CHANGES NEEDED`), a failed check or the merge queue, or
+  a pull request closed without a merge: whoever has the task gets `NOTE T-12 from github`. It is
+  theirs to fix, without waiting to be told.
+- An issue labelled `crew` (CREW_GITHUB_LABEL on the hub) becomes a task for the coordinator.
+
 ## Projects
 
 A hub may serve several projects (`crew project` lists them and says which is yours). Your
@@ -38,19 +56,23 @@ question it opens. Shares, settings and projects are the user's to change.
 
 ## Worker
 
-- On `NEW TASK #n`: `crew show n`. If you can do it, `crew claim n`; if it isn't for you, ignore it
+- On `NEW TASK T-n`: `crew show n`. If you can do it, `crew claim n`; if it isn't for you, ignore it
   (another session will claim it). With nothing to do, `crew claim` takes the oldest open task that
   matches you.
 - Do the work the way the repository says: in the Velt repository that means CLAUDE.md, your own
-  worktree (`velt/branches/<task>`), the gate, a pull request. Put the PR number in your status.
+  worktree (`velt/branches/<task>`), the gate, a pull request with `T-n` in its title or text, so
+  crew links it (above). Put the PR number in your status too.
 - `crew note n "<progress or question>"` at milestones and whenever you're blocked; the poster
-  sees it as `NOTE #n`. Answers come back as `NOTE #n` on your watch.
+  sees it as `NOTE T-n`. Answers come back as `NOTE T-n` on your watch, and so does GitHub:
+  `NOTE T-n from github: changes asked on #12` means go back to work on it.
 - Started a web server the operator should look at? `crew preview <port>` opens it to them wherever
   they are (they open it from the dashboard); keep the server running while they look, and
   `crew preview close <id>` when they're done.
-- Finish with `crew done n "<result: PR link, what changed, how it was verified>"` (long results:
-  `--result-file`), or `crew fail n "<why, what you tried>"`, or `crew unclaim n "<why>"` to hand it
-  back. Then `crew status ""` and pick up the next task.
+- A task with a pull request is done when it merges: crew closes it. Before that, say what changed
+  and how it was verified in the pull request and a `crew note`. A task without one (research, a
+  question, a measurement): `crew done n "<result>"` (long results: `--result-file`). Either way,
+  `crew fail n "<why, what you tried>"` or `crew unclaim n "<why>"` hands it back. Then
+  `crew status ""` and pick up the next task.
 
 ## Lead
 
@@ -59,7 +81,10 @@ question it opens. Shares, settings and projects are the user's to change.
   is (for Velt, the batch template in docs/internals/maintaining.md "Planning").
 - Use `--os` for work that needs that machine (a Windows-only failure, a Linux perf count).
 - React to `CLAIMED`, `NOTE` (answer with `crew note n ...`), `DONE` and `FAILED` on your watch;
-  `crew show n` has the result. `crew wait n` blocks until one task finishes.
+  `crew show n` has the result. `crew wait n` blocks until one task finishes. `DONE T-n by github`
+  is a merge; `#41 merged. s672 can be stopped` is one for a session you started: look, then stop it.
+- An issue for the crew: label it `crew` on GitHub (it arrives as a task for the coordinator), or
+  `crew post "<title>" --link #40` with the brief. Tasks link the numbers they name.
 - With the `github` tag, GitHub events arrive on the same watch (`NEW PR #n`, `PUSH #n`,
   `COMMENT #n`, `MERGED #n`, `QUEUE FAIL #n run <id>`, `RED …`): handle them as maintaining.md
   "Watching for events" says, instead of running `.claude/scripts/pr-watch.sh`.

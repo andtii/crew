@@ -36,7 +36,7 @@ export function test_coordinator_hands_on() {
   const s = spawnForTask(st, lead, t.id, "pc", null, "", "", "", "", true, 4 * MIN);
   assertEq(s.model, "fable");
   assertEq(st.task(t.id).to ?? "", s.agent);
-  assert(s.title.startsWith(`#${t.id} `));
+  assert(s.title.startsWith(`T-${t.id} `));
   const cmd = takeCommands(st, "pc").find((c) => c.session === s.id);
   assert(cmd != null && cmd.text.includes(`crew claim ${t.id}`) && cmd.model === "fable");
   // Or straight to someone.

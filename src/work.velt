@@ -5,6 +5,7 @@
 // cancelled when it was stopped at work. The worker or its starter can close it with a result.
 
 import { Store, Session, Task } from "./store";
+import { linkRows, linkWritten } from "./links";
 
 const DAY: i64 = 86400000;
 const UNCLOSED: i64 = 3 * DAY; // an ended worker's task nobody looked at is closed after this
@@ -89,6 +90,7 @@ export function trackWork(st: Store, id: string, agent: string, by: string, titl
   if (repo !== "") {
     t.repo = own(repo);
   }
+  linkWritten(st, t, now);
   st.s.nextTask++;
   st.s.tasks.push(t);
 }
@@ -149,6 +151,7 @@ export function taskRow(st: Store, t: Task): Task {
     id: t.id, title: t.title, body: t.body, from: t.from, to: t.to, os: t.os, tags: t.tags, status: t.status, claimedBy: t.claimedBy,
     result: t.result, notes: t.notes, created: t.created, updated: t.updated, seenBy: t.seenBy ?? [], model: t.model ?? "", project: t.project ?? "",
     auto: t.auto ?? false, session: t.session ?? "", repo: repoOfTask(st, t), phase, doing: doingOf(st, t, phase),
+    links: t.links ?? [], linkRows: linkRows(st, t),
   };
 }
 

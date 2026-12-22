@@ -3,6 +3,7 @@
 import { st, ui, ghByRef, ghUrl, type GhRef, now, go, hashFor, openProjects, type View } from './store';
 import { heat, ago } from './util';
 import type { Tile as TileInfo, Tone } from './derive';
+import type { LinkRow } from './api';
 
 const PATHS: Record<string, string> = {
     home: 'M4 11 12 4l8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z',
@@ -26,6 +27,8 @@ const PATHS: Record<string, string> = {
     menu: 'M4 6h16M4 12h16M4 18h16',
     link: 'M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7',
     external: 'M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5',
+    pr: 'M6 3.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zM6 15.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zM18 15.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zM6 8.5v7M18 15.5V9a3 3 0 0 0-3-3h-4M13 4l-2 2 2 2',
+    issue: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 10.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z',
 };
 
 export const Icon = (name: keyof typeof PATHS | string, size = 18) => (
@@ -65,6 +68,38 @@ export const To = (props: { view: View; arg?: string; project?: string; class?: 
         {body}
     </a>
 );
+
+const LINK_STATE: Record<string, [string, string]> = {
+    'REVIEW DUE': ['review due', 'warn'],
+    'RE-REVIEW DUE': ['re-review due', 'warn'],
+    'WAITING AUTHOR': ['changes asked', 'bad'],
+    'APPROVED, NOT LANDED': ['approved', 'ok'],
+    'APPROVED, STALE': ['approved, pushed since', 'accent'],
+    DRAFT: ['draft', 'off'],
+    open: ['open', 'ok'],
+    merged: ['merged', 'merged'],
+    closed: ['closed', 'off'],
+};
+
+// A task's issue or pull request with its state: a link, or plain where it sits in a button.
+export const LinkChip = (l: LinkRow, asLink = true) => {
+    const [text, tone] = LINK_STATE[l.state] ?? [l.state.toLowerCase(), 'off'];
+    const what = l.kind === 'pr' ? 'Pull request' : l.kind === 'issue' ? 'Issue' : 'On GitHub';
+    const tip = `${what} ${l.ref}${l.title ? `: ${l.title}` : ''}${text ? ` (${text})` : ''}`;
+    const inner = (
+        <>
+            {l.kind === 'pr' && Icon('pr', 12)}
+            {l.kind === 'issue' && Icon('issue', 12)}
+            <span>{l.ref}</span>
+            {text && <span class="ref-state">{text}</span>}
+        </>
+    );
+    return asLink ? (
+        <a key={l.ref} class={`ref ref-gh link-${tone}`} href={l.url} target="_blank" rel="noreferrer" title={tip}>{inner}</a>
+    ) : (
+        <span key={l.ref} class={`ref ref-gh link-${tone}`} title={tip}>{inner}</span>
+    );
+};
 
 // A "#n" with the latest GitHub line about it (PUSH, MERGED, QUEUE FAIL…).
 export const Ref = (r: GhRef) => {

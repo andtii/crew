@@ -1,0 +1,572 @@
+// Tasks and GitHub: the issues and pull requests a task is about, found by crew itself, and what
+// their changes do to the task.
+//
+// A task is written T-12, so `#12` always means GitHub: the project's main repository's, and
+// `router#12` another of its repositories'. A task gets its links
+// - from its title and brief, when it is posted;
+// - from a pull request: one opened from the branch of a session working on it (the runner made
+//   that branch, so the hub knows it), or one whose branch, title or text names T-12. The issues
+//   it fixes ("Fixes #40") come with it;
+// - from a person or a session, by hand (crew link).
+// Then a pull request that is merged closes the task (one crew keeps for a session: its starter is
+// told the session can stop), and changes asked for, a failed check or a pull request closed
+// without a merge are told to whoever has the task. An issue labelled `crew` (CREW_GITHUB_LABEL)
+// becomes a task for the coordinator.
+//
+// No regular expressions: these run under the hub's lock, on text anyone can write.
+
+import { Store, Task, TaskLink, LinkRow, Session, CrewError, OPERATOR, COORDINATOR, repoKey } from "./store";
+import { reposOf, pickRepo, repoLabel } from "./repos";
+import { verdictOf, CHANGES, statusOf } from "./prs";
+
+function own(x: string): string {
+  return x.split("").join("");
+}
+
+const DIGITS = "0123456789";
+const NAME = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-/";
+
+function isDigit(c: string): bool {
+  return c !== "" && DIGITS.includes(c);
+}
+
+function short(s: string, max: i64): string {
+  const l = s.trim().split("\n")[0];
+  return l.length > max ? `${l.slice(0, max - 1)}…` : l;
+}
+
+// ---- reading numbers out of text ----
+
+export type Ref = { name: string; n: i64; at: i64 };
+
+// The #12, router#12 and owner/router#12 written in a text, each once, where they stand.
+export function refsIn(text: string): Ref[] {
+  const out: Ref[] = [];
+  for (let i: i64 = 0; i < text.length; i++) {
+    if (text.charAt(i) !== "#") {
+      continue;
+    }
+    let j: i64 = i + 1;
+    while (j < text.length && isDigit(text.charAt(j))) {
+      j++;
+    }
+    // "#12" ends where the number does; "#12a" (a colour, an anchor) is no number.
+    if (j === i + 1 || (j < text.length && NAME.includes(text.charAt(j)) && text.charAt(j) !== "." && text.charAt(j) !== "/" && text.charAt(j) !== "-")) {
+      continue;
+    }
+    let k: i64 = i;
+    while (k > 0 && NAME.includes(text.charAt(k - 1))) {
+      k--;
+    }
+    // "&#12;" is an HTML character.
+    if (k > 0 && text.charAt(k - 1) === "&") {
+      continue;
+    }
+    const name = text.slice(k, i);
+    const n = parseInt(text.slice(i + 1, j), 10) as i64;
+    if (n > 0 && !out.some((r) => r.n === n && r.name.toLowerCase() === name.toLowerCase())) {
+      out.push({ name, n, at: k });
+    }
+  }
+  return out;
+}
+
+// The tasks a text names: T-12 (or t-12, task-12) where a word starts.
+export function taskRefsIn(text: string): i64[] {
+  const out: i64[] = [];
+  const low = text.toLowerCase();
+  for (let i: i64 = 0; i < low.length; i++) {
+    if (i > 0 && NAME.includes(low.charAt(i - 1)) && low.charAt(i - 1) !== "/" && low.charAt(i - 1) !== "-" && low.charAt(i - 1) !== "_" && low.charAt(i - 1) !== ".") {
+      continue;
+    }
+    let j: i64 = -1;
+    if (low.startsWith("t-", i)) {
+      j = i + 2;
+    } else if (low.startsWith("task-", i)) {
+      j = i + 5;
+    }
+    if (j < 0) {
+      continue;
+    }
+    let e: i64 = j;
+    while (e < low.length && isDigit(low.charAt(e))) {
+      e++;
+    }
+    if (e === j || (e < low.length && NAME.includes(low.charAt(e)) && low.charAt(e) !== "-" && low.charAt(e) !== "/" && low.charAt(e) !== "_" && low.charAt(e) !== ".")) {
+      continue;
+    }
+    const n = parseInt(low.slice(j, e), 10) as i64;
+    if (n > 0 && !out.includes(n)) {
+      out.push(n);
+    }
+  }
+  return out;
+}
+
+// What stands for a task in text: "T-12", "t12", "#12" or "12".
+export function taskNumber(x: string): i64 {
+  let v = x.trim().toLowerCase();
+  if (v.startsWith("task-")) {
+    v = v.slice(5);
+  } else if (v.startsWith("t-")) {
+    v = v.slice(2);
+  } else if (v.startsWith("t") || v.startsWith("#")) {
+    v = v.slice(1);
+  }
+  if (v === "" || !v.split("").every((c) => isDigit(c))) {
+    return 0;
+  }
+  return parseInt(v, 10) as i64;
+}
+
+// ---- which repository ----
+
+// What a plain #12 means in a project: its main repository, else the hub's.
+export function mainRepo(st: Store, project: string): string {
+  const p = st.project(project);
+  const m = p != null ? repoKey(p.repo) : "";
+  return m !== "" ? own(m) : own(repoKey(st.hubRepo));
+}
+
+// The repository a name before # means in a project ("" = none of its own).
+export function repoFor(st: Store, project: string, name: string): string {
+  if (name === "") {
+    return mainRepo(st, project);
+  }
+  const p = st.project(project);
+  if (p != null) {
+    try {
+      return pickRepo(p, name);
+    } catch (e) {
+      return "";
+    }
+  }
+  const main = mainRepo(st, project);
+  if (name.includes("/")) {
+    return own(repoKey(name));
+  }
+  return main !== "" && main.slice(main.indexOf("/") + 1) === name.toLowerCase() ? main : "";
+}
+
+// "#12", "router#12", "owner/router#12" or a GitHub address: which repository and number, and
+// whether the address said it is a pull request.
+export function parseLink(st: Store, project: string, text: string): { repo: string; n: i64; kind: string } {
+  const v = text.trim();
+  const at = v.indexOf("github.com/");
+  if (at >= 0) {
+    const parts = v.slice(at + 11).split("?")[0].split("#")[0].split("/");
+    if (parts.length >= 4 && (parts[2] === "pull" || parts[2] === "issues") && parts[3] !== "" && parts[3].split("").every((c) => isDigit(c))) {
+      return { repo: own(repoKey(`${parts[0]}/${parts[1]}`)), n: parseInt(parts[3], 10) as i64, kind: parts[2] === "pull" ? "pr" : "issue" };
+    }
+    throw new CrewError(400, `not an issue or pull request address: ${v}`);
+  }
+  const cut = v.lastIndexOf("#");
+  const digits = cut < 0 ? v : v.slice(cut + 1);
+  if (digits === "" || !digits.split("").every((c) => isDigit(c))) {
+    throw new CrewError(400, `expected #12, router#12 or a GitHub address, got '${v}'`);
+  }
+  const name = cut > 0 ? v.slice(0, cut) : "";
+  const repo = repoFor(st, project, name);
+  if (repo === "") {
+    throw new CrewError(404, name === "" ? "this project has no repository: write owner/name#12" : `no repository ${name} in this project`);
+  }
+  return { repo, n: parseInt(digits, 10) as i64, kind: "" };
+}
+
+// ---- a task's links ----
+
+function linkOf(t: Task, repo: string, n: i64): TaskLink | null {
+  return (t.links ?? []).find((l) => l.number === n && l.repo === repo) ?? null;
+}
+
+// Adds a link unless the task has it; what is learnt of one it has (its kind, title) is kept.
+// Whether it is new.
+export function addLink(t: Task, repo: string, n: i64, kind: string, how: string, now: i64, title: string = ""): bool {
+  const have = linkOf(t, repo, n);
+  if (have != null) {
+    if (kind !== "" && have.kind === "") {
+      have.kind = own(kind);
+    }
+    if (title !== "" && have.title !== title) {
+      have.title = own(short(title, 200));
+    }
+    return false;
+  }
+  const all = t.links ?? [];
+  all.push({ repo: own(repo), number: n, kind: own(kind), how: own(how), state: "", title: own(short(title, 200)), at: now });
+  t.links = all;
+  return true;
+}
+
+// The numbers written in a task's title and brief.
+export function linkWritten(st: Store, t: Task, now: i64): void {
+  const project = t.project ?? "";
+  for (const r of refsIn(`${t.title}\n${t.body}`)) {
+    const repo = repoFor(st, project, r.name);
+    if (repo !== "") {
+      addLink(t, repo, r.n, "", "written in the brief", now);
+    }
+  }
+}
+
+function live(t: Task): bool {
+  return t.status === "open" || t.status === "claimed";
+}
+
+function canChange(st: Store, name: string, t: Task): bool {
+  return name === OPERATOR || st.sameProject(name, t) || name === t.from || name === t.claimedBy || st.overTasks(name, t);
+}
+
+// crew link: by hand.
+export function linkTask(st: Store, name: string, id: i64, text: string, now: i64): Task {
+  const t = st.task(id);
+  if (!canChange(st, name, t)) {
+    throw new CrewError(403, `T-${id} is ${st.projectName(t.project ?? "")}'s`);
+  }
+  const x = parseLink(st, t.project ?? "", text);
+  const pr = ledgerEntry(st, x.repo, x.n);
+  if (!addLink(t, x.repo, x.n, x.kind !== "" ? x.kind : pr != null ? "pr" : "", `linked by ${name}`, now, pr?.title ?? "")) {
+    throw new CrewError(409, `T-${id} has ${refText(st, t.project ?? "", x.repo, x.n)} already`);
+  }
+  t.updated = now;
+  st.dirty = true;
+  return t;
+}
+
+// crew unlink.
+export function unlinkTask(st: Store, name: string, id: i64, text: string, now: i64): Task {
+  const t = st.task(id);
+  if (!canChange(st, name, t)) {
+    throw new CrewError(403, `T-${id} is ${st.projectName(t.project ?? "")}'s`);
+  }
+  const x = parseLink(st, t.project ?? "", text);
+  if (linkOf(t, x.repo, x.n) == null) {
+    throw new CrewError(404, `T-${id} has no ${refText(st, t.project ?? "", x.repo, x.n)}`);
+  }
+  t.links = (t.links ?? []).filter((l) => l.number !== x.n || l.repo !== x.repo);
+  t.updated = now;
+  st.dirty = true;
+  return t;
+}
+
+// How a number is written in the project: "#12", "router#12".
+export function refText(st: Store, project: string, repo: string, n: i64): string {
+  const p = st.project(project);
+  const label = p != null ? repoLabel(p, repo) : repo === mainRepo(st, project) ? "" : repo;
+  return `${label}#${n}`;
+}
+
+function ledgerEntry(st: Store, repo: string, n: i64): { title: string; state: string } | null {
+  const led = repo === repoKey(st.hubRepo) ? "" : repo;
+  const e = (st.s.prs ?? []).find((p) => p.number === n && (p.repo ?? "") === led) ?? null;
+  return e == null ? null : { title: e.title, state: statusOf(e) };
+}
+
+// A task's links for lists: an open pull request's state is the ledger's (REVIEW DUE, WAITING
+// AUTHOR, DRAFT, ...).
+export function linkRows(st: Store, t: Task): LinkRow[] {
+  const project = t.project ?? "";
+  return (t.links ?? []).map((l) => {
+    const pr = l.state === "" ? ledgerEntry(st, l.repo, l.number) : null;
+    const kind = pr != null ? "pr" : l.kind;
+    return {
+      ref: own(refText(st, project, l.repo, l.number)), repo: own(l.repo), number: l.number, kind: own(kind), how: own(l.how),
+      // Crew has heard of a pull request or an issue that isn't closed: it is open.
+      state: own(pr != null ? pr.state : l.state !== "" ? l.state : kind !== "" ? "open" : ""),
+      title: own(pr != null && pr.title !== "" ? pr.title : l.title),
+      url: `https://github.com/${l.repo}/${kind === "pr" ? "pull" : "issues"}/${l.number}`,
+    };
+  });
+}
+
+// ---- what GitHub says ----
+
+type User = { login?: string };
+type Head = { ref?: string; sha?: string };
+type Label = { name?: string };
+type Pr = { number?: i64; title?: string; body?: string | null; merged?: bool; draft?: bool; user?: User; head?: Head; html_url?: string };
+type Issue = { number?: i64; title?: string; body?: string | null; state?: string; html_url?: string; pull_request?: JsonValue; labels?: Label[] };
+type Comment = { user?: User; body?: string };
+type Review = { state?: string; user?: User };
+type RunPr = { number?: i64 };
+type Run = { id?: i64; name?: string; conclusion?: string | null; head_branch?: string; event?: string; pull_requests?: RunPr[] };
+type Payload = {
+  action?: string;
+  number?: i64;
+  pull_request?: Pr;
+  issue?: Issue;
+  comment?: Comment;
+  review?: Review;
+  label?: Label;
+  workflow_run?: Run;
+  sender?: User;
+};
+
+// The label that makes an issue a task.
+export function crewLabel(setting: string): string {
+  return setting.trim() !== "" ? setting.trim().toLowerCase() : "crew";
+}
+
+function sameProject(st: Store, t: Task, project: string): bool {
+  return !st.hasProjects() || (t.project ?? "") === project;
+}
+
+function sessionOnBranch(st: Store, branch: string, project: string): Session | null {
+  if (branch === "") {
+    return null;
+  }
+  for (let i: i64 = st.sessions.length - 1; i >= 0; i--) {
+    const s = st.sessions[i];
+    if ((s.tree?.branch ?? "") === branch && (!st.hasProjects() || (s.project ?? "") === project)) {
+      return s;
+    }
+  }
+  return null;
+}
+
+// The project's tasks linked to a number.
+function linkedTo(st: Store, key: string, n: i64, project: string): Task[] {
+  return st.s.tasks.filter((t) => sameProject(st, t, project) && linkOf(t, key, n) != null);
+}
+
+function addTo(st: Store, out: { t: Task; how: string }[], t: Task, how: string, project: string): void {
+  if (sameProject(st, t, project) && !out.some((x) => x.t.id === t.id)) {
+    out.push({ t, how });
+  }
+}
+
+// The tasks a pull request is about, with how crew knows: those linked to it already, the one its
+// session works on (by the branch the runner made), and those its branch, title or text names.
+function tasksOfPr(st: Store, repo: string, n: i64, pr: Pr, project: string): { t: Task; how: string }[] {
+  const out: { t: Task; how: string }[] = [];
+  for (const t of st.s.tasks) {
+    if (linkOf(t, repo, n) != null) {
+      addTo(st, out, t, "", project);
+    }
+  }
+  const s = sessionOnBranch(st, pr.head?.ref ?? "", project);
+  if (s != null) {
+    // The task it was started for or claimed; one crew only keeps for it comes last.
+    const mine = st.s.tasks.filter((t) => live(t) && ((t.session ?? "") === s.id || (t.status === "claimed" && t.claimedBy === s.agent)));
+    const given = mine.filter((t) => !(t.auto ?? false));
+    for (const t of given.length > 0 ? given : mine) {
+      addTo(st, out, t, `opened by ${s.id}`, project);
+    }
+  }
+  for (const id of taskRefsIn(`${pr.head?.ref ?? ""}\n${pr.title ?? ""}\n${pr.body ?? ""}`)) {
+    const t = st.s.tasks.find((x) => x.id === id) ?? null;
+    if (t != null) {
+      addTo(st, out, t, `names T-${id}`, project);
+    }
+  }
+  return out;
+}
+
+// The issues a pull request's text says it fixes: "Fixes #12", "closes router#4".
+function fixedIn(body: string): Ref[] {
+  const low = body.toLowerCase();
+  return refsIn(body).filter((r) => {
+    const before = low.slice(r.at > 14 ? r.at - 14 : 0, r.at).trim();
+    return ["fix", "fixes", "fixed", "close", "closes", "closed", "resolve", "resolves", "resolved"].some((w) => before.endsWith(w) || before.endsWith(`${w}:`));
+  });
+}
+
+// Who hears of trouble on a task: whoever has it, else its poster.
+function workerOf(t: Task): string {
+  return t.status === "claimed" && t.claimedBy != null ? own(t.claimedBy ?? "") : own(t.from);
+}
+
+function tell(st: Store, t: Task, to: string, text: string, now: i64): void {
+  t.notes.push({ at: now, by: "github", text: own(text) });
+  t.updated = now;
+  st.emit(now, "task.note", "github", to, t.id, text);
+}
+
+// Closed by a merge: like crew done, by GitHub.
+function mergedDone(st: Store, t: Task, text: string, now: i64): void {
+  const worker = t.claimedBy;
+  t.status = "done";
+  t.result = own(text);
+  t.updated = now;
+  t.notes.push({ at: now, by: "github", text: own(`done: ${text}`) });
+  if (worker != null) {
+    const w = st.agent(worker);
+    if (w != null) {
+      w.status = "";
+    }
+  }
+  st.emit(now, "task.done", "github", t.from, t.id, text);
+}
+
+// A webhook delivery, for the tasks it is about: links found, states kept, tasks moved and people
+// told. `repo` is the delivery's repository (owner/name), `project` whose it is. Returns the tasks
+// it is about, for its watch line.
+export function linkEvent(st: Store, event: string, body: string, now: i64, repo: string, project: string, label: string = "crew"): i64[] {
+  const key = repoKey(repo);
+  if (key === "") {
+    return [];
+  }
+  let p: Payload = {};
+  try {
+    p = JSON.parse<Payload>(body);
+  } catch (e) {
+    return [];
+  }
+  const action = p.action ?? "";
+  const ids: i64[] = [];
+  if (event === "pull_request") {
+    const pr = p.pull_request ?? {};
+    const n = pr.number ?? p.number ?? 0;
+    if (n <= 0) {
+      return [];
+    }
+    const ref = refText(st, project, key, n);
+    const title = pr.title ?? "";
+    for (const x of tasksOfPr(st, key, n, pr, project)) {
+      const t = x.t;
+      ids.push(t.id);
+      const fresh = addLink(t, key, n, "pr", x.how !== "" ? x.how : "on GitHub", now, title);
+      const l = linkOf(t, key, n);
+      if (l == null) {
+        continue;
+      }
+      for (const f of fixedIn(pr.body ?? "")) {
+        const r = repoFor(st, project, f.name);
+        if (r !== "") {
+          addLink(t, r, f.n, "issue", `fixed by ${ref}`, now);
+        }
+      }
+      if (fresh && live(t)) {
+        t.notes.push({ at: now, by: "github", text: own(`${ref} ${action === "closed" ? "was linked" : "opened"}: ${short(title, 120)}`) });
+        t.updated = now;
+      }
+      if (action === "reopened") {
+        l.state = "";
+      }
+      if (action !== "closed") {
+        continue;
+      }
+      if (pr.merged ?? false) {
+        l.state = "merged";
+        if (!live(t)) {
+          continue;
+        }
+        if (t.auto ?? false) {
+          // Crew keeps it for its session, and closes it when the session is stopped.
+          const id = own(t.session ?? "");
+          const to = own(t.from);
+          tell(st, t, to, `${ref} merged. ${id} can be stopped once you've looked at its result (crew stop ${id}).`, now);
+          continue;
+        }
+        const open = (t.links ?? []).filter((o) => o.kind === "pr" && o.state === "" && !(o.number === n && o.repo === key));
+        if (open.length > 0) {
+          tell(st, t, workerOf(t), `${ref} merged; ${open.map((o) => refText(st, project, o.repo, o.number)).join(", ")} still open.`, now);
+          continue;
+        }
+        mergedDone(st, t, `merged ${ref}: ${short(title, 120)}`, now);
+      } else {
+        l.state = "closed";
+        if (live(t)) {
+          tell(st, t, workerOf(t), `${ref} was closed without a merge.`, now);
+        }
+      }
+    }
+    return ids;
+  }
+  if (event === "pull_request_review" && action === "submitted") {
+    const n = p.pull_request?.number ?? 0;
+    if ((p.review?.state ?? "").toLowerCase() !== "changes_requested") {
+      return [];
+    }
+    for (const t of linkedTo(st, key, n, project)) {
+      ids.push(t.id);
+      if (live(t)) {
+        tell(st, t, workerOf(t), `changes asked on ${refText(st, project, key, n)} by ${p.review?.user?.login ?? "?"}: they are yours to make (crew show T-${t.id}).`, now);
+      }
+    }
+    return ids;
+  }
+  if (event === "issue_comment" && action === "created") {
+    const i = p.issue ?? {};
+    const n = i.number ?? 0;
+    if (i.pull_request == null || verdictOf(p.comment?.body ?? "") !== CHANGES) {
+      return [];
+    }
+    for (const t of linkedTo(st, key, n, project)) {
+      ids.push(t.id);
+      if (live(t)) {
+        tell(st, t, workerOf(t), `CHANGES NEEDED on ${refText(st, project, key, n)} by ${p.comment?.user?.login ?? "?"}: they are yours to make (crew show T-${t.id}).`, now);
+      }
+    }
+    return ids;
+  }
+  if (event === "workflow_run" && action === "completed") {
+    const r = p.workflow_run ?? {};
+    const c = r.conclusion ?? "";
+    if (c !== "failure" && c !== "timed_out") {
+      return [];
+    }
+    const nums: i64[] = (r.pull_requests ?? []).map((x) => x.number ?? 0).filter((x) => x > 0);
+    // The merge queue's branches: gh-readonly-queue/main/pr-12-<sha>.
+    const branch = r.head_branch ?? "";
+    const q = branch.indexOf("pr-") as i64;
+    if (q >= 0) {
+      let e: i64 = q + 3;
+      while (e < branch.length && isDigit(branch.charAt(e))) {
+        e++;
+      }
+      if (e > q + 3) {
+        nums.push(parseInt(branch.slice(q + 3, e), 10) as i64);
+      }
+    }
+    const told: i64[] = [];
+    for (const n of nums) {
+      for (const t of linkedTo(st, key, n, project)) {
+        if (told.includes(t.id) || !live(t)) {
+          continue;
+        }
+        told.push(t.id);
+        ids.push(t.id);
+        tell(st, t, workerOf(t), `${r.event === "merge_group" ? "the merge queue failed" : "a check failed"} on ${refText(st, project, key, n)}: ${r.name ?? "workflow"} (run ${r.id ?? 0}).`, now);
+      }
+    }
+    return ids;
+  }
+  if (event === "issues") {
+    const i = p.issue ?? {};
+    const n = i.number ?? 0;
+    if (n <= 0) {
+      return [];
+    }
+    for (const t of linkedTo(st, key, n, project)) {
+      ids.push(t.id);
+      addLink(t, key, n, "issue", "", now, i.title ?? "");
+      const l = linkOf(t, key, n);
+      if (l != null && (action === "closed" || action === "reopened")) {
+        l.state = action === "closed" ? "closed" : "";
+      }
+    }
+    // Labelled for the crew: a task for the coordinator, unless one has it already.
+    if (action === "labeled" && (p.label?.name ?? "").toLowerCase() === label && ids.length === 0) {
+      const brief = `${(i.body ?? "").trim()}\n\nFrom GitHub: ${i.html_url ?? `https://github.com/${key}/issues/${n}`}`;
+      const title = short(i.title ?? `Issue ${refText(st, project, key, n)}`, 200);
+      const repoOf = key === mainRepo(st, project) ? "" : own(key);
+      try {
+        // Posted with the operator's right to pick the project, but from GitHub; the coordinator
+        // stands for its poster, so notes and its result reach somebody.
+        const t = st.post(OPERATOR, title, brief, COORDINATOR, null, [], now, "", project, repoOf);
+        t.from = COORDINATOR;
+        const e = st.s.events[st.s.events.length - 1];
+        if (e.kind === "task.new" && e.task === t.id) {
+          e.from = "github";
+        }
+        addLink(t, key, n, "issue", "the task was made from it", now, i.title ?? "");
+        ids.push(t.id);
+      } catch (e) {
+        // A project that can't take it: the issue stays as it is.
+      }
+    }
+    return ids;
+  }
+  return ids;
+}

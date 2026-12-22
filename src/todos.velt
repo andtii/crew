@@ -52,9 +52,9 @@ export function todosFor(st: Store, who: string, now: i64): Todo[] {
       continue;
     }
     if ((t.status === "done" || t.status === "failed") && !(t.seenBy ?? []).includes(who)) {
-      out.push({ key: `task:${t.id}`, since: t.updated, text: `#${t.id} ${t.status}${t.claimedBy != null ? ` by ${t.claimedBy}` : ""} ${spoken(now - t.updated)} ago and you haven't looked: ${t.title} (crew show ${t.id})` });
+      out.push({ key: `task:${t.id}`, since: t.updated, text: `T-${t.id} ${t.status}${t.claimedBy != null ? ` by ${t.claimedBy}` : ""} ${spoken(now - t.updated)} ago and you haven't looked: ${t.title} (crew show ${t.id})` });
     } else if (t.status === "open" && now - t.created >= UNCLAIMED_MS) {
-      out.push({ key: `open:${t.id}`, since: t.created, text: `#${t.id} unclaimed for ${spoken(now - t.created)}: ${t.title} (nobody matches? crew who; crew assign ${t.id} <agent>, or crew cancel ${t.id})` });
+      out.push({ key: `open:${t.id}`, since: t.created, text: `T-${t.id} unclaimed for ${spoken(now - t.created)}: ${t.title} (nobody matches? crew who; crew assign ${t.id} <agent>, or crew cancel ${t.id})` });
     }
   }
   // GitHub: the coordinator (or a maintainer) answers comments and reviews from outside the crew.

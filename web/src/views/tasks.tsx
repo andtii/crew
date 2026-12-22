@@ -1,11 +1,11 @@
 // A project's tasks: what is open, what someone works on, what is finished; beside them the form
 // for a new one, or the task that is picked.
 
-import { modelLabel, taskFor, type Task } from '../api';
+import { modelLabel, taskFor, inReview, type Task } from '../api';
 import { reposOf, shortRepo, ghRefs, st, ui, form, now, go, act, post, refresh, coordinatorOf, cloudForTask, modelChoices, tasks, label, projectOf, startForTask, NEW_SESSION } from '../store';
 import { reachOf, short, tileOf } from '../derive';
 import { ago, osLabel } from '../util';
-import { Icon, Ref, Header, ProjectField, Tile, Chip } from '../ui';
+import { Icon, Ref, Header, ProjectField, Tile, Chip, LinkChip } from '../ui';
 
 const STATUS_TEXT: Record<Task['status'], string> = {
     open: 'Open',
@@ -41,18 +41,21 @@ export function Tasks() {
     const visible = f ? tasks.value.filter((t) => t.claimedBy === f || t.from === f || t.to === f) : tasks.value;
     const open = visible.filter((t) => t.status === 'open').sort((a, b) => a.created - b.created);
     const taken = visible.filter((t) => t.status === 'claimed').sort((a, b) => b.updated - a.updated);
-    const waiting = taken.filter((t) => t.phase === 'check' || t.phase === 'stopped');
-    const claimed = taken.filter((t) => !waiting.includes(t));
+    // A pull request in review moves its task here by itself; changes asked move it back.
+    const review = taken.filter((t) => (t.linkRows ?? []).some(inReview));
+    const waiting = taken.filter((t) => !review.includes(t) && (t.phase === 'check' || t.phase === 'stopped'));
+    const claimed = taken.filter((t) => !review.includes(t) && !waiting.includes(t));
     const over = visible.filter((t) => t.status !== 'open' && t.status !== 'claimed').sort((a, b) => b.updated - a.updated).slice(0, 40);
     const sel = st.tasks.find((t) => t.id === ui.task) ?? null;
     const pick = (t: Task) => (ui.task === t.id ? go('tasks') : go('tasks', String(t.id)));
     const Row = (t: Task) => (
         <div key={t.id} class={`task ${ui.task === t.id ? 'sel' : ''}`}>
             <button class="task-open" aria-pressed={ui.task === t.id ? 'true' : 'false'} onClick={() => pick(t)}>
-                <span class="mono sm dim">#{t.id}</span>
+                <span class="mono sm dim nowrap">T-{t.id}</span>
                 <span class="grow">
                     <span class="strong block">{t.title}</span>
                     <span class="sm muted clamp">{label(t) ? `${label(t)}. ` : ''}{metaOf(t)}</span>
+                    {(t.linkRows ?? []).length > 0 && <span class="task-links">{(t.linkRows ?? []).slice(0, 4).map((l) => LinkChip(l, false))}</span>}
                 </span>
                 {t.repo && <span class="tag" title={t.repo}>{shortRepo(t.repo)}</span>}
                 {t.phase === 'check' && Chip('warn', 'check result')}
@@ -62,7 +65,7 @@ export function Tasks() {
                 {t.status === 'done' && Chip('ok', 'done')}
             </button>
             {t.status === 'open' && (
-                <button class="btn" title={`Its brief${t.model ? `, on ${modelLabel(t.model)}` : ''}; the task is assigned to it`} onClick={() => confirm(`Start a session for #${t.id}${t.model ? ` on ${modelLabel(t.model)}` : ''}?`) && startForTask(t)}>
+                <button class="btn" title={`Its brief${t.model ? `, on ${modelLabel(t.model)}` : ''}; the task is assigned to it`} onClick={() => confirm(`Start a session for T-${t.id}${t.model ? ` on ${modelLabel(t.model)}` : ''}?`) && startForTask(t)}>
                     Start a session for it
                 </button>
             )}
@@ -101,6 +104,15 @@ export function Tasks() {
                         {open.length === 0 && <div class="empty-row plain-empty">No open tasks{name ? ` in ${name}` : ''}.</div>}
                         {open.map(Row)}
                     </section>
+                    {review.length > 0 && (
+                        <section class="card" aria-labelledby="t-review">
+                            <div class="card-head">
+                                <h2 id="t-review">In review <span class="count">{review.length}</span></h2>
+                                <span class="sm dim">Its pull request is open. Merged, the task is done.</span>
+                            </div>
+                            {review.map(Row)}
+                        </section>
+                    )}
                     {claimed.length > 0 && (
                         <section class="card" aria-labelledby="t-claimed">
                             <div class="card-head"><h2 id="t-claimed">In progress <span class="count">{claimed.length}</span></h2></div>
@@ -171,6 +183,10 @@ function NewTask() {
                         {people.filter((a) => a.name !== lead?.agent).map((a) => <option key={a.name} value={a.name}>{short(a.name)}</option>)}
                     </select>
                 </label>
+                <label class="field">
+                    Issues and pull requests
+                    <input class="mono" placeholder="#12, router#4 (numbers in the brief link by themselves)" model={() => form.links} />
+                </label>
                 {reposOf(ui.project || form.project).length > 1 && (
                     <label class="field">
                         Repository
@@ -220,7 +236,9 @@ function NewTask() {
 
 function TaskDetail(t: Task) {
     const live = t.status === 'open' || t.status === 'claimed';
-    const refs = ghRefs(t.project ?? '', t.title, t.doing, t.body);
+    const links = t.linkRows ?? [];
+    // Numbers its session mentions that aren't linked: shown as before, with their last GitHub line.
+    const refs = ghRefs(t.project ?? '', t.doing).filter((r) => !links.some((l) => l.number === r.n && (!r.repo || l.repo === r.repo.toLowerCase())));
     return (
         <div class="pane-body">
             <div class="row-gap">
@@ -233,7 +251,7 @@ function TaskDetail(t: Task) {
                 </button>
             </div>
             <h2 class="detail-title">
-                <span class="dim">#{t.id}</span> {t.title}
+                <span class="dim">T-{t.id}</span> {t.title}
             </h2>
             <dl class="kv">
                 <dt>Posted by</dt>
@@ -267,6 +285,41 @@ function TaskDetail(t: Task) {
                 </div>
             )}
             {refs.length > 0 && <div class="refs">{refs.map(Ref)}</div>}
+            <div>
+                <h3 class="subhead">Issues and pull requests{links.length > 0 && <span class="count"> {links.length}</span>}</h3>
+                {links.length === 0 && <p class="sm dim">None yet. A pull request that says T-{t.id}, or comes from its session’s branch, links by itself.</p>}
+                {links.length > 0 && (
+                    <ul class="links-list">
+                        {links.map((l) => (
+                            <li key={l.ref}>
+                                {LinkChip(l)}
+                                <span class="sm grow">
+                                    {l.title}
+                                    {l.how && <span class="dim"> {l.title ? '· ' : ''}{l.how.replace(/\boperator$/, 'you')}</span>}
+                                </span>
+                                <button class="icon-btn sm" aria-label={`Unlink ${l.ref}`} title="Unlink it" onClick={() => act('unlink', { id: t.id, text: l.ref }).then(refresh)}>{Icon('x', 14)}</button>
+                            </li>
+                        ))}
+                    </ul>
+                )}
+                <form
+                    class="link-add"
+                    onSubmit={async (e: Event) => {
+                        e.preventDefault();
+                        const input = (e.target as HTMLFormElement).elements.namedItem('ref') as HTMLInputElement;
+                        if (input.value.trim() && (await act('link', { id: t.id, text: input.value.trim() }))) {
+                            input.value = '';
+                            await refresh();
+                        }
+                    }}
+                >
+                    <label class="grow">
+                        <span class="sr-only">Link an issue or pull request to T-{t.id}</span>
+                        <input name="ref" class="mono" placeholder="#12, router#12 or a GitHub address" />
+                    </label>
+                    <button class="btn" type="submit">Link it</button>
+                </form>
+            </div>
             {t.body && (
                 <div>
                     <h3 class="subhead">Brief</h3>
@@ -317,14 +370,14 @@ function TaskDetail(t: Task) {
                     <button
                         class="btn"
                         title="Start a new session for it now: its brief, its model, the task assigned to it"
-                        onClick={() => confirm(`Start a session for #${t.id}${t.model ? ` on ${modelLabel(t.model)}` : ''}?`) && startForTask(t)}
+                        onClick={() => confirm(`Start a session for T-${t.id}${t.model ? ` on ${modelLabel(t.model)}` : ''}?`) && startForTask(t)}
                     >
                         Start a session for it
                     </button>
                     <button
                         class="btn"
                         title="Start a Claude Code cloud session for it: a runner with a profile starts it; it joins the crew and takes the task"
-                        onClick={() => confirm(`Start a cloud session for #${t.id}${t.model ? ` on ${modelLabel(t.model)}` : ''}?`) && cloudForTask(t.id)}
+                        onClick={() => confirm(`Start a cloud session for T-${t.id}${t.model ? ` on ${modelLabel(t.model)}` : ''}?`) && cloudForTask(t.id)}
                     >
                         …in the cloud
                     </button>
@@ -346,7 +399,7 @@ function TaskDetail(t: Task) {
                     >
                         Add note
                     </button>
-                    <button class="btn danger push" onClick={() => confirm(`Cancel #${t.id}?`) && act('cancel', { id: t.id, text: 'cancelled by operator' })}>
+                    <button class="btn danger push" onClick={() => confirm(`Cancel T-${t.id}?`) && act('cancel', { id: t.id, text: 'cancelled by operator' })}>
                         Cancel task
                     </button>
                 </div>

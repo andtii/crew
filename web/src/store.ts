@@ -239,7 +239,7 @@ export async function onDrop(ev: DragEvent) {
         await addImages(files);
     }
 }
-export const form = signal({ title: '', body: '', to: 'coordinator', os: '', tags: '', model: '', project: '', repo: '' });
+export const form = signal({ title: '', body: '', to: 'coordinator', os: '', tags: '', model: '', project: '', repo: '', links: '' });
 // Fleet > Members: to anyone. A project's Messages page: to someone in it.
 export const msg = signal({ to: 'all', text: '' });
 export const pmsg = signal({ to: 'coordinator', text: '', busy: false });
@@ -595,10 +595,12 @@ export async function post(ev: Event) {
             tags: lead || fresh ? [] : form.tags.split(',').map((x) => x.trim()).filter(Boolean),
             model: form.model,
             project: ui.project || form.project,
+            links: form.links.split(/[\s,]+/).filter(Boolean),
         });
         st.error = '';
         form.title = '';
         form.body = '';
+        form.links = '';
         ui.compose = false;
         if (fresh) await startForTask(t);
         await refresh();
