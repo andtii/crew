@@ -707,6 +707,8 @@ a.line:hover { background: var(--hover); text-decoration: none; }
 .msg-form + .msg { border-top: 0; }
 .msg.out { background: color-mix(in srgb, var(--accent) 6%, transparent); }
 .msg-text { margin-top: 4px; color: var(--text-2); overflow-wrap: anywhere; }
+.own-msgs .msg { padding-left: 0; padding-right: 0; }
+.own-msgs .msg:first-of-type { border-top: 0; }
 .rule { display: flex; flex-direction: column; gap: 2px; padding: 11px 20px; border-top: 1px solid var(--line-soft); }
 .rule:first-child { border-top: 0; }
 .cross { display: flex; gap: 10px; }

@@ -383,7 +383,7 @@ function enter() {
     }
     if (ui.view === 'settings') openSettings();
     if (ui.view === 'setup') loadSetup();
-    if (['home', 'overview', 'messages'].includes(ui.view)) loadMessages();
+    if (showsMessages()) loadMessages();
 }
 
 export function go(view: View, arg = '', project = ui.project) {
@@ -430,7 +430,7 @@ export async function refresh() {
     if (!st.loaded) {
         st.loaded = true;
         enter();
-    } else if (['home', 'overview', 'messages'].includes(ui.view)) {
+    } else if (showsMessages()) {
         loadMessages();
     }
     return s.last;
@@ -578,6 +578,11 @@ export async function send(ev: Event) {
 
 export const said = signal({ project: '', list: [] as CrewEvent[], loaded: false });
 
+/** Crew has no chat of a session it didn't start: its page shows the messages instead. */
+const notStarted = (id: string) => id !== '' && !st.sessions.some((s) => s.id === id) && !st.cloudStarts.some((c) => c.id === id);
+
+const showsMessages = () => ['home', 'overview', 'messages'].includes(ui.view) || (ui.view === 'sessions' && notStarted(ui.session));
+
 export async function loadMessages() {
     const project = ui.project;
     try {
@@ -651,8 +656,8 @@ export async function follow() {
 
 async function followOnce() {
     const id = ui.session;
-    // Someone's own terminal is in the list too: crew has no transcript of it.
-    if (!id || (st.loaded && !st.sessions.some((s) => s.id === id) && !st.cloudStarts.some((c) => c.id === id))) return;
+    // One crew didn't start is in the list too: there is no transcript of it.
+    if (!id || (st.loaded && notStarted(id))) return;
     if (tr.id !== id) tr.$set({ id, lines: [], last: 0 });
     try {
         const s = await rpc<Session>('session', { session: id, since: tr.last });
@@ -666,6 +671,8 @@ async function followOnce() {
             toBottom(first ? { box: true, page: true } : was);
         }
     } catch (e) {
+        // Asked before the snapshot said whether crew started it.
+        if (notStarted(id)) return;
         st.error = (e as Error).message;
     }
 }

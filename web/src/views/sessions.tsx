@@ -1,11 +1,12 @@
 // Sessions crew started: workers under the coordinator that started them, one open at a time.
 
 import { MODES, ended, modelLabel, sessionModel, cloudUrl, cloudAsSession, sessionEngine, profileEngine, ENGINE_LABEL, type Engine, type Agent, type Session, type Line, type HandoffRecord } from '../api';
-import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage, toBottom, type SessTab, modelChoices, effortChoices, openProjects, projectOf, moveWho, coordinatorOf } from '../store';
+import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage, toBottom, type SessTab, modelChoices, effortChoices, openProjects, projectOf, moveWho, coordinatorOf, said, loadMessages } from '../store';
 import { about, ago, osLabel, money, liveness } from '../util';
 import { Icon, Header, ProjectField, Tile, Chip, Seg, To } from '../ui';
-import { tileOf, ownOf, sessionTone, startMemories, memoryName, chars, short, NO_PROJECT, type Tile as TileInfo } from '../derive';
+import { tileOf, ownOf, joinedOf, isCloud, sessionTone, startMemories, memoryName, chars, short, NO_PROJECT, type Tile as TileInfo } from '../derive';
 import { Markdown } from '../markdown';
+import { MessageRow } from './messages';
 import { PreviewRow, PreviewForm, previewOver, portsIn } from '../previews';
 
 const STATUS_TEXT: Record<string, string> = {
@@ -55,10 +56,10 @@ function tree(list: Session[], handoffs: HandoffRecord[]) {
 
 const recent = (a: Session, b: Session) => Number(ended(a)) - Number(ended(b)) || Number(b.role === 'coordinator') - Number(a.role === 'coordinator') || b.updated - a.updated;
 
-/** A session in someone's own terminal, as a row of the list: crew reads and writes messages, no more. */
+/** A session crew didn't start (in someone's own terminal, or a cloud one that joined), as a row of the list: crew reads and writes messages, no more. */
 function ownAsSession(a: Agent): Session {
     return {
-        id: a.name, runner: a.host, os: a.os, dir: a.dir, by: '', title: a.status || 'In your own terminal', mode: '', model: '', profile: a.profile, agent: a.name,
+        id: a.name, runner: a.host, os: isCloud(a) ? 'cloud' : a.os, dir: a.dir, by: '', title: a.status || (isCloud(a) ? 'In the cloud' : 'In your own terminal'), mode: '', model: '', profile: a.profile, agent: a.name,
         status: liveness(a, now.value) === 'live' ? 'working' : 'idle', claudeId: '', cost: 0, turns: 0, exit: '', created: a.lastSeen, updated: a.lastSeen, lines: [], nextLine: 1, role: 'own', project: a.project,
     } as Session;
 }
@@ -70,7 +71,7 @@ type Group = { id: string; tile: TileInfo; lead: string; rows: { s: Session; dep
 function groupOf(id: string, everything: boolean): Group {
     const mine = (x: { project?: string }) => everything || (x.project ?? '') === id;
     const all = [...st.sessions.filter(mine), ...st.cloudStarts.filter(mine).map(cloudAsSession)];
-    const own = (everything ? st.projects.length === 0 ? ownOf('') : [] : ownOf(id)).map(ownAsSession);
+    const own = (everything ? st.projects.length === 0 ? [...ownOf(''), ...joinedOf('')] : [] : [...ownOf(id), ...joinedOf(id)]).map(ownAsSession);
     const { roots, kids } = tree(all, st.handoffs);
     const rows: { s: Session; depth: number }[] = [];
     const live = (s: Session): boolean => !ended(s) || (kids.get(s.id) ?? []).some(live);
@@ -95,7 +96,7 @@ function groupOf(id: string, everything: boolean): Group {
 
 /** Of a session: where it runs, on what, how much it holds or has cost. */
 function metaOf(s: Session): string {
-    if (s.role === 'own') return `${osLabel(s.os)}, your own terminal, ${ago(s.updated, now.value)} ago`;
+    if (s.role === 'own') return `${s.os === 'cloud' ? 'in the cloud, joined on its own' : `${osLabel(s.os)}, your own terminal`}, ${ago(s.updated, now.value)} ago`;
     const state = s.status === 'cloud' ? 'joined' : s.status;
     if (s.role === 'cloud') return [state, 'in the cloud', s.agent].filter(Boolean).join(', ');
     const size = (s.context ?? 0) >= 100000 ? `${tok(s.context ?? 0)} in context` : s.cost >= 1 ? money(s.cost) : `${s.steps ?? 0} steps`;
@@ -277,9 +278,12 @@ function ProjectStrip(cur: Session) {
     );
 }
 
-/** A session in someone's own terminal: what it says it does, and a message to it. */
+/** A session crew didn't start: what it says it does, the messages to and from it, and a new one to it. */
 function Own(cur: Session) {
     const a = st.agents.find((x) => x.name === cur.id);
+    const cloud = cur.os === 'cloud';
+    const read = said.loaded && said.project === ui.project;
+    const msgs = read ? said.list.filter((e) => e.from === cur.id || e.to === cur.id).reverse() : [];
     return (
         <div class="detail">
             <div class="detail-top own">
@@ -288,7 +292,7 @@ function Own(cur: Session) {
                     <h2 class="detail-title mono">{cur.id}</h2>
                     {Chip(sessionTone(cur), cur.status === 'working' ? 'there' : 'quiet')}
                 </div>
-                {Facts([['Machine', `${cur.runner} (${osLabel(cur.os)})`], ['Folder', cur.dir || 'not said'], ['Subscription', cur.profile || 'default'], ['Tags', a?.tags.join(', ') || 'none'], ['Last seen', `${ago(cur.updated, now.value)} ago`]])}
+                {Facts([['Machine', cloud ? 'In the cloud' : `${cur.runner} (${osLabel(cur.os)})`], ['Folder', cur.dir || 'not said'], ['Subscription', cur.profile || 'default'], ['Tags', a?.tags.join(', ') || 'none'], ['Last seen', `${ago(cur.updated, now.value)} ago`]])}
             </div>
             {ProjectStrip(cur)}
             <div class="tab-body grow">
@@ -296,14 +300,23 @@ function Own(cur: Session) {
                     <div class="xs dim">It says</div>
                     <div>{a?.status || 'Nothing yet.'}</div>
                 </div>
-                <div class="muted sm">It runs in a terminal of your own, so its chat isn’t here. {(a?.profile ?? '').startsWith('codex') ? 'It is a Codex session: messages reach it through its relay while it runs.' : 'It hears messages while its crew watch runs.'}</div>
+                <div class="muted sm">{cloud ? 'It runs in the cloud and joined on its own, so its chat isn’t here. ' : 'It runs in a terminal of your own, so its chat isn’t here. '}{(a?.profile ?? '').startsWith('codex') ? 'It is a Codex session: messages reach it through its relay while it runs.' : 'It hears messages while its crew watch runs.'}</div>
+                {cloud && a?.link && <a href={a.link} target="_blank" rel="noreferrer">Open it on claude.ai</a>}
+                <div class="own-msgs">
+                    <div class="xs dim">Messages, newest first</div>
+                    {msgs.map(MessageRow)}
+                    {msgs.length === 0 && <div class="muted sm">{read ? 'None to or from it lately.' : 'Reading…'}</div>}
+                </div>
             </div>
             <div class="composer-wrap">
                 <form
                     class="composer"
                     onSubmit={async (e: Event) => {
                         e.preventDefault();
-                        if (talk.text.trim() && (await act('send', { to: cur.id, text: talk.text }))) talk.text = '';
+                        if (talk.text.trim() && (await act('send', { to: cur.id, text: talk.text }))) {
+                            talk.text = '';
+                            await loadMessages();
+                        }
                     }}
                 >
                     <label class="sr-only" for="own-box">Message to {cur.id}</label>
