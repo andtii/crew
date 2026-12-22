@@ -1,7 +1,7 @@
 // The sidebar: Home, each project with its pages, and what all of them share. On tablets and phones
 // the same choices are a bar on top (a project picker and its pages) and, on phones, tabs below.
 
-import { st, ui, now, agents, openProjects, tasks, activeSessions, toggleNotify, repo, placeIn, navOpen, expandProject, type View } from './store';
+import { reposOf, st, ui, now, agents, openProjects, tasks, activeSessions, toggleNotify, repo, placeIn, navOpen, expandProject, type View } from './store';
 import { tileOf, pulse, needs, needsOf, loose, peopleOf, cloudsOf, prNote, fleetFull, memoriesOf, NO_PROJECT, type Tile as TileInfo } from './derive';
 import { liveness } from './util';
 import { Icon, Tile, To } from './ui';
@@ -134,10 +134,11 @@ export function Nav() {
                 </button>
                 {repo.value && (
                     <div>
-                        <div class="dim xs">Repository</div>
+                        <div class="dim xs">{reposOf(ui.project).length > 1 ? 'Main repository' : 'Repository'}</div>
                         <a class="mono xs" href={`https://github.com/${repo.value}`} target="_blank" rel="noreferrer">
                             {repo.value}
                         </a>
+                        {ui.project && reposOf(ui.project).length > 1 && To({ view: 'settings', class: 'xs dim block' }, `and ${reposOf(ui.project).length - 1} more`)}
                     </div>
                 )}
                 {st.publicUrl && (

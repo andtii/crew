@@ -6,14 +6,16 @@
 // on the way; the next ones take over what works in their folders or repository, and
 // `crew project move` the rest.
 
-import { Store, Project, CrewError, Session, CoordinatorSetup, Share, Memory, repoKey, repoName, fleetWide } from "./store";
+import { Store, Project, ProjectRepo, CrewError, Session, CoordinatorSetup, Share, Memory, repoKey, repoName, fleetWide } from "./store";
 import { ended, setupOf, saveSetup, coordinatorOf, getMemory, modes, stop } from "./fleet";
 import { plainModel } from "./models";
+import { reposOf, checkRepos, checkFollow, pickRepo, withOwner } from "./repos";
 
 export type ProjectRow = {
   id: string;
   name: string;
   repo: string;
+  repos: ProjectRepo[]; // every one, the main one first
   dirs: string[];
   between: string;
   coordinator: string; // its crew name, "" = none runs
@@ -37,6 +39,9 @@ export type ProjectRow = {
 export type ProjectPatch = {
   name?: string;
   repo?: string;
+  repos?: ProjectRepo[]; // the others, all of them
+  addRepos?: ProjectRepo[]; // more of them, or another way to follow one
+  dropRepos?: string[];
   dirs?: string[]; // all of them
   addDirs?: string[];
   dropDirs?: string[];
@@ -67,7 +72,7 @@ export function projectRows(st: Store): ProjectRow[] {
   return st.projects().map((p) => {
     const live = st.sessions.filter((x) => (x.project ?? "") === p.id && !ended(x));
     return {
-      id: p.id, name: p.name, repo: p.repo, dirs: p.dirs, between: p.between, coordinator: st.lead(p.id), setup: p.coordinator ?? null,
+      id: p.id, name: p.name, repo: p.repo, repos: reposOf(p), dirs: p.dirs, between: p.between, coordinator: st.lead(p.id), setup: p.coordinator ?? null,
       sessions: live.length as i64, working: live.filter((x) => x.status === "working").length as i64,
       members: st.s.agents.filter((a) => st.projectOf(a.name) === p.id).length as i64,
       tasks: st.s.tasks.filter((t) => (t.project ?? "") === p.id && (t.status === "open" || t.status === "claimed")).length as i64,
@@ -107,9 +112,9 @@ function checkRepo(st: Store, repo: string, own: string): string {
   if (key === "") {
     throw new CrewError(400, `--repo is owner/name or the repository's URL (got '${repo}')`);
   }
-  const other = st.projects().find((p) => p.id !== own && repoKey(p.repo) === key);
-  if (other != null) {
-    throw new CrewError(409, `${key} is ${other.name}'s already`);
+  const other = st.projectForRepo(key);
+  if (other !== "" && other !== own) {
+    throw new CrewError(409, `${key} is ${st.projectName(other)}'s already`);
   }
   return repoName(repo);
 }
@@ -140,13 +145,17 @@ export function checkNew(st: Store, who: string, id: string, repo: string): stri
   return key;
 }
 
-export function addProject(st: Store, who: string, id: string, name: string, repo: string, dirs: string[], between: string, now: i64): Moved {
+export function addProject(st: Store, who: string, id: string, name: string, repo: string, dirs: string[], between: string, now: i64, repos: ProjectRepo[] = []): Moved {
   const key = checkNew(st, who, id, repo);
+  const others = checkRepos(st, repos, repo, key);
   const first = !st.hasProjects();
   const p: Project = {
     id: key.clone(), name: name.trim() !== "" ? name.trim() : key.clone(), repo: checkRepo(st, repo, key),
     dirs: dirs.map((d) => d.trim()).filter((d) => d !== ""), between: checkRule(between !== "" ? between : "coordinators"), created: now, color: nextColor(st),
   };
+  if (others.length > 0) {
+    p.repos = others;
+  }
   const all = st.s.projects ?? [];
   all.push(p);
   st.s.projects = all;
@@ -261,15 +270,44 @@ export function setProject(st: Store, who: string, id: string, name: string, rep
   return patchProject(st, who, id, patch);
 }
 
+// The project's other repositories after a change, not checked yet.
+function reposAfter(p: Project, x: ProjectPatch, main: string): ProjectRepo[] {
+  const kept: ProjectRepo[] = (x.repos ?? p.repos ?? []).map((r) => ({ repo: withOwner(r.repo, main), follow: r.follow.clone() }));
+  const gone: string[] = [];
+  for (const d of x.dropRepos ?? []) {
+    const k = pickRepo(p, d);
+    if (k === repoKey(main)) {
+      throw new CrewError(400, `${k} is the main repository: make another one the main (--repo) first`);
+    }
+    gone.push(k);
+  }
+  const out = kept.filter((r) => !gone.includes(repoKey(r.repo)));
+  for (const a of x.addRepos ?? []) {
+    const full = withOwner(a.repo, main);
+    const k = repoKey(full);
+    if (k !== "" && k === repoKey(main)) {
+      throw new CrewError(400, `${k} is the main repository: --prs says how it is followed`);
+    }
+    const have = out.find((r) => repoKey(r.repo) === k);
+    if (have != null) {
+      have.follow = a.follow !== "" ? a.follow.clone() : have.follow;
+    } else {
+      out.push({ repo: full, follow: a.follow.clone() });
+    }
+  }
+  return out;
+}
+
 // Everything is checked before anything changes: a settings page saves all of it or nothing.
 export function patchProject(st: Store, who: string, id: string, x: ProjectPatch): Project {
   mustManage(st, who);
   const p = needProject(st, id);
   const repo = x.repo != null ? checkRepo(st, x.repo ?? "", p.id) : p.repo;
+  const others = checkRepos(st, reposAfter(p, x, repo), repo, p.id);
   const between = x.between != null ? checkRule(x.between ?? "") : p.between;
   const follow = x.follow ?? "";
-  if (follow !== "" && !["on", "quiet", "off"].includes(follow)) {
-    throw new CrewError(400, `--prs is on (its coordinator is reminded), quiet (listed only) or off (got '${follow}')`);
+  if (follow !== "") {
+    checkFollow(follow);
   }
   const model = x.model ?? "";
   if (model !== "" && !plainModel(model)) {
@@ -292,6 +330,7 @@ export function patchProject(st: Store, who: string, id: string, x: ProjectPatch
     p.name = (x.name ?? "").trim();
   }
   p.repo = repo;
+  p.repos = others;
   p.between = between;
   const dirs = (x.dirs ?? p.dirs).map((d) => d.trim()).filter((d) => d !== "" && !(x.dropDirs ?? []).includes(d));
   for (const d of x.addDirs ?? []) {

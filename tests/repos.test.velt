@@ -1,0 +1,161 @@
+import { emptyState, Store, OPERATOR, Project } from "../src/store";
+import { spawnSession, runnerJoin } from "../src/fleet";
+import { addProject, patchProject, archiveProject, projectRows } from "../src/projects";
+import { labelled, pickRepo, reposOf, prRef } from "../src/repos";
+import { followed, followOf, ledgerEvent, ledgersOf, ledgerFor, markPr, prRowsOf, dueTextOf, toldLine, dropUnfollowed } from "../src/prs";
+import { todosFor } from "../src/todos";
+
+const HOUR: i64 = 3600000;
+
+function refused(f: () => void throws Error): string {
+  try {
+    f();
+  } catch (e) {
+    return e.message;
+  }
+  return "";
+}
+
+// A project of four repositories, and another project with one.
+function many(): Store {
+  const st = new Store(emptyState());
+  addProject(st, OPERATOR, "shop", "Shop", "acme/core", ["/work/acme"], "", 1, [
+    { repo: "router", follow: "on" }, { repo: "https://github.com/acme/Docs.git", follow: "quiet" }, { repo: "tools/old", follow: "off" },
+  ]);
+  addProject(st, OPERATOR, "blog", "Blog", "acme/blog", ["/work/blog"], "", 1);
+  return st;
+}
+
+function opened(n: i64, title: string): string {
+  return `{"action":"opened","pull_request":{"number":${n},"title":"${title}","user":{"login":"ann"},"head":{"sha":"a${n}"}}}`;
+}
+
+function shop(st: Store): Project {
+  const p = st.project("shop");
+  if (p == null) {
+    throw new Error("no shop");
+  }
+  return p;
+}
+
+export function test_a_project_has_several_repositories() {
+  const st = many();
+  assertEq(reposOf(shop(st)).map((r) => `${r.repo}=${r.follow}`).join(" "), "acme/core=on acme/router=on acme/Docs=quiet tools/old=off");
+  assertEq(st.projectForRepo("https://github.com/Acme/docs"), "shop");
+  assertEq(st.projectForRepo("acme/blog"), "blog");
+  assertEq(followed(st).join(" "), "acme/core acme/router acme/docs acme/blog");
+  assertEq(followOf(st, "acme/docs"), "quiet");
+  // A cloud session's checkout is known by any of them.
+  assertEq(st.projectForDir("/home/user/router", true), "shop");
+  assertEq(projectRows(st)[0].repos.length, 4);
+  archiveProject(st, OPERATOR, "shop", true, 2);
+  assertEq(followed(st).join(" "), "acme/blog");
+}
+
+export function test_a_repository_is_one_projects_only() {
+  const st = many();
+  assert(refused(() => { patchProject(st, OPERATOR, "blog", { addRepos: [{ repo: "acme/router", follow: "on" }] }); }).includes("Shop's already"));
+  assert(refused(() => { patchProject(st, OPERATOR, "blog", { repo: "acme/docs" }); }).includes("Shop's already"));
+  assert(refused(() => { addProject(st, OPERATOR, "x", "X", "acme/x", [], "", 1, [{ repo: "acme/blog", follow: "on" }]); }).includes("Blog's already"));
+  assert(st.project("x") == null);
+  assert(refused(() => { addProject(st, OPERATOR, "y", "Y", "", [], "", 1, [{ repo: "acme/y", follow: "on" }]); }).includes("main one"));
+  assert(refused(() => { patchProject(st, OPERATOR, "shop", { addRepos: [{ repo: "new", follow: "loud" }] }); }).includes("on (its coordinator"));
+}
+
+export function test_adding_changing_and_dropping_repositories() {
+  const st = many();
+  patchProject(st, OPERATOR, "shop", { addRepos: [{ repo: "store", follow: "" }, { repo: "docs", follow: "on" }], dropRepos: ["old"] });
+  assertEq(reposOf(shop(st)).map((r) => `${r.repo}=${r.follow}`).join(" "), "acme/core=on acme/router=on acme/Docs=on acme/store=on");
+  // Saying nothing of them leaves them; adding one again keeps how it is followed.
+  patchProject(st, OPERATOR, "shop", { name: "Shop 2", addRepos: [{ repo: "router", follow: "quiet" }] });
+  patchProject(st, OPERATOR, "shop", { addRepos: [{ repo: "router", follow: "" }] });
+  assertEq(followOf(st, "acme/router"), "quiet");
+  assert(refused(() => { patchProject(st, OPERATOR, "shop", { dropRepos: ["core"] }); }).includes("main repository"));
+  assert(refused(() => { patchProject(st, OPERATOR, "shop", { dropRepos: ["nothing"] }); }).includes("no repository nothing"));
+  // Another main one: it isn't among the others as well.
+  patchProject(st, OPERATOR, "shop", { repo: "acme/router", repos: [{ repo: "acme/router", follow: "on" }, { repo: "acme/core", follow: "on" }] });
+  assertEq(reposOf(shop(st)).map((r) => r.repo).join(" "), "acme/router acme/core");
+}
+
+export function test_the_same_number_in_two_repositories() {
+  const st = many();
+  ledgerEvent(st, "pull_request", opened(7, "core seven"), HOUR, "", "acme/core");
+  ledgerEvent(st, "pull_request", opened(7, "router seven"), 2 * HOUR, "", "acme/router");
+  ledgerEvent(st, "pull_request", opened(8, "router eight"), 2 * HOUR, "", "acme/router");
+  ledgerEvent(st, "pull_request", opened(9, "docs nine"), 2 * HOUR, "", "acme/docs");
+  const p = shop(st);
+  assertEq(prRowsOf(st, false, ledgersOf(st, p)).map((r) => `${r.repo}#${r.number}`).join(" "), "acme/docs#9 acme/router#8 acme/core#7 acme/router#7");
+  assertEq(prRowsOf(st, false, ledgersOf(st, p, "router")).length, 2);
+  // Only those it reminds of, each with its name; one line.
+  const text = dueTextOf(st, 5 * HOUR, HOUR, ["acme/core", "acme/router"]);
+  assert(text.includes("review #7 (open 4h), router#7 (open 3h), router#8 (open 3h)"), text);
+  assertEq(text.split("\n").length, 1);
+  // Marks go where the number is.
+  assertEq(ledgerFor(st, p, 7, ""), "acme/core");
+  assertEq(ledgerFor(st, p, 7, "router"), "acme/router");
+  assertEq(ledgerFor(st, p, 7, "acme/router"), "acme/router");
+  assert(refused(() => { ledgerFor(st, p, 8, ""); }).includes("did you mean router#8?"));
+  assertEq(ledgerFor(st, p, 99, ""), "acme/core");
+  markPr(st, "me", 7, "mine", 5 * HOUR, "acme/router");
+  assertEq(prRowsOf(st, true, ledgersOf(st, p)).filter((r) => r.mark === "mine").map((r) => r.repo).join(), "acme/router");
+  // Dropping a repository drops its pull requests only.
+  patchProject(st, OPERATOR, "shop", { dropRepos: ["router"] });
+  assertEq(dropUnfollowed(st), 2);
+  assertEq((st.s.prs ?? []).length, 2);
+}
+
+export function test_the_hubs_own_repository_among_several() {
+  const st = new Store(emptyState());
+  st.hubRepo = "acme/router";
+  addProject(st, OPERATOR, "shop", "Shop", "acme/core", [], "", 1, [{ repo: "acme/router", follow: "quiet" }]);
+  assertEq(followed(st).join("|"), "|acme/core");
+  assertEq(followOf(st, ""), "quiet");
+  assertEq(toldLine(st, "MERGED #3: x", "") ?? "none", "none");
+  patchProject(st, OPERATOR, "shop", { addRepos: [{ repo: "router", follow: "off" }] });
+  assertEq(followed(st).join("|"), "acme/core");
+  patchProject(st, OPERATOR, "shop", { addRepos: [{ repo: "router", follow: "on" }] });
+  assertEq(toldLine(st, "MERGED #3: x", "") ?? "none", "MERGED router#3: x");
+  assertEq(ledgerFor(st, shop(st), 3, "router"), "");
+}
+
+export function test_lines_say_which_repository() {
+  assertEq(labelled("MERGED #12: fix (#11), see other#3", "router"), "MERGED router#12: fix (router#11), see other#3");
+  assertEq(labelled("MERGED #12: fix", ""), "MERGED #12: fix");
+  assertEq(labelled("CI failed on main", "router"), "router: CI failed on main");
+  const st = many();
+  assertEq(toldLine(st, "PUSH #1: a", "acme/core") ?? "none", "PUSH #1: a");
+  assertEq(toldLine(st, "PUSH #1: a", "acme/router") ?? "none", "PUSH router#1: a");
+  assertEq(toldLine(st, "PUSH #1: a", "acme/docs") ?? "none", "none");
+  assertEq(toldLine(st, "PUSH #1: a", "acme/blog") ?? "none", "PUSH #1: a");
+}
+
+export function test_two_repositories_of_one_name() {
+  const st = many();
+  patchProject(st, OPERATOR, "shop", { addRepos: [{ repo: "tools/router", follow: "on" }] });
+  assert(refused(() => { pickRepo(shop(st), "router"); }).includes("acme/router or tools/router"));
+  assertEq(toldLine(st, "PUSH #1: a", "tools/router") ?? "", "PUSH tools/router#1: a");
+}
+
+export function test_only_repositories_it_reminds_of_leave_loose_ends() {
+  const st = many();
+  runnerJoin(st, "pc", "pc", "linux", ["/work"], true, [], 0, ["work"], []);
+  const s = spawnSession(st, OPERATOR, "pc", null, "", "work", "", "", "", 1, "work", false, "coordinator", [], "", false, "", "shop");
+  st.join(s.agent, "pc", "linux", [], "", 1);
+  for (const r of ["acme/router", "acme/docs"]) {
+    ledgerEvent(st, "pull_request", opened(5, "five"), HOUR, "", r);
+    ledgerEvent(st, "issue_comment", `{"action":"created","issue":{"number":5,"pull_request":{}},"comment":{"user":{"login":"bob"},"body":"why?"}}`, HOUR, "", r);
+  }
+  const todos = todosFor(st, s.agent, 30 * HOUR).filter((t) => t.key.startsWith("prc:"));
+  assertEq(todos.length, 1);
+  assert(todos[0].text.startsWith("router#5:"), todos[0].text);
+}
+
+export function test_reading_a_reference() {
+  assertEq(prRef("router#12").repo, "router");
+  assertEq(prRef("router#12").n, 12);
+  assertEq(prRef("acme/router#12").repo, "acme/router");
+  assertEq(prRef("#12").repo, "");
+  assertEq(prRef("12").n, 12);
+  assertEq(prRef("router").n, 0);
+  assertEq(prRef("#1x").n, 0);
+}

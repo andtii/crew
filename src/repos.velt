@@ -1,0 +1,131 @@
+// The repositories of a project. Most have one (Project.repo); a project can have more
+// (Project.repos), each followed in its own way, all with the same coordinator, tasks and
+// memories. A repository belongs to one project only.
+//
+// Numbers repeat across repositories, so one that isn't the project's main repository is written
+// with its name: `#12` is the main one's, `router#12` another's, `owner/router#12` anyone's.
+
+import { Store, Project, ProjectRepo, CrewError, repoKey, repoName } from "./store";
+
+function own(x: string): string {
+  return x.split("").join("");
+}
+
+/// "on" (its coordinator is reminded), "quiet" (listed only) or "off".
+export function checkFollow(follow: string): string {
+  if (!["on", "quiet", "off"].includes(follow)) {
+    throw new CrewError(400, `--prs, and what follows a repository in --repos, is on (its coordinator is reminded), quiet (listed only) or off (got '${follow}')`);
+  }
+  return own(follow);
+}
+
+/// Every repository of a project, the main one first, as copies.
+export function reposOf(p: Project): ProjectRepo[] {
+  const out: ProjectRepo[] = [];
+  if (repoKey(p.repo) !== "") {
+    const f = p.follow ?? "";
+    out.push({ repo: own(p.repo), follow: f !== "" ? own(f) : "on" });
+  }
+  for (const r of p.repos ?? []) {
+    out.push({ repo: own(r.repo), follow: r.follow !== "" ? own(r.follow) : "on" });
+  }
+  return out;
+}
+
+/// The repository's own name: "router" of "owner/router".
+export function shortRepo(repo: string): string {
+  const k = repoKey(repo);
+  return k === "" ? "" : own(k.slice(k.indexOf("/") + 1));
+}
+
+/// A repository written without its owner has the main one's.
+export function withOwner(repo: string, main: string): string {
+  const r = repo.trim();
+  const m = repoName(main);
+  return r !== "" && !r.includes("/") && m !== "" ? `${m.slice(0, m.indexOf("/"))}/${r}` : own(r);
+}
+
+/// What stands before a number of this repository in the project's texts: "" for its main one,
+/// else its name, with the owner where the project has two of that name.
+export function repoLabel(p: Project | null, repo: string): string {
+  const k = repoKey(repo);
+  if (p == null || k === "" || k === repoKey(p.repo)) {
+    return "";
+  }
+  const name = shortRepo(k);
+  return reposOf(p).filter((r) => shortRepo(r.repo) === name).length > 1 ? own(k) : name;
+}
+
+/// The project's repository somebody means by "router" or "owner/router", as owner/name in lower case.
+export function pickRepo(p: Project, word: string): string {
+  const all = reposOf(p).map((r) => repoKey(r.repo));
+  const w = word.trim().toLowerCase();
+  const k = w.includes("/") ? repoKey(w) : "";
+  const hits = all.filter((x) => (k !== "" ? x === k : shortRepo(x) === w));
+  if (hits.length === 1) {
+    return own(hits[0]);
+  }
+  if (hits.length > 1) {
+    throw new CrewError(409, `${p.name} has more than one ${w}: write ${hits.join(" or ")}`);
+  }
+  throw new CrewError(404, `${p.name} has no repository ${word.trim()} (${all.length > 0 ? all.join(", ") : "it has none"})`);
+}
+
+/// A text about one repository, with `label` before each number in it: "MERGED #12" is
+/// "MERGED router#12". A text without a number starts with the name.
+export function labelled(text: string, label: string): string {
+  if (label === "") {
+    return own(text);
+  }
+  const digits = "0123456789";
+  const word = "abcdefghijklmnopqrstuvwxyz0123456789-_./&";
+  const parts = text.split("#");
+  let out = parts[0];
+  let any = false;
+  for (let i = 1; i < parts.length; i++) {
+    const before = out.length > 0 ? out.slice(out.length - 1).toLowerCase() : " ";
+    const number = parts[i].length > 0 && digits.includes(parts[i].slice(0, 1));
+    if (number && !word.includes(before)) {
+      out = `${out}${label}`;
+      any = true;
+    }
+    out = `${out}#${parts[i]}`;
+  }
+  return any ? out : `${label}: ${out}`;
+}
+
+/// The other repositories as they will be kept: checked, none twice, none the main one, none
+/// another project's.
+export function checkRepos(st: Store, list: ProjectRepo[], main: string, id: string): ProjectRepo[] {
+  const out: ProjectRepo[] = [];
+  for (const r of list) {
+    if (r.repo.trim() === "") {
+      continue;
+    }
+    const full = withOwner(r.repo, main);
+    const k = repoKey(full);
+    if (k === "") {
+      throw new CrewError(400, `a repository is owner/name or its URL (got '${r.repo}')`);
+    }
+    if (repoKey(main) === "") {
+      throw new CrewError(400, "a project with several repositories needs a main one first");
+    }
+    const other = st.projectForRepo(k);
+    if (other !== "" && other !== id) {
+      throw new CrewError(409, `${k} is ${st.projectName(other)}'s already`);
+    }
+    const follow = checkFollow(r.follow !== "" ? r.follow : "on");
+    if (k !== repoKey(main) && !out.some((x) => repoKey(x.repo) === k)) {
+      out.push({ repo: own(repoName(full)), follow });
+    }
+  }
+  return out;
+}
+
+// "router#12", "owner/router#12", "#12" or "12": which repository ("" = the main one) and number.
+export function prRef(x: string): { repo: string; n: i64 } {
+  const cut = x.lastIndexOf("#");
+  const digits = cut < 0 ? x : x.slice(cut + 1);
+  const number = digits !== "" && digits.split("").every((c) => "0123456789".includes(c));
+  return { repo: cut > 0 ? x.slice(0, cut) : "", n: number ? (parseInt(digits, 10) as i64) : 0 };
+}

@@ -23,7 +23,8 @@ export type Agent = {
 export type Project = {
   id: string; // velt
   name: string; // Velt
-  repo: string; // owner/name ("" = none)
+  repo: string; // owner/name ("" = none); its main one where it has several
+  repos?: ProjectRepo[]; // its other repositories (repos.velt)
   dirs: string[]; // its folders, on any machine: a session that joins from one belongs to it
   // What may cross to and from other projects' coordinators: "coordinators" | "ask" | "none".
   between: string;
@@ -44,6 +45,10 @@ export type Project = {
   archived?: i64; // since when; 0 = it isn't
   grants?: Grant[]; // sessions a person allowed beyond its share, not started yet
 };
+
+// One more repository of a project. follow: its pull requests, as Project.follow ("on" | "quiet" |
+// "off").
+export type ProjectRepo = { repo: string; follow: string };
 
 // Sessions a machine keeps for a project.
 export type Share = { runner: string; max: i64 };
@@ -634,7 +639,7 @@ export class Store {
   // The project a repository belongs to ("owner/name" or its URL).
   projectForRepo(repo: string): string {
     const r = repoKey(repo);
-    return r === "" ? "" : (this.projects().find((p) => repoKey(p.repo) === r)?.id ?? "").clone();
+    return r === "" ? "" : (this.projects().find((p) => hasRepo(p, r))?.id ?? "").clone();
   }
 
   // Where someone who joins from `dir` belongs: its folder's project, else its checkout's.
@@ -667,7 +672,7 @@ export class Store {
     }
     if (best === "" && cloud) {
       const parts = d.split("/");
-      const named = this.projects().filter((p) => p.repo !== "" && parts.includes(repoKey(p.repo).split("/")[1] ?? ""));
+      const named = this.projects().filter((p) => [p.repo, ...(p.repos ?? []).map((x) => x.repo)].some((x) => repoKey(x) !== "" && parts.includes(repoKey(x).split("/")[1] ?? "")));
       return named.length === 1 ? named[0].id.clone() : "";
     }
     return best;
@@ -1331,6 +1336,11 @@ export function fleetWide(e: Event): bool {
 // "velt-lang/velt" from a repository's name or URL, to compare them.
 export function repoKey(repo: string): string {
   return repoName(repo).toLowerCase();
+}
+
+// Whether a repository (as repoKey writes it) is one of the project's.
+export function hasRepo(p: Project, key: string): bool {
+  return key !== "" && (repoKey(p.repo) === key || (p.repos ?? []).some((x) => repoKey(x.repo) === key));
 }
 
 // The same as written (links keep its case). No regular expressions: those can throw, and this

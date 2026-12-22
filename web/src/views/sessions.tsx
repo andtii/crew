@@ -1,7 +1,7 @@
 // Sessions crew started: workers under the coordinator that started them, one open at a time.
 
 import { MODES, ended, modelLabel, sessionModel, cloudUrl, cloudAsSession, sessionEngine, profileEngine, ENGINE_LABEL, type Engine, type Agent, type Session, type Line, type HandoffRecord } from '../api';
-import { st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage, toBottom, type SessTab, modelChoices, effortChoices, openProjects, projectOf, moveWho, coordinatorOf, said, loadMessages } from '../store';
+import { reposOf, st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage, toBottom, type SessTab, modelChoices, effortChoices, openProjects, projectOf, moveWho, coordinatorOf, said, loadMessages } from '../store';
 import { about, ago, osLabel, money, liveness } from '../util';
 import { Icon, Header, ProjectField, Tile, Chip, Seg, To } from '../ui';
 import { tileOf, ownOf, joinedOf, isCloud, sessionTone, startMemories, memoryName, chars, short, NO_PROJECT, type Tile as TileInfo } from '../derive';
@@ -456,7 +456,8 @@ function SpawnOrEmpty(empty: boolean) {
             {sp.on === CLOUD ? (
                 <label class="field">
                     Repository
-                    <input placeholder={projectOf(ui.project) ? `Default: ${projectOf(ui.project)?.cloudRepo || projectOf(ui.project)?.repo || 'none set'}` : "Default: the project's"} model={() => sp.repo} />
+                    <input placeholder={projectOf(ui.project) ? `Default: ${projectOf(ui.project)?.cloudRepo || projectOf(ui.project)?.repo || 'none set'}` : "Default: the project's"} list="cloud-repos" model={() => sp.repo} />
+                    <datalist id="cloud-repos">{reposOf(ui.project || sp.project).map((r) => <option key={r.repo} value={`https://github.com/${r.repo}`} />)}</datalist>
                 </label>
             ) : (
                 <label class="field">

@@ -11,7 +11,8 @@
 // repeat across repositories, so an entry is found by both: `repo` is "" for the hub's own, whose
 // entries carry none (as before projects), else owner/name.
 
-import { Store, PrState, PrSync, repoKey } from "./store";
+import { Store, PrState, PrSync, Project, CrewError, repoKey } from "./store";
+import { reposOf, repoLabel, labelled, pickRepo } from "./repos";
 import { countPr } from "./stats";
 
 // How a repository is written in the ledger: "" for the hub's own, else owner/name in lowercase.
@@ -26,14 +27,19 @@ export function followed(st: Store): string[] {
   const out: string[] = [];
   if (st.hubRepo !== "") {
     const p = st.project(st.projectForRepo(st.hubRepo));
-    if (p == null || ((p.follow ?? "") !== "off" && (p.archived ?? 0) === 0)) {
+    if (p == null || (followOf(st, "") !== "off" && (p.archived ?? 0) === 0)) {
       out.push("");
     }
   }
   for (const p of st.projects()) {
-    const k = ledgerRepo(st, p.repo);
-    if (repoKey(p.repo) !== "" && k !== "" && (p.follow ?? "") !== "off" && (p.archived ?? 0) === 0) {
-      out.push(k);
+    if ((p.archived ?? 0) > 0) {
+      continue;
+    }
+    for (const r of reposOf(p)) {
+      const k = ledgerRepo(st, r.repo);
+      if (k !== "" && r.follow !== "off") {
+        out.push(k);
+      }
     }
   }
   return out;
@@ -42,6 +48,46 @@ export function followed(st: Store): string[] {
 // The project a ledger repository belongs to ("" = none).
 export function ledgerProject(st: Store, repo: string): string {
   return st.projectForRepo(repo !== "" ? repo : st.hubRepo);
+}
+
+// How a ledger repository is followed: "on" | "quiet" | "off".
+export function followOf(st: Store, led: string): string {
+  const k = repoKey(led !== "" ? led : st.hubRepo);
+  const p = st.project(ledgerProject(st, led));
+  return p == null ? "on" : (reposOf(p).find((r) => repoKey(r.repo) === k)?.follow ?? "on");
+}
+
+// One of a project's repositories besides its main one.
+export function isExtra(st: Store, led: string): bool {
+  return ledgerLabel(st, led) !== "";
+}
+
+// What stands before its numbers in the texts its project reads ("" = nothing).
+export function ledgerLabel(st: Store, led: string): string {
+  return repoLabel(st.project(ledgerProject(st, led)), led !== "" ? led : st.hubRepo);
+}
+
+// The ledger's repositories a project has and follows; `only` picks one ("router", "owner/router").
+export function ledgersOf(st: Store, p: Project, only: string = ""): string[] {
+  const all = only !== "" ? [pickRepo(p, only)] : reposOf(p).map((r) => r.repo);
+  const on = followed(st);
+  return all.map((r) => ledgerRepo(st, r)).filter((x) => on.includes(x));
+}
+
+// The repository a number means: the one named, else the main one, unless only another one has an
+// open pull request with it: a mark there would be on the wrong one.
+export function ledgerFor(st: Store, p: Project, n: i64, named: string): string {
+  if (named !== "") {
+    return ledgerRepo(st, pickRepo(p, named));
+  }
+  const main = p.repo !== "" ? ledgerRepo(st, p.repo) : "";
+  if (find(st, n, main) == null) {
+    const others = ledgersOf(st, p).filter((x) => x !== main && find(st, n, x) != null);
+    if (others.length > 0) {
+      throw new CrewError(409, `#${n} isn't open in ${p.repo}: did you mean ${others.map((x) => `${ledgerLabel(st, x)}#${n}`).join(" or ")}?`);
+    }
+  }
+  return main;
 }
 
 // How reading a repository goes: the hub's own is kept where it was before there were several.
@@ -205,6 +251,17 @@ export function prRows(st: Store, dueOnly: bool, repo: string | null = null): Pr
     return rows.filter((r) => r.due).toSorted((a, b) => (a.since - b.since) as f64);
   }
   return rows.toSorted((a, b) => (b.number - a.number) as f64);
+}
+
+// Those of several repositories, in the same order.
+export function prRowsOf(st: Store, dueOnly: bool, leds: string[]): PrRow[] {
+  const rows: PrRow[] = [];
+  for (const x of leds) {
+    for (const r of prRows(st, dueOnly, x)) {
+      rows.push(r);
+    }
+  }
+  return dueOnly ? rows.toSorted((a, b) => (a.since - b.since) as f64) : rows.toSorted((a, b) => (b.number - a.number) as f64);
 }
 
 function find(st: Store, n: i64, repo: string): PrState | null {
@@ -402,6 +459,15 @@ export function ledgerEvent(st: Store, event: string, body: string, now: i64, se
   return null;
 }
 
+// A line about a repository as its project reads it, or null when nobody asked to hear about it:
+// one of its other repositories that is only listed, or not followed.
+export function toldLine(st: Store, text: string | null, led: string): string | null {
+  if (text == null || (isExtra(st, led) && followOf(st, led) !== "on")) {
+    return null;
+  }
+  return labelled(text, ledgerLabel(st, led));
+}
+
 // ---- marks ----
 
 export function markPr(st: Store, who: string, n: i64, text: string, now: i64, repo: string = ""): PrState {
@@ -573,7 +639,16 @@ export function ago(t: i64, now: i64): string {
 // The DUE line for the maintainers: what has needed action for at least `dueMs`, grouped, oldest
 // first; marked items are left out (someone is on them). "" when nothing is due.
 export function dueText(st: Store, now: i64, dueMs: i64, repo: string | null = null): string {
-  const due = prRows(st, true, repo).filter((r) => r.mark === "" && now - r.since >= dueMs);
+  return dueLine(st, prRows(st, true, repo), now, dueMs);
+}
+
+// The same for several repositories together: one line for their coordinator.
+export function dueTextOf(st: Store, now: i64, dueMs: i64, leds: string[]): string {
+  return dueLine(st, prRowsOf(st, true, leds), now, dueMs);
+}
+
+function dueLine(st: Store, rows: PrRow[], now: i64, dueMs: i64): string {
+  const due = rows.filter((r) => r.mark === "" && now - r.since >= dueMs);
   if (due.length === 0) {
     return "";
   }
@@ -590,7 +665,7 @@ export function dueText(st: Store, now: i64, dueMs: i64, repo: string | null = n
     if (these.length === 0) {
       continue;
     }
-    groups.push(`${k[1]} ${these.map((r) => `#${r.number} (${k[2].replace("%s", ago(r.since, now))})`).join(", ")}`);
+    groups.push(`${k[1]} ${these.map((r) => `${ledgerLabel(st, ledgerRepo(st, r.repo))}#${r.number} (${k[2].replace("%s", ago(r.since, now))})`).join(", ")}`);
   }
   return `DUE ${groups.join("; ")}  (crew prs --due; crew pr mark <n> "<who/what>" when someone is on it)`;
 }

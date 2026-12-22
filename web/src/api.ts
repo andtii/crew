@@ -27,6 +27,7 @@ export type Agent = {
 // A project (src/projects.velt): its own sessions, tasks, messages, memories and coordinator.
 export type ProjectRow = {
     id: string; name: string; repo: string; dirs: string[]; between: 'coordinators' | 'ask' | 'none';
+    repos?: ProjectRepo[]; // every repository it has, the main one (`repo`) first; missing: an older hub, only that one
     coordinator: string; setup: CoordinatorSetup | null;
     sessions: number; working: number; members: number; tasks: number; memories: number;
     color: string;
@@ -37,12 +38,14 @@ export type ProjectRow = {
     cloudRepo: string; // what its cloud sessions work on ('' = its repository)
     archived: number;
 };
+export type Follow = 'on' | 'quiet' | 'off';
+export type ProjectRepo = { repo: string; follow: Follow };
 export type Share = { runner: string; max: number };
 export type Projects = { row: ProjectRow; todos: Todo[] }[];
 
 // What the settings page saves; what is missing stays as it is.
 export type ProjectPatch = {
-    name?: string; repo?: string; dirs?: string[]; between?: string; color?: string; follow?: string; shares?: Share[];
+    name?: string; repo?: string; repos?: ProjectRepo[]; dirs?: string[]; between?: string; color?: string; follow?: string; shares?: Share[];
     profiles?: string[]; model?: string; mode?: string; cloudRepo?: string; setup?: CoordinatorSetup;
 };
 

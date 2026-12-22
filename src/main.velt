@@ -15,7 +15,7 @@ import { ProfileRow, Handoff, kTokens } from "./fleet";
 import { PrRow } from "./prs";
 import { mkdirSync, realpathSync, readDirSync, statSync } from "velt/fs";
 import { exec } from "velt/process/child";
-import { CloudStart, Session, Runner, Alert, HandoffRecord, LoginRecord, Memory, Question, Share, Preview } from "./store";
+import { CloudStart, Session, Runner, Alert, HandoffRecord, LoginRecord, Memory, Question, Share, ProjectRepo, Preview } from "./store";
 import { ProjectRow, Moved, ProjectPatch } from "./projects";
 import { SetupPlan, SetupDone } from "./setup";
 import { optionOf, durationMs } from "./questions";
@@ -25,6 +25,7 @@ import { sessionStart, sessionEnd, sessionStop, codexRelay } from "./session";
 import { codexModel, codexEffortsText } from "./codex";
 import { trustCodexHooks } from "./codexsetup";
 import { Agent, Task, Event, seen } from "./store";
+import { prRef } from "./repos";
 import { eventLine } from "./events";
 import {
   UsageError, ClosedError, onlyOptions, call, hubUrl, profileName, whoAmI, tagsSetting, derivedName, defaultName, rememberName, forgetName, readSeq, writeSeq, home, writeWatch, readWatch, forgetWatch, clock,
@@ -248,11 +249,13 @@ The coordinator and memory:
   crew memories                   the memories there are
 
 The PR ledger (the hub remembers each open PR's verdict and pushes; needs crew hub --repo):
-  crew prs [--due] [--sync]       one line per open PR: REVIEW DUE, RE-REVIEW DUE (pushed after
+  crew prs [--due] [--sync] [--repo r]
+                                     one line per open PR: REVIEW DUE, RE-REVIEW DUE (pushed after
                                   CHANGES NEEDED), WAITING AUTHOR, APPROVED, NOT LANDED, APPROVED,
                                   STALE, DRAFT; with how long and its mark. --due: what needs action,
                                   oldest first. --sync: read the open PRs from GitHub now
   crew pr mark <n> "<text>"       say who/what has it ("train-1124-0954", "held: waits on #3630"):
+                                  one of the project's other repositories: crew pr mark router#12
   crew pr unmark <n>              marked PRs leave the DUE reminders maintainers get every 2 h
   Sessions on a profile at 95% are asked to wind down by themselves (CREW_AUTO_HANDOFF=0 on the
   hub: only told).
@@ -272,6 +275,10 @@ subscriptions are shared; a hub with none works as one):
                                   [--cloud-repo url|none] [--archive on|off]
   crew project setup [--yes]      how crew would sort what is here into projects (--yes does it; the
                                   dashboard's Setup lets you change it first)
+                                  [--repos b,c=quiet] [--drop-repos b] its other repositories (owner/name, or
+                                  the name alone with the main one's owner), each followed on, quiet
+                                  or off; --repos changes one it has as well. Their numbers are written
+                                  with the name: router#12
   crew project move <session|agent|c<n>> <id>   with the sessions it started and their tasks
   crew project use <id>           this session, when it is in none yet
   crew project remove <id>        an empty one
@@ -354,6 +361,8 @@ function parser(): ArgParser {
     .option("archive", {})
     .option("from", {})
     .flag("yes", {})
+    .option("repos", {})
+    .option("drop-repos", {})
     .option("dirs", {})
     .option("drop-dirs", {})
     .option("between", {})
@@ -440,7 +449,8 @@ function showTask(t: Task): void {
   }
 }
 
-type PrList = { prs: PrRow[]; syncedAt: i64; note: string; repo: string };
+type RepoLabel = { repo: string; label: string };
+type PrList = { prs: PrRow[]; syncedAt: i64; note: string; repo: string; labels?: RepoLabel[] };
 type TodoAck = { open: bool };
 type Removed = { removed: string[] };
 
@@ -805,11 +815,16 @@ function viewer(asFlag: string | null): string {
   }
 }
 
+function moreRepos(p: ProjectRow): string {
+  const more = (p.repos ?? []).slice(1).map((r) => `${r.repo}${r.follow !== "on" ? ` (${r.follow})` : ""}`);
+  return more.length > 0 ? ` + ${more.join(", ")}` : "";
+}
+
 function projectLine(p: ProjectRow): string {
   const lead = p.coordinator !== "" ? `coordinator ${p.coordinator}` : "no coordinator";
   const rule = p.between === "ask" ? "; messages to other projects wait for you" : p.between === "none" ? "; no messages between projects" : "";
   const extra = `${p.shares.length > 0 ? `; keeps ${p.shares.map((s) => `${s.max} on ${s.runner}`).join(", ")}` : ""}${p.profiles.length > 0 ? `; runs on ${p.profiles.join(", ")}` : ""}${p.archived > 0 ? "; archived" : ""}`;
-  return `${p.id}  ${p.name}${p.repo !== "" ? `  ${p.repo}` : ""}  ${p.sessions} session(s), ${p.working} working; ${p.members} member(s), ${p.tasks} task(s), ${p.memories} memories; ${lead}${rule}${extra}${p.dirs.length > 0 ? `  ${p.dirs.join(", ")}` : ""}`;
+  return `${p.id}  ${p.name}${p.repo !== "" ? `  ${p.repo}` : ""}${moreRepos(p)}  ${p.sessions} session(s), ${p.working} working; ${p.members} member(s), ${p.tasks} task(s), ${p.memories} memories; ${lead}${rule}${extra}${p.dirs.length > 0 ? `  ${p.dirs.join(", ")}` : ""}`;
 }
 
 function movedText(m: Moved, name: string): string {
@@ -821,6 +836,14 @@ function movedText(m: Moved, name: string): string {
     out.push(`left where they were (another folder, or another project's coordinator): ${m.left.join(", ")} (crew project move <name> <project>; one in no project gets no messages)`);
   }
   return out.join("\n");
+}
+
+// "router,docs=quiet" as repositories; without a word they are followed as `follow` says.
+function reposArg(v: string | null, follow: string): ProjectRepo[] {
+  return tagList(v).map((x) => {
+    const cut = x.indexOf("=");
+    return cut < 0 ? { repo: x, follow } : { repo: x.slice(0, cut), follow: x.slice(cut + 1) };
+  });
 }
 
 function noneOr(v: string): string {
@@ -863,10 +886,10 @@ async function projectCommand(a: ParsedArgs): Promise<void> {
     }
     case "add": {
       if (arg === "") {
-        throw new UsageError("crew project add <id> [--name N] [--repo owner/name] [--dirs a,b] [--between coordinators|ask|none] [--from <project>]");
+        throw new UsageError("crew project add <id> [--name N] [--repo owner/name] [--repos b,c=quiet] [--dirs a,b] [--between coordinators|ask|none] [--from <project>]");
       }
       const m = JSON.parse<Moved>(await call({
-        op: "project-add", as: whoAmI(asFlag), title: arg, text: a.get("name") ?? "", repo: a.get("repo") ?? "", dirs: tagList(a.get("dirs")), between: a.get("between") ?? "", from: a.get("from") ?? "",
+        op: "project-add", as: whoAmI(asFlag), title: arg, text: a.get("name") ?? "", repo: a.get("repo") ?? "", dirs: tagList(a.get("dirs")), between: a.get("between") ?? "", from: a.get("from") ?? "", repos: reposArg(a.get("repos"), "on"),
       }));
       console.log(`project ${m.project} added`);
       console.log(movedText(m, m.project));
@@ -874,9 +897,9 @@ async function projectCommand(a: ParsedArgs): Promise<void> {
     }
     case "set": {
       if (arg === "") {
-        throw new UsageError("crew project set <id> [--name N] [--repo r] [--dirs a,b] [--drop-dirs a] [--between coordinators|ask|none]");
+        throw new UsageError("crew project set <id> [--name N] [--repo r] [--repos b,c=quiet] [--drop-repos b] [--dirs a,b] [--drop-dirs a] [--between coordinators|ask|none]");
       }
-      const patch: ProjectPatch = { name: a.get("name") ?? "", addDirs: tagList(a.get("dirs")), dropDirs: tagList(a.get("drop-dirs")), follow: a.get("prs") ?? "" };
+      const patch: ProjectPatch = { name: a.get("name") ?? "", addDirs: tagList(a.get("dirs")), dropDirs: tagList(a.get("drop-dirs")), follow: a.get("prs") ?? "", addRepos: reposArg(a.get("repos"), ""), dropRepos: tagList(a.get("drop-repos")) };
       if (a.get("repo") != null) patch.repo = a.get("repo") ?? "";
       if (a.get("between") != null) patch.between = a.get("between") ?? "";
       if (a.get("shares") != null) patch.shares = sharesOf(a.get("shares") ?? "");
@@ -1475,41 +1498,46 @@ async function run(argv: string[]): Promise<void> {
       return;
     }
     case "prs": {
+      const only = a.get("repo") ?? "";
       if (a.flag("sync")) {
-        await call({ op: "prs-sync", as: asFlag ?? "", viewer: viewer(asFlag), project: a.get("in") ?? "" });
+        await call({ op: "prs-sync", as: asFlag ?? "", viewer: viewer(asFlag), project: a.get("in") ?? "", repo: only });
         console.log("asked the hub to read the open PRs from GitHub (a few seconds)...");
         const before = Date.now() as i64;
         for (let i = 0; i < 30; i++) {
           await delay(1000);
-          const r = JSON.parse<PrList>(await call({ op: "prs", as: asFlag ?? "", viewer: viewer(asFlag), project: a.get("in") ?? "" }));
+          const r = JSON.parse<PrList>(await call({ op: "prs", as: asFlag ?? "", viewer: viewer(asFlag), project: a.get("in") ?? "", repo: only }));
           if (r.syncedAt >= before || (r.note !== "" && i > 3)) {
             break;
           }
         }
       }
-      const r = JSON.parse<PrList>(await call({ op: "prs", as: asFlag ?? "", due: a.flag("due"), viewer: viewer(asFlag), project: a.get("in") ?? "" }));
+      const r = JSON.parse<PrList>(await call({ op: "prs", as: asFlag ?? "", due: a.flag("due"), viewer: viewer(asFlag), project: a.get("in") ?? "", repo: only }));
       const now = Date.now() as i64;
       const synced = r.syncedAt > 0 ? `read from GitHub ${ago(r.syncedAt)}` : "not read from GitHub yet";
-      console.log(`${r.repo !== "" ? r.repo : "(no repository: crew hub --repo owner/name)"}: ${r.prs.length} ${a.flag("due") ? "due" : "open"}; ${synced}${r.note !== "" ? ` (${r.note})` : ""}`);
+      const labels = r.labels ?? [];
+      const many = labels.length > 1 ? `${labels.length} repositories` : labels.length === 1 ? labels[0].repo : r.repo;
+      console.log(`${many !== "" ? many : "(no repository: crew hub --repo owner/name)"}: ${r.prs.length} ${a.flag("due") ? "due" : "open"}; ${synced}${r.note !== "" ? ` (${r.note})` : ""}`);
       for (const p of r.prs) {
         const age = prAge(now - p.since);
         const verdict = p.verdict !== "" ? `  ${p.verdict}${p.verdictBy !== "" ? ` by ${p.verdictBy}` : ""} ${prAge(now - p.verdictAt)} ago` : "";
-        console.log(`#${p.number}  ${p.status}  ${age}${verdict}${p.mark !== "" ? `  [${p.mark}]` : ""}  ${p.title}${p.author !== "" ? ` (${p.author})` : ""}`);
+        const label = labels.find((x) => x.repo.toLowerCase() === p.repo.toLowerCase())?.label ?? "";
+        console.log(`${label}#${p.number}  ${p.status}  ${age}${verdict}${p.mark !== "" ? `  [${p.mark}]` : ""}  ${p.title}${p.author !== "" ? ` (${p.author})` : ""}`);
       }
       return;
     }
     case "pr": {
       const sub = a.positionals.length > 1 ? a.positionals[1] : "";
-      const n = a.positionals.length > 2 ? parseInt(a.positionals[2].replace(/^#/, ""), 10) : NaN;
-      if ((sub !== "mark" && sub !== "unmark") || isNaN(n)) {
-        throw new UsageError(`crew pr mark <n> "<text>" | crew pr unmark <n>`);
+      const ref = prRef(a.positionals.length > 2 ? a.positionals[2] : "");
+      const n = `${ref.repo}#${ref.n}`;
+      if ((sub !== "mark" && sub !== "unmark") || ref.n <= 0) {
+        throw new UsageError(`crew pr mark <n> "<text>" | crew pr unmark <n>  (another of the project's repositories: router#12)`);
       }
       const text = sub === "mark" ? a.positionals.slice(3).join(" ") : "";
       if (sub === "mark" && text.trim() === "") {
         throw new UsageError(`crew pr mark ${n} "<who/what has it>"`);
       }
-      await call({ op: "pr-mark", as: whoAmI(asFlag), id: n as i64, text, project: a.get("in") ?? "" });
-      console.log(sub === "mark" ? `#${n} marked: ${text}` : `#${n} unmarked`);
+      await call({ op: "pr-mark", as: whoAmI(asFlag), id: ref.n, repo: ref.repo, text, project: a.get("in") ?? "" });
+      console.log(sub === "mark" ? `${n} marked: ${text}` : `${n} unmarked`);
       return;
     }
     case "handoffs": {

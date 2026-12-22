@@ -1,6 +1,6 @@
 // Small pieces every view uses.
 
-import { st, ui, ghByRef, ghUrl, now, go, hashFor, openProjects, type View } from './store';
+import { st, ui, ghByRef, ghUrl, type GhRef, now, go, hashFor, openProjects, type View } from './store';
 import { heat, ago } from './util';
 import type { Tile as TileInfo, Tone } from './derive';
 
@@ -67,13 +67,14 @@ export const To = (props: { view: View; arg?: string; project?: string; class?: 
 );
 
 // A "#n" with the latest GitHub line about it (PUSH, MERGED, QUEUE FAIL…).
-export const Ref = (n: number) => {
-    const g = ghByRef.value.get(n);
-    const label = g ? g.text.split('#')[0].trim() : '';
-    const url = ghUrl(n);
+export const Ref = (r: GhRef) => {
+    const g = ghByRef.value.get(r.key);
+    // "MERGED router#12: …": what happened, without the name.
+    const label = g ? g.text.split('#')[0].replace(/[\w./-]*$/, '').trim() : '';
+    const url = ghUrl(r);
     return (
-        <a key={n} class={`ref ${g ? 'ref-gh' : ''}`} href={url || undefined} target="_blank" rel="noreferrer" title={g?.text ?? ''}>
-            #{n}
+        <a key={r.key} class={`ref ${g ? 'ref-gh' : ''}`} href={url || undefined} target="_blank" rel="noreferrer" title={g?.text ?? ''}>
+            {r.label}
             {label && <span class="ref-state">{label}</span>}
         </a>
     );

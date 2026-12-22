@@ -257,7 +257,7 @@ function ProjectCard(id: string) {
                     {Tile(t, 32)}
                     <span class="grow">
                         <span class="proj-name">{p.name}</span>
-                        <span class="mono xs dim block ellipsis">{p.repo || 'no repository'}</span>
+                        <span class="mono xs dim block ellipsis">{p.repo || 'no repository'}{(p.repos?.length ?? 0) > 1 && <span class="dim"> +{(p.repos?.length ?? 1) - 1} more</span>}</span>
                     </span>
                     <span class="sm accent">Open</span>
                 </>,
