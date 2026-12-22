@@ -254,6 +254,7 @@ export type Session = {
   steps?: i64; // tool calls so far, all turns: moves while a turn runs (turns and cost change when it ends)
   context?: i64; // tokens in its context now (the last prompt it sent, cache included)
   runModel?: string; // the model Claude Code says it runs (model is what was asked, "" = its default)
+  namedModels?: string[]; // full ids it was switched away from: a turn still running on one says nothing about the newest
   wantModel?: string; // the model asked for, while crew runs another because its week is used up
   effort?: string; // its reasoning effort (low | medium | high | xhigh | max; "" = the crew's default, else Claude Code's)
   tokensOut?: i64; // output tokens, all turns

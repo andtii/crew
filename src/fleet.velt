@@ -3,7 +3,7 @@
 // and synchronous like the rest of the Store, so tests drive it directly.
 
 import { countCost, countTurn, countStarted, countHandoff } from "./stats";
-import { modelFor, modelOutUntil, familyOf, scopedFamily, modelLabel, plainModel, windowName, withSeen, newestId } from "./models";
+import { modelFor, modelOutUntil, familyOf, scopedFamily, modelLabel, plainModel, windowName, withSeen, newestId, plainId } from "./models";
 import { cloudBrief, sessionUrl } from "./cloudstart";
 import { ImageIn, checkImages, validEffort, effortsText } from "./claude";
 import { validCodexEffort, codexEffortsText, codexModel, effortsOf } from "./codex";
@@ -1509,7 +1509,10 @@ export function report(st: Store, runnerName: string, id: string, lines: LineIn[
   }
   if (runModel !== "") {
     s.runModel = ownCopy(runModel);
-    st.s.seenModels = withSeen(st.s.seenModels ?? [], s.model, runModel).map((x) => ownCopy(x));
+    // The turn that was running when somebody switched it from a full id still reports that one.
+    if (!(s.namedModels ?? []).includes(plainId(runModel))) {
+      st.s.seenModels = withSeen(st.s.seenModels ?? [], s.model, runModel).map((x) => ownCopy(x));
+    }
   }
   s.tokensOut = (s.tokensOut ?? 0) + outTokens;
   s.tokensSpent = (s.tokensSpent ?? 0) + spentTokens;
@@ -1999,6 +2002,12 @@ export function setSessionModel(st: Store, who: string, id: string, model: strin
 }
 
 function switchModel(st: Store, s: Session, model: string, why: string, now: i64): void {
+  const left = plainId(s.model);
+  if (left !== "" && !(s.namedModels ?? []).includes(left)) {
+    const named = s.namedModels ?? [];
+    named.push(ownCopy(left));
+    s.namedModels = named;
+  }
   s.model = ownCopy(model);
   addLine(s, now, "system", `model: ${model !== "" ? modelLabel(model) : "the subscription's default"} (${why})`);
   s.updated = now;
