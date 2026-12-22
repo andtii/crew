@@ -75,7 +75,7 @@ function taskOf(st: Store, id: string): Task | null {
 
 // Records what `id` (a session, or a cloud start) was started for. Nobody is told: its starter
 // knows, and hears from the session itself.
-export function trackWork(st: Store, id: string, agent: string, by: string, title: string, brief: string, model: string, project: string, now: i64): void {
+export function trackWork(st: Store, id: string, agent: string, by: string, title: string, brief: string, model: string, project: string, now: i64, repo: string = ""): void {
   const t: Task = {
     id: st.s.nextTask, title: workTitle(title), body: clip(brief, BRIEF_MAX, `[cut: crew log ${id} has all of it]`), from: own(by), to: null, os: null, tags: [],
     status: "claimed", claimedBy: own(agent), result: null, notes: [], created: now, updated: now, auto: true, session: own(id),
@@ -85,6 +85,9 @@ export function trackWork(st: Store, id: string, agent: string, by: string, titl
   }
   if (project !== "") {
     t.project = own(project);
+  }
+  if (repo !== "") {
+    t.repo = own(repo);
   }
   st.s.nextTask++;
   st.s.tasks.push(t);
@@ -126,12 +129,26 @@ function doingOf(st: Store, t: Task, phase: string): string {
 }
 
 // A task as the lists show it, with how it goes.
+// Said when it was posted, else where its session was started, else the checkout who has it works in.
+// Nothing where the project has only one.
+function repoOfTask(st: Store, t: Task): string {
+  if ((st.project(t.project ?? "")?.repos ?? []).length === 0) {
+    return "";
+  }
+  if ((t.repo ?? "") !== "") {
+    return own(t.repo ?? "");
+  }
+  const s = (t.session ?? "") !== "" ? sessionOf(st, t.session ?? "") : null;
+  const at = s != null ? (s.repo ?? "") : "";
+  return own(at !== "" ? at : t.claimedBy != null && t.status === "claimed" ? (st.agent(t.claimedBy)?.repo ?? "") : "");
+}
+
 export function taskRow(st: Store, t: Task): Task {
   const phase = phaseOf(st, t);
   return {
     id: t.id, title: t.title, body: t.body, from: t.from, to: t.to, os: t.os, tags: t.tags, status: t.status, claimedBy: t.claimedBy,
     result: t.result, notes: t.notes, created: t.created, updated: t.updated, seenBy: t.seenBy ?? [], model: t.model ?? "", project: t.project ?? "",
-    auto: t.auto ?? false, session: t.session ?? "", phase, doing: doingOf(st, t, phase),
+    auto: t.auto ?? false, session: t.session ?? "", repo: repoOfTask(st, t), phase, doing: doingOf(st, t, phase),
   };
 }
 

@@ -85,6 +85,9 @@ export function Places(repos: string[]) {
                                 <input class="full mono" value={said(m.name, r)} placeholder={x?.dir || (m.looked ? 'Not found on this machine' : '')} onInput={(e: Event) => say(m.name, r, (e.target as HTMLInputElement).value)} />
                             </label>
                             {x?.note && <span class="sm warn">{x.note}</span>}
+                            {m.looked && m.trees && isUp(m) && !x?.dir && x?.note !== 'being cloned' && !said(m.name, r) && (
+                                <button class="btn sm" type="button" title={`Clones ${r} into the project’s folder on ${m.name}`} onClick={() => confirm(`Clone ${r} on ${m.name}?`) && act('repo-clone', { repo: r, on: m.name, project: set.id }).then(() => refresh())}>Clone</button>
+                            )}
                             {(x?.others.length ?? 0) > 0 && !said(m.name, r) && <span class="xs dim place-also">Also in {x?.others.join(', ')}</span>}
                         </div>
                     );
@@ -98,6 +101,34 @@ export function Places(repos: string[]) {
             {st.runners.length === 0 && <div class="empty-row plain-empty">No machine yet.</div>}
             {st.runners.map(Machine)}
             <div class="line"><span class="sm muted">Each machine finds them by their remote’s address, whatever the folders are called. Write a folder only where it picked the wrong one: a full path, ~/…, or one inside the runner’s own folder.</span></div>
+        </div>,
+    );
+}
+
+/** Where crew puts what it clones and the worktrees it makes for sessions. */
+export function Arranged(id: string) {
+    const usual = { folder: `found by itself, else ${id}`, main: '{repo}/main', tree: '{repo}/branches/{name}', branch: 'crew/{name}' };
+    const field = (k: keyof typeof usual, label: string) => (
+        <label class="field">
+            {label}
+            <input class="mono" placeholder={usual[k]} value={set.layout[k]} onInput={(e: Event) => (set.layout = { ...set.layout, [k]: (e.target as HTMLInputElement).value })} />
+        </label>
+    );
+    const show = (x: string) => x.replaceAll('{owner}', 'owner').replaceAll('{repo}', 'router').replaceAll('{name}', 's12-fix-links');
+    return Card(
+        { title: 'New clones and worktrees', id: 'set-layout' },
+        <div>
+            <div class="set-grid">
+                {field('folder', 'Project folder')}
+                {field('main', 'Clones')}
+                {field('tree', 'Worktrees')}
+                {field('branch', 'Branches')}
+            </div>
+            <div class="line">
+                <span class="sm muted">
+                    A session started in a repository gets a worktree of its own, like <span class="mono">{show(set.layout.tree || usual.tree)}</span> on branch <span class="mono">{show(set.layout.branch || usual.branch)}</span>. Paths are relative to the project’s folder on each machine, with / on every system. What is there already stays where it is.
+                </span>
+            </div>
         </div>,
     );
 }

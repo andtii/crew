@@ -22,7 +22,9 @@ import { seen, Event } from "./store";
 import { readSeq, writeSeq } from "./client";
 import { checkoutRepo } from "./cloud";
 import { VERSION } from "./version";
-import { findCheckouts } from "./checkouts";
+import { findCheckouts, nativePath, placeOf } from "./checkouts";
+import { prepareWork, mainCheckout, treeText } from "./worktrees";
+import { RepoWork, TreeInfo } from "./store";
 import { RepoWants } from "./repos";
 import { remember, forget, endLeftovers } from "./leftovers";
 import { exit } from "velt/process";
@@ -211,9 +213,13 @@ function clip(s: string, max: i64): string {
 
 // Reports to the hub, trying again a few times while it is away; a report it never takes is
 // dropped (the session goes on).
-async function report(me: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, profile: string = "", limitUntil: i64 = -1, usage: UsageWindow[] = [], tokens: TokensIn = { context: -1.0, output: 0.0, spent: 0.0 }): Promise<void> {
+async function report(me: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, profile: string = "", limitUntil: i64 = -1, usage: UsageWindow[] = [], tokens: TokensIn = { context: -1.0, output: 0.0, spent: 0.0 }, tree: TreeInfo | null = null): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
+      if (tree != null) {
+        await call({ op: "session-out", as: me, session: id, lines, status, exit, dir, tree });
+        return;
+      }
       await call({ op: "session-out", as: me, session: id, lines, status, claudeId, cost, exit, dir, profile, limitUntil, usage, context: tokens.context, outTokens: tokens.output, spentTokens: tokens.spent, runModel: tokens.model ?? "" });
       return;
     } catch (e) {
@@ -382,6 +388,119 @@ export const MSYS_NOTE = "Your shell is Git Bash with MSYS_NO_PATHCONV=1 and MSY
 
 function intro(c: Command, runnerName: string): string {
   return `[crew] crew started you on ${runnerName} for ${c.by}. Your crew name is ${c.agent}: every crew command in your shell acts as you. ${c.by} reads your replies, so end each turn with a short report of what you did and found (with PR and issue numbers). \`crew help\` lists how to delegate to and message other sessions.\n\nWhen you need a person to decide something, don't ask in your reply and stop: run \`crew ask "<question>" "<option>: <why>" "<option>: <why>" ... --recommend <n>\` (add \`--decide-after 8h\` when your recommendation may be taken if nobody answers). It goes first to the session that started you, which answers or passes it to a person on the dashboard, maybe hours later; carry on with work that doesn't depend on it, and the answer arrives on your watch as ANSWER q<n>. REMIND lines on your watch list your loose ends (crew todo shows them; crew todo done <key> "<why>" for one you handled otherwise); check crew todo after a long task. On GitHub, end every comment and review you post with <!-- crew --> on its own line: that is how crew tells your replies from people's. A QUESTION on your watch from a session you started is yours to decide first: answer what you can (\`crew answer <id> <n|text>\`), and pass on what needs the person, with what you know (\`crew escalate <id> "<note>"\`).\n\nWhen you start a web server the person should look at, run \`crew preview <port>\`: they are often away from this machine, and it lets them open it from the dashboard. Give them the address it prints; keep the server running (in the background) while they look.\n\n`;
+}
+
+// Sessions whose folder is being made (a clone can take minutes): they count as held, and one that
+// is taken off the list meanwhile (stopped) doesn't start.
+type Making = shared<Mutex<string[]>>;
+
+function making(m: Making, id: string): bool {
+  return m.with((xs) => xs.includes(id));
+}
+
+// True when it was on the list.
+function made(m: Making, id: string): bool {
+  return m.with((xs) => {
+    const at = xs.indexOf(id);
+    if (at >= 0) {
+      xs.splice(at, 1);
+    }
+    return at >= 0;
+  });
+}
+
+// One at a time per repository: two at once would both clone it, or trip over git's locks.
+async function takeRepo(m: Making, repo: string): Promise<void> {
+  const key = `repo:${repo}`;
+  while (!m.with((xs) => {
+    if (xs.includes(key)) {
+      return false;
+    }
+    xs.push(key.clone());
+    return true;
+  })) {
+    await delay(300);
+  }
+}
+
+// Makes the session's folder, then starts it there. Not awaited by the loop that takes commands.
+async function startInRepo(o: RunnerOptions, c: Command, w: RepoWork, procs: Procs, hub: string, now: Offer, inbox: Queues, outq: Queues, m: Making): Promise<void> {
+  if (w.main === "") {
+    await report(o.name, c.session, [{ kind: "system", text: `looking for ${w.repo} on ${o.name}; it is cloned if it isn't here` }], "", "", -1.0, "", "");
+  }
+  let tree: TreeInfo | null = null;
+  let why = "";
+  await takeRepo(m, w.repo);
+  if (making(m, c.session)) {
+    try {
+      tree = await prepareWork(w, o.roots, o.home, platform());
+    } catch (e) {
+      why = e.message;
+    }
+  }
+  made(m, `repo:${w.repo}`);
+  const wanted = made(m, c.session);
+  if (tree == null && why === "") {
+    await report(o.name, c.session, [], "exited", "", -1.0, "stopped before it started", "");
+    return;
+  }
+  if (tree == null) {
+    tell(o.log, `crew runner ${o.name}: ${c.session}: ${why}`);
+    await report(o.name, c.session, [{ kind: "error", text: why }], "failed", "", -1.0, why, "");
+    return;
+  }
+  const t = tree;
+  const lines: LineIn[] = [];
+  if (t.cloned) {
+    lines.push({ kind: "system", text: `cloned ${w.repo} to ${t.main !== "" ? t.main : t.dir}` });
+  }
+  lines.push({ kind: "system", text: t.branch !== "" ? `works in ${t.dir}, a new worktree of ${w.repo} on branch ${t.branch} from ${t.base}` : `works in ${t.dir}, the main checkout of ${w.repo}` });
+  if (t.note !== "") {
+    lines.push({ kind: "system", text: t.note });
+  }
+  tell(o.log, `crew runner ${o.name}: ${c.session} got ${t.dir}${t.branch !== "" ? ` on ${t.branch}` : ""}`);
+  await report(o.name, c.session, lines, wanted ? "" : "exited", "", -1.0, wanted ? "" : "stopped before it started", t.dir, "", -1, [], { context: -1.0, output: 0.0, spent: 0.0 }, t);
+  if (!wanted) {
+    return;
+  }
+  const go = c.clone();
+  go.dir = t.dir;
+  go.work = undefined;
+  go.system = `${c.system ?? ""}\n\n${treeText(w.repo, t)}`;
+  await start(o, go, procs, hub, now, inbox, outq);
+}
+
+// Waits until the session has its folder, then does what it was told.
+async function actLater(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer, auth: Auth, logins: Logins, inbox: Queues, outq: Queues, previews: Holding, m: Making): Promise<void> {
+  while (making(m, c.session)) {
+    await delay(500);
+  }
+  // Its process follows a moment after.
+  for (let i = 0; i < 20 && !procs.with((p) => p.has(c.session)); i++) {
+    await delay(500);
+  }
+  await act(o, c, procs, hub, now, auth, logins, inbox, outq, previews, m);
+}
+
+async function cloneRepo(o: RunnerOptions, w: RepoWork, m: Making): Promise<void> {
+  let dir = "";
+  let error = "";
+  await takeRepo(m, w.repo);
+  try {
+    dir = nativePath((await mainCheckout(w, o.roots.map((r) => placeOf(r, [], o.home)), o.home, platform())).dir, platform());
+  } catch (e) {
+    error = e.message;
+  }
+  made(m, `repo:${w.repo}`);
+  tell(o.log, `crew runner ${o.name}: ${w.repo}: ${error !== "" ? error : `in ${dir}`}`);
+  for (let i = 0; i < 5; i++) {
+    try {
+      await call({ op: "runner-cloned", as: o.name, repo: w.repo, dir, error });
+      return;
+    } catch (e) {
+      await delay(3000);
+    }
+  }
 }
 
 async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer, inbox: Queues, outq: Queues): Promise<void> {
@@ -1282,6 +1401,7 @@ const FIND_AGAIN_MS: i64 = 1800000;
 async function checkoutLoop(o: RunnerOptions): Promise<void> {
   let asked = "";
   let at: i64 = 0;
+  await delay(2000); // the hub knows this runner first
   while (true) {
     try {
       const text = await call({ op: "runner-repos", as: o.name });
@@ -1305,7 +1425,7 @@ async function checkoutLoop(o: RunnerOptions): Promise<void> {
 // How often the runner checks its profiles' usage by itself (it costs nothing).
 const USAGE_EVERY_MS: i64 = 600000;
 
-async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer, auth: Auth, logins: Logins, inbox: Queues, outq: Queues, previews: Holding): Promise<void> {
+async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now: Offer, auth: Auth, logins: Logins, inbox: Queues, outq: Queues, previews: Holding, m: Making): Promise<void> {
   if (c.kind === "preview") {
     const id = c.session.clone();
     const parts = c.text.split(" ");
@@ -1340,11 +1460,37 @@ async function act(o: RunnerOptions, c: Command, procs: Procs, hub: string, now:
     spawn(cloudStart(o, c, now));
     return;
   }
+  if (c.kind === "clone") {
+    const w = c.work;
+    if (w != null) {
+      spawn(cloneRepo(o, w.clone(), m));
+    }
+    return;
+  }
+  if (c.kind === "start" && c.work != null) {
+    const w = c.work.clone();
+    const held: bool = making(m, c.session) || procs.with((x) => x.has(c.session));
+    if (!held) {
+      m.with((xs) => {
+        xs.push(c.session.clone());
+      });
+      spawn(startInRepo(o, c, w, procs, hub, now, inbox, outq, m));
+    }
+    return;
+  }
   if (c.kind === "start") {
     await start(o, c, procs, hub, now, inbox, outq);
     return;
   }
   const found: ChildProcess | null = procs.with((m) => m.get(c.session) ?? null);
+  if (found == null && making(m, c.session)) {
+    if (c.kind === "stop" || c.kind === "kill") {
+      made(m, c.session); // startInRepo sees it, and says so when the folder is there
+    } else if (c.kind === "say") {
+      spawn(actLater(o, c, procs, hub, now, auth, logins, inbox, outq, previews, m));
+    }
+    return;
+  }
   if (found == null) {
     await report(o.name, c.session, [], "lost", "", -1.0, "this runner no longer holds it", "");
     return;
@@ -1403,6 +1549,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
   const inbox: Queues = shared(new Mutex<Map<string, string[]>>(new Map<string, string[]>()));
   const outq: Queues = shared(new Mutex<Map<string, string[]>>(new Map<string, string[]>()));
   const previews = holding();
+  const prep: Making = shared(new Mutex<string[]>([]));
   await endOldPreviews(o.crewHome, o.name);
   let joined = false;
   let failures = 0;
@@ -1445,7 +1592,12 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
           }
           return ids;
         });
-        await call({ op: "runner-join", as: o.name, host: hostname(), os: platform(), roots: o.roots, bypass: o.bypass, ids: live, profileInfo: now.info, version: VERSION, build: versionDirOf(o.self), supervised: supervised("runner"), previews: heldIds(previews) });
+        for (const id of prep.with((xs) => xs.filter((x) => !x.startsWith("repo:")).join(" ")).split(" ")) {
+          if (id !== "") {
+            live.push(id);
+          }
+        }
+        await call({ op: "runner-join", as: o.name, host: hostname(), os: platform(), roots: o.roots, bypass: o.bypass, ids: live, profileInfo: now.info, version: VERSION, build: versionDirOf(o.self), supervised: supervised("runner"), previews: heldIds(previews), trees: true });
         joined = true;
         offered = key;
         tell(o.log, `crew runner ${o.name}: on the hub at ${hub}`);
@@ -1471,7 +1623,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
           waitingSaid = "";
           continue;
         }
-        await act(o, c, procs.clone(), hub, offer(o, auth), auth.clone(), logins.clone(), inbox.clone(), outq.clone(), previews);
+        await act(o, c, procs.clone(), hub, offer(o, auth), auth.clone(), logins.clone(), inbox.clone(), outq.clone(), previews, prep.clone());
       }
       // A version on trial that has run a minute, joined and polling: it keeps itself.
       if (!trialDone && (Date.now() as i64) - startedAt >= HEALTHY_AFTER_MS) {

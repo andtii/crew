@@ -1,0 +1,320 @@
+// Gives a session a repository to work in: a git worktree of its own, on a new branch from the
+// repository's default branch, made from the machine's clone, which is cloned first when there is
+// none. Runs on the runner. It only adds: a new folder inside the project's own folder, never one
+// that is there already, never inside another checkout, and it removes nothing but its own
+// half-made clone.
+//
+// Where they go is the project's layout (Project.layout), relative with "/" on every system:
+// {repo}/main for the clone and {repo}/branches/{name} for the worktrees, in the project's folder.
+
+import { exec, ExecResult } from "velt/process/child";
+import { existsSync, mkdirSync, readDirSync, readFileSync, removeSync, renameSync } from "velt/fs";
+import { timeout } from "velt/task";
+import { RepoWork, TreeInfo, repoKey } from "./store";
+import { findCheckouts, joinPath, placeOf, nativePath, within, remoteKey } from "./checkouts";
+
+const CLONE_MS: i64 = 1800000;
+const GIT_MS: i64 = 300000;
+
+/// A pattern with its words filled in.
+export function fill(pattern: string, repo: string, name: string): string {
+  const k = repoKey(repo);
+  const cut = k.indexOf("/");
+  return pattern.split("{owner}").join(k.slice(0, cut)).split("{repo}").join(k.slice(cut + 1)).split("{name}").join(name);
+}
+
+/// A clone's path read back through the layout: "/w/shop/router/main" with "{repo}/main" is
+/// base "/w/shop" and repo "router" (the folder's name, whatever the repository is called).
+/// null when it isn't arranged that way.
+export function readBack(path: string, pattern: string, repo: string): { base: string; repo: string } | null {
+  const at = path.split("/");
+  const want = pattern.split("/").filter((x) => x !== "");
+  // The folder it is in has a name of its own: "/" isn't one.
+  if (at.length <= want.length + 1) {
+    return null;
+  }
+  const k = repoKey(repo);
+  let named = k.slice(k.indexOf("/") + 1);
+  const from = at.length - want.length;
+  for (let i = 0; i < want.length; i++) {
+    if (want[i] === "{repo}") {
+      named = at[from + i].clone();
+    } else if (fill(want[i], repo, "").toLowerCase() !== at[from + i].toLowerCase()) {
+      return null;
+    }
+  }
+  return { base: at.slice(0, from).join("/"), repo: named };
+}
+
+// A folder that is a checkout, or inside one: "" = neither. A folder that only holds worktrees and
+// their bare repository is neither.
+function checkoutAbove(path: string, stop: string): string {
+  let d = path;
+  while (d.length > 0 && within(d, [stop])) {
+    const git = `${d}/.git`;
+    if (existsSync(git)) {
+      let holder = false;
+      try {
+        const said = readFileSync(git).trim();
+        holder = said.startsWith("gitdir:") && joinPath(d, said.slice(7)).startsWith(`${d}/`);
+      } catch (e) {
+        // a folder: a checkout
+      }
+      if (!holder) {
+        return d.clone();
+      }
+    }
+    const cut = d.lastIndexOf("/");
+    if (cut <= 0) {
+      break;
+    }
+    d = d.slice(0, cut);
+  }
+  return "";
+}
+
+/// Where the project's repositories live on this machine, and what this one's folder is called:
+/// around its clone when that follows the layout, else the folder the project names, else one of
+/// the project's folders that is here, else around its other clones, else a new one.
+export function projectFolder(w: RepoWork, main: string, roots: string[], home: string): { base: string; repo: string } {
+  const k = repoKey(w.repo);
+  const named = k.slice(k.indexOf("/") + 1);
+  const root = roots.length > 0 ? roots[0] : placeOf("~", [], home);
+  const rootOf = (p: string): string => roots.find((r) => within(p, [r])) ?? root;
+  if (main !== "") {
+    const b = readBack(main, w.layout.main, w.repo);
+    if (b != null && within(b.base, roots) && checkoutAbove(b.base, rootOf(b.base)) === "") {
+      return b;
+    }
+  }
+  if (w.layout.folder !== "") {
+    return { base: placeOf(w.layout.folder, roots, home), repo: named };
+  }
+  for (const u of w.under) {
+    const p = placeOf(u, roots, home);
+    if (within(p, roots) && existsSync(p) && checkoutAbove(p, rootOf(p)) === "") {
+      return { base: p, repo: named };
+    }
+  }
+  for (const x of w.like) {
+    const b = readBack(joinPath("/", x.dir), w.layout.main, x.repo);
+    if (b != null && within(b.base, roots) && checkoutAbove(b.base, rootOf(b.base)) === "") {
+      return { base: b.base, repo: named };
+    }
+  }
+  return { base: joinPath(root, w.project), repo: named };
+}
+
+// Addresses can carry a password: never in what is reported.
+export function withoutSecrets(text: string): string {
+  return text.split(" ").map((x) => {
+    const s = x.indexOf("://");
+    const a = x.lastIndexOf("@");
+    return s >= 0 && a > s ? `${x.slice(0, s + 3)}${x.slice(a + 1)}` : x;
+  }).join(" ");
+}
+
+function lastLines(r: ExecResult): string {
+  const all = `${r.stderr}\n${r.stdout}`.split("\n").map((l) => l.trim()).filter((l) => l !== "");
+  const bad = all.filter((l) => l.startsWith("fatal:") || l.startsWith("error:"));
+  return withoutSecrets((bad.length > 0 ? bad : all).slice(0, 3).join("; "));
+}
+
+async function run(program: string, args: string[], ms: i64 = GIT_MS): Promise<ExecResult> {
+  const env = new Map<string, string>();
+  // Nobody is there to type a password.
+  env.set("GIT_TERMINAL_PROMPT", "0");
+  env.set("GCM_INTERACTIVE", "never");
+  env.set("GH_PROMPT_DISABLED", "1");
+  return await timeout(exec(program, args, { env }), ms as number);
+}
+
+async function git(dir: string, args: string[]): Promise<string> {
+  const r = await run("git", ["-C", dir, ...args]);
+  if (!r.ok) {
+    throw new Error(`git ${args[0]}: ${lastLines(r)}`);
+  }
+  return r.stdout.trim();
+}
+
+async function gitOr(dir: string, args: string[], other: string): Promise<string> {
+  try {
+    return await git(dir, args);
+  } catch (e) {
+    return other;
+  }
+}
+
+/// The address to clone from, like the project's other clones on this machine: over ssh (and with
+/// the same host name from ~/.ssh/config) where they are. "" = as this machine usually does.
+export function cloneUrl(like: string, repo: string): string {
+  const u = like.trim();
+  const end = u.toLowerCase().indexOf(remoteKey(u));
+  if (remoteKey(u) === "" || end <= 0 || u.startsWith("http")) {
+    return "";
+  }
+  return `${u.slice(0, end)}${repo}.git`;
+}
+
+async function clone(w: RepoWork, path: string): Promise<void> {
+  if (existsSync(path) && readDirSync(path).length > 0) {
+    throw new Error(`cannot clone ${w.repo}: ${path} is there already and is something else`);
+  }
+  const cut = path.lastIndexOf("/");
+  const parent = path.slice(0, cut);
+  mkdirSync(parent, { recursive: true });
+  // Beside its place first: a clone that breaks off never looks like one that is whole.
+  const part = `${parent}/.crew-clone-${path.slice(cut + 1)}-${Date.now()}`;
+  let url = "";
+  for (const x of w.like) {
+    if (url === "") {
+      url = cloneUrl(await gitOr(joinPath("/", x.dir), ["remote", "get-url", "origin"], ""), w.repo);
+    }
+  }
+  try {
+    // As the project's other clones here, then as gh is signed in, then plain https: a machine can
+    // have an ssh address in an old clone and no key for it any more.
+    const ways: string[] = url !== "" ? [url] : [];
+    ways.push("gh");
+    ways.push(`https://github.com/${w.repo}.git`);
+    const wrong: string[] = [];
+    let done = false;
+    for (const way of ways) {
+      if (done) {
+        break;
+      }
+      try {
+        if (way === "gh" && !(await run("gh", ["auth", "status"], 20000)).ok) {
+          continue;
+        }
+        const r = way === "gh" ? await run("gh", ["repo", "clone", w.repo, part], CLONE_MS) : await run("git", ["clone", way, part], CLONE_MS);
+        done = r.ok;
+        if (!r.ok) {
+          wrong.push(`${way === "gh" ? "with gh" : way.startsWith("https:") ? "over https" : "over ssh"}: ${lastLines(r)}`);
+        }
+      } catch (e) {
+        if (way !== "gh") {
+          wrong.push(e.message); // (no gh here is no trouble)
+        }
+      }
+      if (!done && existsSync(part)) {
+        removeSync(part, { recursive: true });
+      }
+    }
+    if (!done) {
+      throw new Error(wrong.join(". "));
+    }
+    if (existsSync(path)) {
+      removeSync(path); // empty (looked at above): only an empty folder goes this way
+    }
+    renameSync(part, path);
+  } catch (e) {
+    try {
+      removeSync(part, { recursive: true });
+    } catch (x) {
+      // never made
+    }
+    throw new Error(`cannot clone ${w.repo}: ${e.message}`);
+  }
+}
+
+// The remote that is this repository (a fork's clone has it as upstream), else origin.
+async function remoteOf(main: string, key: string): Promise<string> {
+  const names = (await gitOr(main, ["remote"], "")).split("\n").map((x) => x.trim()).filter((x) => x !== "");
+  for (const n of ["origin", ...names]) {
+    if (names.includes(n) && remoteKey(await gitOr(main, ["remote", "get-url", n], "")) === key) {
+      return n;
+    }
+  }
+  return names.includes("origin") || names.length === 0 ? "origin" : names[0];
+}
+
+// Its default branch as the clone knows it: "origin/main".
+async function baseOf(main: string, remote: string): Promise<string> {
+  let head = await gitOr(main, ["symbolic-ref", "--short", `refs/remotes/${remote}/HEAD`], "");
+  if (head === "") {
+    const said = await gitOr(main, ["ls-remote", "--symref", remote, "HEAD"], "");
+    const line = said.split("\n").find((l) => l.startsWith("ref: refs/heads/")) ?? "";
+    head = line !== "" ? `${remote}/${line.slice(16).split("\t")[0].trim()}` : "";
+  }
+  for (const b of [head, `${remote}/main`, `${remote}/master`]) {
+    if (b !== "" && (await gitOr(main, ["rev-parse", "--verify", "--quiet", `refs/remotes/${b}`], "")) !== "") {
+      return b.clone();
+    }
+  }
+  throw new Error(`${main} has no default branch to start from (is the repository empty?)`);
+}
+
+/// The machine's clone of a repository, made when there is none.
+export async function mainCheckout(w: RepoWork, roots: string[], home: string, os: string): Promise<{ dir: string; cloned: bool }> {
+  if (w.main !== "" && existsSync(`${joinPath("/", w.main)}/.git`)) {
+    return { dir: joinPath("/", w.main), cloned: false };
+  }
+  // The hub's word can be half an hour old.
+  const found = await findCheckouts([{ repo: w.repo, dir: w.said, under: w.under }], roots, home, os);
+  if (found[0].note !== "") {
+    throw new Error(`${w.repo}: ${found[0].dir} is ${found[0].note}`);
+  }
+  if (found[0].dir !== "") {
+    return { dir: joinPath("/", found[0].dir), cloned: false };
+  }
+  const at = projectFolder(w, "", roots, home);
+  const path = joinPath(at.base, fill(w.layout.main, w.repo, ""));
+  check(path, roots);
+  await clone(w, path);
+  return { dir: path, cloned: true };
+}
+
+function check(path: string, roots: string[]): void {
+  const root = roots.find((r) => within(path, [r])) ?? "";
+  if (root === "") {
+    throw new Error(`${path} is outside this runner's roots (${roots.join(", ")})`);
+  }
+  const inside = checkoutAbove(path.slice(0, path.lastIndexOf("/")), root);
+  if (inside !== "") {
+    throw new Error(`${path} would be inside the checkout ${inside}: give the project another folder (its settings, or crew project set ${"<id>"} --folder)`);
+  }
+}
+
+/// The folder a session works in.
+export async function prepareWork(w: RepoWork, rootDirs: string[], home: string, os: string): Promise<TreeInfo> {
+  const roots = rootDirs.map((r) => placeOf(r, [], home));
+  const key = repoKey(w.repo);
+  const m = await mainCheckout(w, roots, home, os);
+  const main = m.dir;
+  if (!w.tree) {
+    return { dir: nativePath(main, os), main: "", branch: "", base: "", cloned: m.cloned, note: "" };
+  }
+  const remote = await remoteOf(main, key);
+  let note = "";
+  if (!m.cloned) {
+    try {
+      await git(main, ["fetch", "--quiet", remote]);
+    } catch (e) {
+      note = `could not fetch, so it starts from what was here: ${e.message}`;
+    }
+  }
+  const base = await baseOf(main, remote);
+  const at = projectFolder(w, main, roots, home);
+  for (let i = 1; i < 10; i++) {
+    const name = i === 1 ? w.name : `${w.name}-${i}`;
+    const path = joinPath(at.base, fill(w.layout.tree.split("{repo}").join(at.repo), w.repo, name));
+    const branch = fill(w.layout.branch, w.repo, name);
+    check(path, roots);
+    if (existsSync(path) || (await gitOr(main, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], "")) !== "") {
+      continue;
+    }
+    mkdirSync(path.slice(0, path.lastIndexOf("/")), { recursive: true });
+    await git(main, ["worktree", "add", "--quiet", "--no-track", "-b", branch, path, base]);
+    return { dir: nativePath(path, os), main: nativePath(main, os), branch, base, cloned: m.cloned, note };
+  }
+  throw new Error(`no free name for a worktree like ${w.name}`);
+}
+
+/// What the session is told about its folder.
+export function treeText(repo: string, t: TreeInfo): string {
+  if (t.branch === "") {
+    return `## crew: your folder\nYou work in ${t.dir}, this machine's main checkout of ${repo}. Others start from it too: leave it on its branch and clean when you are done.`;
+  }
+  return `## crew: your worktree\nYou work in ${repo}, in a git worktree crew made for you: ${t.dir}, on the new branch ${t.branch}, from ${t.base}. Nobody else works in it. Dependencies aren't installed in it yet. The machine's main checkout is ${t.main}: don't work or switch branches there. Commit and push from your worktree, and leave it in place when you are done.${t.note !== "" ? ` Note: ${t.note}.` : ""}`;
+}

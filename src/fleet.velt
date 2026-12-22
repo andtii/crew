@@ -2,6 +2,9 @@
 // sessions when an agent or the operator asks (`crew spawn`), and passes on what they say. Pure
 // and synchronous like the rest of the Store, so tests drive it directly.
 
+import { hasClone, workFor, treeName, reposText } from "./repos";
+import { treeText } from "./worktrees";
+import { TreeInfo } from "./store";
 import { countCost, countTurn, countStarted, countHandoff } from "./stats";
 import { modelFor, modelOutUntil, familyOf, scopedFamily, modelLabel, plainModel, windowName, withSeen, newestId, plainId } from "./models";
 import { cloudBrief, sessionUrl } from "./cloudstart";
@@ -151,6 +154,21 @@ export function ownCopy(x: string): string {
   return x.split("").join("");
 }
 
+// The memories, and for one with a folder crew made, which that is (the runner says it at the start
+// it makes the folder for).
+function startText(st: Store, s: Session): string {
+  const t = s.tree;
+  const text = systemFor(st, s.role ?? "", s.project ?? "");
+  return t != null && (s.repo ?? "") !== "" ? `${text}\n\n${treeText(s.repo ?? "", t)}` : text;
+}
+
+// The one machine to take when nobody named one: that has the repository, when only one does.
+function machineWith(st: Store, repo: string, os: string | null, profile: string, now: i64): string | null {
+  const up = st.runners.filter((r) => now - r.lastSeen < RUNNER_LIVE_MS && (r.trees ?? false) && (os == null || r.os === os) && (profile === "" || profile === "any" || (r.profiles ?? []).includes(profile)));
+  const has = up.filter((r) => hasClone(st, r.name, repo));
+  return has.length === 1 ? ownCopy(has[0].name) : null;
+}
+
 function queue(st: Store, s: Session, kind: string, text: string, resume: string, images: ImageIn[] = []): void {
   const tags = s.tags ?? [];
   const n = st.s.nextCommand ?? 1;
@@ -159,8 +177,11 @@ function queue(st: Store, s: Session, kind: string, text: string, resume: string
     n, runner: s.runner, session: s.id, kind, text, dir: ownCopy(folderFor(s.dir, s.os)), mode: s.mode, model: s.model,
     effort: kind === "start" ? crewEffort(st, s.effort ?? "") : "",
     resume, profile: s.profile ?? "", agent: s.agent, by: s.by, images, tags,
-    system: kind === "start" ? systemFor(st, s.role ?? "", s.project ?? "") : "",
+    system: kind === "start" ? startText(st, s) : "",
   });
+  if (kind === "start" && s.work != null) {
+    st.commands[st.commands.length - 1].work = s.work.clone();
+  }
   if (engineOfSession(s) === "codex") {
     st.commands[st.commands.length - 1].engine = "codex";
     // The crew's default effort is Claude's; a Codex session takes it only when Codex has it too.
@@ -932,7 +953,7 @@ export function saveSetup(st: Store, project: string, setup: CoordinatorSetup): 
 
 // `project`: the one it works in (Store.pickProject says which; "" = none).
 // `engine`: claude | codex | "" (the profile's, else the model's, else usualEngine).
-export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64, asked: string = "", force: bool = false, role: string = "", tags: string[] = [], replacing: string = "", keep: bool = false, effort: string = "", project: string = "", engineAsked: string = "", hasTask: bool = false): Session {
+export function spawnSession(st: Store, by: string, on: string | null, os: string | null, dir: string, prompt: string, mode: string, model: string, title: string, now: i64, asked: string = "", force: bool = false, role: string = "", tags: string[] = [], replacing: string = "", keep: bool = false, effort: string = "", project: string = "", engineAsked: string = "", hasTask: bool = false, repo: string = "", tree: bool = true): Session {
   if (engineAsked !== "" && engineAsked !== "claude" && engineAsked !== "codex") {
     throw new CrewError(400, `unknown engine ${engineAsked} (claude, codex)`);
   }
@@ -957,9 +978,12 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
   const shares = role === "" && replacing === "" && !(force && by === OPERATOR);
   let profile = asked;
   let target = on;
+  if (repo !== "" && own != null && target == null) {
+    target = machineWith(st, repo, os, asked, now);
+  }
   // A project with its own list of subscriptions doesn't run on whatever the runner's default is.
   if (asked === "any" || (asked === "" && (own?.profiles ?? []).length > 0)) {
-    const pick = pickAny(st, on, os, now, "", force, false, project, shares, engine !== "" ? engine : usualEngine(st, project));
+    const pick = pickAny(st, target, os, now, "", force, false, project, shares, engine !== "" ? engine : usualEngine(st, project));
     profile = pick.name;
     target = pick.runner;
   }
@@ -971,6 +995,9 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
     target = pick.runner;
   }
   const r = pickRunner(st, target, os, now, profile);
+  if (repo !== "" && !(r.trees ?? false)) {
+    throw new CrewError(409, `${r.name}'s crew is too old to start a session by repository: update its runner, or give the folder with --dir`);
+  }
   if (shares && roomOf(r, now) !== 0) {
     const why = shareRefusal(st, project, r, roomOf(r, now), now);
     if (why !== "") {
@@ -1050,6 +1077,10 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
   if (role !== "") {
     s.role = role;
   }
+  if (repo !== "" && own != null) {
+    s.repo = ownCopy(repo);
+    s.work = workFor(st, own, repo, r.name, treeName(id, s.title), tree);
+  }
   if (project !== "") {
     s.project = ownCopy(project);
   }
@@ -1070,11 +1101,11 @@ export function spawnSession(st: Store, by: string, on: string | null, os: strin
   }
   countStarted(st, now);
   queue(st, s, "start", prompt, "");
-  st.emit(now, "session.new", by, null, 0, `${id} on ${r.name}${dir !== "" ? ` in ${dir}` : ""}: ${s.title}`, project);
+  st.emit(now, "session.new", by, null, 0, `${id} on ${r.name}${dir !== "" ? ` in ${dir}` : repo !== "" ? ` in ${tree ? "a worktree of " : ""}${repo}` : ""}: ${s.title}`, project);
   // Work of its own is on the board (work.velt): not a coordinator, not a successor (the task moves
   // to it), and not one started for a task there is already.
   if (role === "" && replacing === "" && !hasTask && prompt.trim() !== "") {
-    trackWork(st, id, s.agent, by, s.title, prompt, s.model, project, now);
+    trackWork(st, id, s.agent, by, s.title, prompt, s.model, project, now, repo);
   }
   prune(st, now);
   return s;
@@ -1226,6 +1257,11 @@ export function interrupt(st: Store, who: string, id: string, now: i64): Session
   return s;
 }
 
+// Whether its runner hasn't taken its start yet. One that has may be making its folder.
+function startWaits(st: Store, id: string): bool {
+  return st.commands.some((c) => c.session === id && c.kind === "start");
+}
+
 export function stop(st: Store, who: string, id: string, now: i64): Session {
   const s = session(st, id);
   mayControl(st, s, who);
@@ -1233,7 +1269,7 @@ export function stop(st: Store, who: string, id: string, now: i64): Session {
   if (ended(s)) {
     return s;
   }
-  if (s.status === "queued" && s.claudeId === "") {
+  if (s.status === "queued" && s.claudeId === "" && startWaits(st, s.id)) {
     // Never started: take its start back.
     st.setCommands(st.commands.filter((c) => c.session !== s.id));
     s.status = "exited";
@@ -1255,7 +1291,7 @@ export function kill(st: Store, who: string, id: string, now: i64): Session {
   if (ended(s)) {
     return s;
   }
-  if (s.status === "queued" && s.claudeId === "") {
+  if (s.status === "queued" && s.claudeId === "" && startWaits(st, s.id)) {
     st.setCommands(st.commands.filter((c) => c.session !== s.id));
     s.status = "exited";
     s.exit = `killed by ${who} before it started`;
@@ -1396,6 +1432,12 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
     mode !== "" ? mode : (me != null ? me.mode : ""), model !== "" ? model : (me != null && engineOfSession(me) === engine ? me.model : ""), role, now, profile,
     !keep, me != null ? (me.role ?? "") : "", me != null ? (me.tags ?? []) : [], me != null ? me.id : "", false, me != null && engineOfSession(me) === engine ? (me.effort ?? "") : "", st.projectOf(who), engine, true);
   next.continues = me != null ? me.id : who;
+  if (me != null && !moved && dir === "" && (me.repo ?? "") !== "") {
+    next.repo = ownCopy(me.repo ?? "");
+    if (me.tree != null) {
+      next.tree = me.tree.clone();
+    }
+  }
   for (const x of mine) {
     x.by = next.agent;
   }
@@ -1467,7 +1509,7 @@ export function relieve(st: Store, who: string, id: string, reason: string, forc
 }
 
 // What a runner reports: transcript lines, and the facts that changed ("" / -1 = unchanged).
-export function report(st: Store, runnerName: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, now: i64, profile: string = "", limitUntil: i64 = -1, usage: UsageWindow[] = [], context: i64 = -1, outTokens: i64 = 0, spentTokens: i64 = 0, runModel: string = ""): Session {
+export function report(st: Store, runnerName: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, now: i64, profile: string = "", limitUntil: i64 = -1, usage: UsageWindow[] = [], context: i64 = -1, outTokens: i64 = 0, spentTokens: i64 = 0, runModel: string = "", tree: TreeInfo | null = null): Session {
   runnerSeen(st, runnerName, now);
   const s = session(st, id);
   if (s.runner !== runnerName) {
@@ -1546,6 +1588,14 @@ export function report(st: Store, runnerName: string, id: string, lines: LineIn[
     // still held it (velt-lang/velt#3728).
     s.dir = dir.clone();
   }
+  if (tree != null) {
+    s.tree = { dir: ownCopy(tree.dir), main: ownCopy(tree.main), branch: ownCopy(tree.branch), base: ownCopy(tree.base), cloned: tree.cloned, note: ownCopy(tree.note) };
+    s.dir = ownCopy(tree.dir);
+    s.work = undefined;
+    if (tree.cloned) {
+      st.s.repoLook = now;
+    }
+  }
   s.updated = now;
   const before = s.status;
   // A session asked to stop ends however its process exits.
@@ -1598,7 +1648,7 @@ export function summary(s: Session): Session {
     id: s.id, runner: s.runner, os: s.os, dir: s.dir, by: s.by, title: s.title, mode: s.mode,
     model: s.model, profile: s.profile, agent: s.agent, status: s.status, claudeId: s.claudeId, cost: s.cost,
     turns: s.turns, steps: s.steps ?? 0, context: s.context ?? 0, tokensOut: s.tokensOut ?? 0, tokensSpent: s.tokensSpent ?? 0, runModel: s.runModel ?? "", wantModel: s.wantModel ?? "", exit: s.exit, created: s.created, updated: s.updated, lines: [], nextLine: s.nextLine,
-    continues: s.continues ?? "", relievedAt: s.relievedAt ?? 0, role: s.role ?? "", tags: s.tags ?? [], effort: s.effort ?? "", project: s.project ?? "", engine: s.engine ?? "",
+    continues: s.continues ?? "", relievedAt: s.relievedAt ?? 0, role: s.role ?? "", tags: s.tags ?? [], effort: s.effort ?? "", project: s.project ?? "", engine: s.engine ?? "", repo: s.repo ?? "", tree: s.tree,
   };
 }
 
@@ -1900,7 +1950,7 @@ function projectText(st: Store, role: string, project: string, names: string[]):
   const p = st.project(project);
   const pre = p != null ? `${p.id}/` : "";
   if (p != null) {
-    parts.push(`## crew project: ${p.name}\nYou work in the ${p.name} project${p.repo !== "" ? ` (${p.repo})` : ""}. The crew hub serves other projects too; your messages, tasks, coordinator and memories are ${p.name}'s alone. ${role === "coordinator" ? "Another project's coordinator is reached with `crew send <project>:coordinator \"...\"` (crew project lists them); its sessions are not yours to direct, and the machines are shared." : "Anything for another project goes through your coordinator (`crew send coordinator`)."}`);
+    parts.push(`## crew project: ${p.name}\nYou work in the ${p.name} project${p.repo !== "" ? ` (${p.repo})` : ""}. The crew hub serves other projects too; your messages, tasks, coordinator and memories are ${p.name}'s alone. ${role === "coordinator" ? "Another project's coordinator is reached with `crew send <project>:coordinator \"...\"` (crew project lists them); its sessions are not yours to direct, and the machines are shared." : "Anything for another project goes through your coordinator (`crew send coordinator`)."}${reposText(p)}`);
   }
   for (const n of names) {
     const shared = p != null && n === "owner";
@@ -2087,7 +2137,7 @@ export function followModels(st: Store, now: i64): i64 {
 
 // Starts a session to do task #id: its brief is the task, it runs the task's model (unless one is
 // given), and the task is assigned to it. For the coordinator handing on a task, or the operator.
-export function spawnForTask(st: Store, by: string, id: i64, on: string | null, os: string | null, dir: string, mode: string, model: string, profile: string, force: bool, now: i64, engine: string = ""): Session {
+export function spawnForTask(st: Store, by: string, id: i64, on: string | null, os: string | null, dir: string, mode: string, model: string, profile: string, force: bool, now: i64, engine: string = "", repo: string = "", tree: bool = true): Session {
   const t = st.task(id);
   if (t.status !== "open") {
     throw new CrewError(409, `task #${id} is ${t.status}${t.claimedBy != null ? ` (by ${t.claimedBy})` : ""}`);
@@ -2097,7 +2147,7 @@ export function spawnForTask(st: Store, by: string, id: i64, on: string | null, 
     throw new CrewError(403, `only ${t.from}, the coordinator or the operator starts a session for #${id}`);
   }
   const brief = `${t.title}\n\n${t.body}\n\nThis is crew task #${t.id} (crew show ${t.id}): crew claim ${t.id} first, post progress with crew note ${t.id} "...", and finish with crew done ${t.id} "<result, PR link>" (or crew fail ${t.id} "<why>").`;
-  const s = spawnSession(st, by, on, os ?? t.os, dir, brief, mode, model !== "" ? model : (t.model ?? ""), `#${t.id} ${t.title}`, now, profile, force, "", [], "", false, "", t.project ?? "", engine, true);
+  const s = spawnSession(st, by, on, os ?? t.os, dir, brief, mode, model !== "" ? model : (t.model ?? ""), `#${t.id} ${t.title}`, now, profile, force, "", [], "", false, "", t.project ?? "", engine, true, dir !== "" ? "" : repo, tree);
   st.assign(by === t.from || by === OPERATOR ? by : lead, t.id, s.agent, now);
   t.session = ownCopy(s.id);
   return s;

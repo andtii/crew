@@ -25,6 +25,7 @@ export type Project = {
   name: string; // Velt
   repo: string; // owner/name ("" = none); its main one where it has several
   repos?: ProjectRepo[]; // its other repositories (repos.velt)
+  layout?: Layout; // how they are arranged on the machines ("" in one = the usual)
   places?: RepoPlace[]; // where a person said one is on a machine; the rest are found
   dirs: string[]; // its folders, on any machine: a session that joins from one belongs to it
   // What may cross to and from other projects' coordinators: "coordinators" | "ask" | "none".
@@ -55,7 +56,20 @@ export type ProjectRepo = { repo: string; follow: string };
 export type RepoPlace = { repo: string; runner: string; dir: string };
 // ...or as its runner reported it (checkouts.velt): dir "" = none there, note = what is wrong with
 // it, others = more checkouts of the same.
-export type RepoAt = { repo: string; runner: string; dir: string; note: string; others: string[] };
+export type RepoAt = { repo: string; runner: string; dir: string; note: string; others: string[]; by?: string }; // by: who asked for it to be cloned
+
+// How a project's repositories are arranged on every machine: relative paths with "/" (worktrees.velt).
+// folder: the project's folder, in the runner's first root ("" = found, or named after the project);
+// main: a repository's clone in it; tree: a session's worktree; branch: that worktree's branch.
+// {repo}, {owner} and {name} are filled in.
+export type Layout = { folder: string; main: string; tree: string; branch: string };
+
+// What a runner needs to give a session a repository to work in. main: the clone the hub knows of;
+// said: the folder a person named for it; like: the project's other clones on that machine.
+export type RepoWork = { project: string; repo: string; main: string; said: string; layout: Layout; name: string; tree: bool; under: string[]; like: RepoDir[] };
+export type RepoDir = { repo: string; dir: string };
+// What it got. main and branch are "" for the clone itself; note: what didn't go as it should.
+export type TreeInfo = { dir: string; main: string; branch: string; base: string; cloned: bool; note: string };
 
 // Sessions a machine keeps for a project.
 export type Share = { runner: string; max: i64 };
@@ -93,6 +107,7 @@ export type Task = {
   auto?: bool; // crew keeps it for that session (work.velt)
   phase?: string; // in lists: how its session does (working | check | stopped); not stored
   doing?: string; // in lists: what its session says; not stored
+  repo?: string; // which of the project's repositories it is about (owner/name)
 };
 
 // `to` null: every agent sees it (filtered by task match for task.new).
@@ -182,6 +197,7 @@ export type Runner = {
   profiles?: string[]; // the Claude Code profiles (subscriptions) it can start sessions under
   lastSeen: i64;
   version?: string; // the crew it runs (missing: older than updates from the dashboard)
+  trees?: bool; // it can clone and make worktrees (worktrees.velt)
   looked?: i64; // when it last looked for the projects' repositories (missing: an older crew)
   build?: string; // its versions/<name> ("" = the installed binary)
   supervised?: bool; // under crew supervise: it can update itself and roll back
@@ -216,6 +232,7 @@ export type Command = {
   images?: ImageIn[]; // pasted into the message (say, or a start that resumes)
   tags?: string[]; // a start: the tags the session joins with
   system?: string; // a start: what goes into its system prompt (its memories)
+  work?: RepoWork; // a start: make its folder first (`dir` is ""); a clone: the repository
 };
 
 export type TodoDone = { who: string; key: string; at: i64; why: string };
@@ -289,6 +306,9 @@ export type Session = {
   relievedAt?: i64; // when it was asked to wind down and hand over
   project?: string; // the project it works in: its starter's, unless told otherwise
   engine?: string; // "codex": a Codex session (claudeId is its thread); missing = Claude Code
+  repo?: string; // the repository it was started in (owner/name), when it was one by name
+  work?: RepoWork; // until it has its folder: what the runner makes one from
+  tree?: TreeInfo; // the folder it got
 };
 
 // A handoff: who passed what to whom, with the notes (crew handoffs).
@@ -978,7 +998,7 @@ export class Store {
 
   // `project`: whose task it is, when that isn't the poster's (the operator's has to say, unless
   // the agent it is for tells).
-  post(from: string, title: string, body: string, to: string | null, os: string | null, tags: string[], now: i64, model: string = "", project: string = ""): Task {
+  post(from: string, title: string, body: string, to: string | null, os: string | null, tags: string[], now: i64, model: string = "", project: string = "", repo: string = ""): Task {
     if (title.trim() === "") {
       throw new CrewError(400, "a task needs a title");
     }
@@ -986,7 +1006,7 @@ export class Store {
       throw new CrewError(404, `no agent ${to} (crew who lists them; --to coordinator lets the coordinator pick)`);
     }
     const named = to != null && to !== COORDINATOR ? this.projectOf(to ?? "") : "";
-    const p = this.pickProject(from, project, from === OPERATOR ? named : "");
+    const p = this.postProject(from, to, project);
     if (to != null && to !== COORDINATOR && named !== p) {
       throw new CrewError(403, `${to} works in ${this.projectName(named)}, this task is ${this.projectName(p)}'s: a task stays in its project`);
     }
@@ -1011,10 +1031,19 @@ export class Store {
     if (p !== "") {
       t.project = p;
     }
+    if (repo !== "") {
+      t.repo = repo;
+    }
     this.s.nextTask++;
     this.s.tasks.push(t);
     this.emit(now, "task.new", from, to, t.id, t.title);
     return t;
+  }
+
+  // The project of a task `from` posts to `to`.
+  postProject(from: string, to: string | null, project: string): string {
+    const named = to != null && to !== COORDINATOR ? this.projectOf(to ?? "") : "";
+    return this.pickProject(from, project, from === OPERATOR ? named : "");
   }
 
   // Which project something `who` starts or posts belongs to: the one asked for, else its own, else

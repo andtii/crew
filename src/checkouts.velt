@@ -220,7 +220,8 @@ export function placeOf(dir: string, roots: string[], home: string): string {
   return joinPath(roots.length > 0 ? roots[0] : home, d);
 }
 
-function within(dir: string, roots: string[]): bool {
+/// Whether a folder is one of `roots` or in one.
+export function within(dir: string, roots: string[]): bool {
   const d = dir.toLowerCase();
   return roots.some((r) => {
     const k = r.toLowerCase();

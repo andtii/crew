@@ -1,0 +1,225 @@
+import { execSync } from "velt/process/child";
+import { existsSync, mkdirSync, writeFileSync, readFileSync, removeSync, realpathSync, readDirSync } from "velt/fs";
+import { tmpdir, platform } from "velt/os";
+import { fill, readBack, projectFolder, cloneUrl, withoutSecrets, prepareWork, treeText } from "../src/worktrees";
+import { joinPath, nativePath } from "../src/checkouts";
+import { emptyState, Store, OPERATOR, RepoWork, Project } from "../src/store";
+import { runnerJoin, spawnSession, spawnForTask, takeCommands, report, stop, handoff } from "../src/fleet";
+import { addProject, patchProject, projectRows } from "../src/projects";
+import { treeName, foundOn, askClone, cloned, CLONING } from "../src/repos";
+import { taskRow } from "../src/work";
+
+function refused(f: () => void throws Error): string {
+  try {
+    f();
+  } catch (e) {
+    return e.message;
+  }
+  return "";
+}
+
+function work(repo: string, main: string = "", under: string[] = [], folder: string = ""): RepoWork {
+  return { project: "shop", repo, main, said: "", layout: { folder, main: "{repo}/main", tree: "{repo}/branches/{name}", branch: "crew/{name}" }, name: "s1-fix", tree: true, under, like: [] };
+}
+
+export function test_patterns() {
+  assertEq(fill("{owner}-{repo}/x/{name}", "Acme/Router", "s1"), "acme-router/x/s1");
+  assertEq(readBack("/w/shop/router/main", "{repo}/main", "acme/router")?.base ?? "", "/w/shop");
+  // The folder may be called something else than the repository.
+  assertEq(readBack("C:/w/docs/main", "{repo}/main", "acme/acme.github.io")?.repo ?? "", "docs");
+  assert(readBack("/w/shop/router", "{repo}/main", "acme/router") == null);
+  assert(readBack("/router/main", "{repo}/main", "acme/router") == null);
+  assertEq(treeName("s12", "#4 Fix the Router: é ünï, and quite a lot more"), "s12-4-fix-the-router-n-and-quite-a");
+  assertEq(treeName("s12", "!!"), "s12");
+}
+
+export function test_addresses_to_clone_from() {
+  assertEq(cloneUrl("git@github.com:Acme/Core.git", "acme/router"), "git@github.com:acme/router.git");
+  assertEq(cloneUrl("ssh://git@work-host/acme/core", "acme/router"), "ssh://git@work-host/acme/router.git");
+  assertEq(cloneUrl("https://token@github.com/acme/core", "acme/router"), "");
+  assertEq(cloneUrl("", "acme/router"), "");
+  assertEq(withoutSecrets("fatal: https://ann:pw@github.com/x/y failed"), "fatal: https://github.com/x/y failed");
+}
+
+export function test_layouts_are_checked() {
+  const st = new Store(emptyState());
+  addProject(st, OPERATOR, "shop", "Shop", "acme/core", [], "", 1);
+  for (const bad of ["/abs/{repo}/{name}", "C:/x/{repo}/{name}", "../{repo}/{name}", "{repo}/../{name}", "{repo}/x", "{name}", "{repo}//{name}", "{repo}/{nam}/{name}", "{repo}/main/{name}", "~/{repo}/{name}"]) {
+    assert(refused(() => { patchProject(st, OPERATOR, "shop", { setLayout: { tree: bad } }); }) !== "", bad);
+  }
+  assert(refused(() => { patchProject(st, OPERATOR, "shop", { setLayout: { main: "{repo}" , tree: "{repo}/wt/{name}" } }); }).includes("inside the clone"));
+  assert(refused(() => { patchProject(st, OPERATOR, "shop", { setLayout: { folder: "/work" } }); }).includes("relative"));
+  assert(refused(() => { patchProject(st, OPERATOR, "shop", { setLayout: { branch: "crew/fix" } }); }).includes("{name}"));
+  patchProject(st, OPERATOR, "shop", { setLayout: { folder: "dev\\shop", tree: "wt/{repo}-{name}" } });
+  patchProject(st, OPERATOR, "shop", { setLayout: { branch: "ann/{name}" } });
+  const row = projectRows(st)[0];
+  assertEq(`${row.layoutNow.folder} ${row.layoutNow.main} ${row.layoutNow.tree} ${row.layoutNow.branch}`, "dev/shop {repo}/main wt/{repo}-{name} ann/{name}");
+  patchProject(st, OPERATOR, "shop", { setLayout: { tree: "" } });
+  assertEq(projectRows(st)[0].layoutNow.tree, "{repo}/branches/{name}");
+}
+
+function sh(dir: string, args: string[]): string {
+  const r = execSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", ...args]);
+  if (!r.ok) {
+    throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+  }
+  return r.stdout.trim();
+}
+
+export async function test_makes_a_worktree() {
+  const w = joinPath(joinPath("/", realpathSync(tmpdir())).replace("//?/", ""), `crew-trees-${Date.now()}`);
+  const os = platform();
+  try {
+    // The repository on "GitHub", and this machine's clone of it.
+    mkdirSync(`${w}/far/acme/router`, { recursive: true });
+    sh(`${w}/far/acme/router`, ["init", "-q", "-b", "trunk"]);
+    writeFileSync(`${w}/far/acme/router/a.txt`, "one");
+    sh(`${w}/far/acme/router`, ["add", "."]);
+    sh(`${w}/far/acme/router`, ["commit", "-qm", "one"]);
+    mkdirSync(`${w}/dev/shop/route`, { recursive: true });
+    sh(w, ["clone", "-q", `${w}/far/acme/router`, `${w}/dev/shop/route/main`]);
+    // Something in progress there, and a commit the clone hasn't.
+    writeFileSync(`${w}/dev/shop/route/main/mine.txt`, "mine");
+    writeFileSync(`${w}/far/acme/router/a.txt`, "two");
+    sh(`${w}/far/acme/router`, ["commit", "-qam", "two"]);
+    const job = work("acme/router", nativePath(`${w}/dev/shop/route/main`, os));
+    const t = await prepareWork(job, [`${w}/dev`], w, os);
+    assertEq(t.dir, nativePath(`${w}/dev/shop/route/branches/s1-fix`, os));
+    assertEq(`${t.branch} ${t.base} ${t.cloned} ${t.note}`, "crew/s1-fix origin/trunk false ");
+    assertEq(readFileSync(`${joinPath("/", t.dir)}/a.txt`), "two");
+    assertEq(sh(t.dir, ["branch", "--show-current"]), "crew/s1-fix");
+    // The clone is as it was.
+    assertEq(sh(`${w}/dev/shop/route/main`, ["branch", "--show-current"]), "trunk");
+    assertEq(readFileSync(`${w}/dev/shop/route/main/mine.txt`), "mine");
+    assertEq(readFileSync(`${w}/dev/shop/route/main/a.txt`), "one");
+    assert(treeText("acme/router", t).includes("crew/s1-fix"));
+    // The same name again gets another place.
+    assertEq((await prepareWork(job, [`${w}/dev`], w, os)).branch, "crew/s1-fix-2");
+    // Offline: from what is here, and said.
+    sh(`${w}/dev/shop/route/main`, ["remote", "set-url", "origin", `${w}/gone`]);
+    const off = await prepareWork(job, [`${w}/dev`], w, os);
+    assertEq(off.branch, "crew/s1-fix-3");
+    assert(off.note.includes("could not fetch"), off.note);
+    // The clone itself.
+    job.tree = false;
+    assertEq((await prepareWork(job, [`${w}/dev`], w, os)).dir, nativePath(`${w}/dev/shop/route/main`, os));
+    // Never inside another checkout, never outside the roots.
+    job.tree = true;
+    job.layout.main = "{repo}/elsewhere";
+    job.layout.folder = "shop/route/main/sub";
+    let why = "";
+    try {
+      await prepareWork(job, [`${w}/dev`], w, os);
+    } catch (e) {
+      why = e.message;
+    }
+    assert(why.includes("inside the checkout"), why);
+    // A folder with something else in it isn't cloned into, and stays.
+    mkdirSync(`${w}/dev/shop/store/main`, { recursive: true });
+    writeFileSync(`${w}/dev/shop/store/main/keep.txt`, "keep");
+    why = "";
+    try {
+      await prepareWork(work("acme/store", "", [`${w}/dev/shop`]), [`${w}/dev`], w, os);
+    } catch (e) {
+      why = e.message;
+    }
+    assert(why.includes("something else"), why);
+    assertEq(readDirSync(`${w}/dev/shop/store`).join(), "main");
+    assert(existsSync(`${w}/dev/shop/store/main/keep.txt`));
+    // Where new ones go: the project's folder here, else what it names, else its own name.
+    assertEq(projectFolder(work("acme/new", "", ["Z:\\x", `${w}/dev/shop`]), "", [`${w}/dev`], w).base, `${w}/dev/shop`);
+    assertEq(projectFolder(work("acme/new", "", [`${w}/dev/shop`], "a/b"), "", [`${w}/dev`], w).base, `${w}/dev/a/b`);
+    assertEq(projectFolder(work("acme/new"), "", [`${w}/dev`], w).base, `${w}/dev/shop`);
+    const near = work("acme/new");
+    near.project = "other";
+    near.like = [{ repo: "acme/router", dir: nativePath(`${w}/dev/shop/route/main`, os) }];
+    assertEq(projectFolder(near, "", [`${w}/dev`], w).base, `${w}/dev/shop`);
+    // A project folder that is a checkout itself doesn't get others in it.
+    assertEq(projectFolder(work("acme/new", "", [`${w}/dev/shop/route/main`]), "", [`${w}/dev`], w).base, `${w}/dev/shop`);
+  } finally {
+    removeSync(w, { recursive: true });
+  }
+}
+
+function fleet(): Store {
+  const st = new Store(emptyState());
+  for (const n of ["pc", "mac"]) {
+    const r = runnerJoin(st, n, n, n === "pc" ? "win32" : "darwin", ["/w"], true, [], 0, ["work"], []);
+    r.trees = true;
+  }
+  addProject(st, OPERATOR, "shop", "Shop", "acme/core", [], "", 1, [{ repo: "router", follow: "on" }]);
+  foundOn(st, "mac", [{ repo: "acme/router", dir: "/w/router/main", note: "", others: [] }, { repo: "acme/core", dir: "/w/core/main", note: "", others: [] }], 1);
+  foundOn(st, "pc", [{ repo: "acme/router", dir: "", note: "", others: [] }, { repo: "acme/core", dir: "C:\\w\\core", note: "", others: [] }], 1);
+  return st;
+}
+
+export function test_a_session_in_a_repository() {
+  const st = fleet();
+  // Two machines run, one has it.
+  const s = spawnSession(st, OPERATOR, null, null, "", "Fix the redirect", "", "", "", 2, "", false, "", [], "", false, "", "shop", "", false, "acme/router");
+  assertEq(s.runner, "mac");
+  assertEq(s.repo ?? "", "acme/router");
+  const c = takeCommands(st, "mac")[0];
+  assertEq(c.work?.main ?? "", "/w/router/main");
+  assertEq(c.work?.name ?? "", "s1-fix-the-redirect");
+  assertEq((c.work?.like ?? []).map((x) => x.repo).join(), "acme/core");
+  assertEq(taskRow(st, st.s.tasks[0]).repo ?? "", "acme/router");
+  // It got its folder: that is where it is resumed, and it is told so again.
+  report(st, "mac", s.id, [], "", "", -1.0, "", "/w/router/branches/s1", 3, "", -1, [], -1, 0, 0, "", { dir: "/w/router/branches/s1", main: "/w/router/main", branch: "crew/s1", base: "origin/main", cloned: false, note: "" });
+  report(st, "mac", s.id, [], "idle", "abc", -1.0, "", "", 3);
+  assertEq(s.dir, "/w/router/branches/s1");
+  assert(s.work == null);
+  const h = handoff(st, s.agent, "notes", "mac", null, "work", "", "", "", false, 4);
+  assertEq(h.successor.dir, "/w/router/branches/s1");
+  assertEq(h.successor.repo ?? "", "acme/router");
+  const again = takeCommands(st, "mac").filter((x) => x.kind === "start")[0];
+  assert(again.work == null);
+}
+
+export function test_stopping_one_whose_folder_is_being_made() {
+  const st = fleet();
+  const s = spawnSession(st, OPERATOR, "pc", null, "", "Fix it", "", "", "", 2, "", false, "", [], "", false, "", "shop", "", false, "acme/router");
+  assertEq(takeCommands(st, "pc").length, 1);
+  stop(st, OPERATOR, s.id, 3);
+  assertEq(takeCommands(st, "pc")[0].kind, "stop");
+  report(st, "pc", s.id, [], "exited", "", -1.0, "stopped before it started", "", 4);
+  assertEq(s.status, "exited");
+}
+
+export function test_a_task_about_a_repository() {
+  const st = fleet();
+  const t = st.post(OPERATOR, "Faster matching", "", null, null, [], 2, "", "shop", "acme/router");
+  const s = spawnForTask(st, OPERATOR, t.id, null, null, "", "", "", "", false, 3, "", t.repo ?? "");
+  assertEq(s.repo ?? "", "acme/router");
+  assertEq(s.runner, "mac");
+  assertEq(st.s.tasks.length, 1);
+}
+
+export function test_an_older_runner_is_not_asked() {
+  const st = fleet();
+  for (const r of st.runners) {
+    r.trees = false;
+  }
+  assert(refused(() => { spawnSession(st, OPERATOR, "mac", null, "", "x", "", "", "", 2, "", false, "", [], "", false, "", "shop", "", false, "acme/router"); }).includes("too old"));
+  assert(refused(() => { askClone(st, OPERATOR, st.project("shop") as Project, "router", "pc"); }).includes("too old"));
+}
+
+export function test_cloning_one() {
+  const st = fleet();
+  const p = st.project("shop") as Project;
+  assert(refused(() => { askClone(st, OPERATOR, p, "router", "mac"); }).includes("already"));
+  askClone(st, OPERATOR, p, "router", "pc");
+  const c = takeCommands(st, "pc")[0];
+  assertEq(`${c.kind} ${c.work?.repo ?? ""}`, "clone acme/router");
+  const nothing = [{ repo: "acme/router", dir: "", note: "", others: [] as string[] }];
+  foundOn(st, "pc", nothing, 3);
+  const at = (): string => (st.s.repoAt ?? []).filter((x) => x.runner === "pc" && x.repo === "acme/router").map((x) => `${x.dir}|${x.note}`).join();
+  assertEq(at(), `|${CLONING}`);
+  cloned(st, "pc", "acme/router", "", "cannot clone acme/router: no access", 4);
+  foundOn(st, "pc", nothing, 5);
+  assertEq(at(), "|cannot clone acme/router: no access");
+  askClone(st, OPERATOR, p, "router", "pc");
+  cloned(st, "pc", "acme/router", "C:\\w\\router\\main", "", 6);
+  assertEq(at(), "C:\\w\\router\\main|");
+  assertEq(st.s.repoLook ?? 0, 6);
+}

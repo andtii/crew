@@ -16,7 +16,7 @@ import { PrRow } from "./prs";
 import { mkdirSync, realpathSync, readDirSync, statSync } from "velt/fs";
 import { exec } from "velt/process/child";
 import { CloudStart, Session, Runner, Alert, HandoffRecord, LoginRecord, Memory, Question, Share, ProjectRepo, RepoPlace, Preview } from "./store";
-import { ProjectRow, Moved, ProjectPatch } from "./projects";
+import { ProjectRow, Moved, ProjectPatch, LayoutPatch } from "./projects";
 import { SetupPlan, SetupDone } from "./setup";
 import { optionOf, durationMs } from "./questions";
 import { Todo } from "./todos";
@@ -58,6 +58,8 @@ Who you are (stored per directory; or --as <name> / CREW_AS):
 
 Tasks:
   crew post <title> [--body <text> | --body-file <f>] [--to <name>|coordinator] [--os darwin|linux|win32] [--tags a,b] [--model m]
+            [--repo <r>]          which of the project's repositories it is about: a session started for it
+                                  gets a worktree there
   crew tasks [--all]              open and claimed tasks (--all: finished ones too); every session started
                                   with crew spawn has one, which crew keeps
   crew show <id>                  a task with its notes and result
@@ -236,6 +238,9 @@ The coordinator and memory:
                                   a cloud session's chat (its hooks send it), a message into it
                                   (through its runner), stop (it pushes, reports and leaves),
                                   off the hub once it ended; archiving it is on claude.ai only
+  crew spawn ... --repo <r>       in one of the project's repositories, in a git worktree of its own on a
+                                  new branch; the machine that has it, or --on; cloned when it isn't
+                                  there. --no-worktree: in the machine's main checkout
   crew spawn --task <id> [...]    a session for task #id: its brief, its model; the task is assigned to it
   crew spawn ... --coordinator    start the coordinator: one at a time, joins as maintainer and
                                   github (or --tags), passes the role on when it hands over
@@ -282,6 +287,11 @@ subscriptions are shared; a hub with none works as one):
                                   [--at router=pc:work/router] where one is on a machine (absolute, ~/x, or
                                   within the runner's first root), when crew picks the wrong folder;
                                   nothing after the : = find it again
+                                  [--folder work/shop] [--clones {repo}/main]
+                                  [--worktrees {repo}/branches/{name}] [--branches crew/{name}]
+                                  where crew puts new clones and worktrees, relative, the same on every
+                                  machine; default puts one back
+  crew repos clone <r> --on <m>   clones one of them on a machine that hasn't it, in the project's folder
   crew repos [--look]             your project's repositories and the folder each machine has them in,
                                   found by their remotes' addresses; --look: look again now
   crew project move <session|agent|c<n>> <id>   with the sessions it started and their tasks
@@ -370,6 +380,11 @@ function parser(): ArgParser {
     .option("drop-repos", {})
     .option("at", {})
     .flag("look", {})
+    .flag("no-worktree", {})
+    .option("folder", {})
+    .option("clones", {})
+    .option("worktrees", {})
+    .option("branches", {})
     .option("dirs", {})
     .option("drop-dirs", {})
     .option("between", {})
@@ -428,6 +443,7 @@ function stamp(ms: i64): string {
 function taskLine(t: Task): string {
   const where: string[] = [];
   if (t.to != null) where.push(t.to === "coordinator" ? "for the coordinator to hand on" : `to ${t.to}`);
+  if ((t.repo ?? "") !== "") where.push(t.repo ?? "");
   if ((t.model ?? "") !== "") where.push(`model ${t.model ?? ""}`);
   if (t.os != null) where.push(t.os);
   if (t.tags.length > 0) where.push(`[${t.tags.join(",")}]`);
@@ -845,6 +861,16 @@ function movedText(m: Moved, name: string): string {
   return out.join("\n");
 }
 
+// What of the layout was given; "default" puts one back.
+function layoutArg(a: ParsedArgs): LayoutPatch {
+  const out: LayoutPatch = {};
+  if (a.get("folder") != null) out.folder = noneOr(a.get("folder") ?? "");
+  if (a.get("clones") != null) out.main = noneOr(a.get("clones") ?? "");
+  if (a.get("worktrees") != null) out.tree = noneOr(a.get("worktrees") ?? "");
+  if (a.get("branches") != null) out.branch = noneOr(a.get("branches") ?? "");
+  return out;
+}
+
 // "router=pc:D:/work/router" as a place; nothing after the machine: found again.
 function placesArg(v: string | null): RepoPlace[] {
   return tagList(v).map((x) => {
@@ -920,6 +946,7 @@ async function projectCommand(a: ParsedArgs): Promise<void> {
         throw new UsageError("crew project set <id> [--name N] [--repo r] [--repos b,c=quiet] [--drop-repos b] [--dirs a,b] [--drop-dirs a] [--between coordinators|ask|none]");
       }
       const patch: ProjectPatch = { name: a.get("name") ?? "", addDirs: tagList(a.get("dirs")), dropDirs: tagList(a.get("drop-dirs")), follow: a.get("prs") ?? "", addRepos: reposArg(a.get("repos"), ""), dropRepos: tagList(a.get("drop-repos")), addPlaces: placesArg(a.get("at")) };
+      patch.setLayout = layoutArg(a);
       if (a.get("repo") != null) patch.repo = a.get("repo") ?? "";
       if (a.get("between") != null) patch.between = a.get("between") ?? "";
       if (a.get("shares") != null) patch.shares = sharesOf(a.get("shares") ?? "");
@@ -1187,9 +1214,9 @@ async function run(argv: string[]): Promise<void> {
         dir: a.get("dir") ?? "", mode: a.get("mode") ?? "", model: a.get("model") ?? "", title: a.get("title") ?? "",
         profile: a.get("profile") ?? "", force: a.flag("force"), effort: a.get("effort") ?? "",
         role: a.flag("coordinator") ? "coordinator" : "", tags: tagList(a.get("tags")), keep: a.flag("keep"),
-        task: a.getInt("task") ?? 0, project: a.get("in") ?? "", engine: a.get("engine") ?? "",
+        task: a.getInt("task") ?? 0, project: a.get("in") ?? "", engine: a.get("engine") ?? "", repo: a.get("repo") ?? "", here: a.flag("no-worktree"),
       }));
-      console.log(`${s.id} queued on ${s.runner}${(s.project ?? "") !== "" ? ` for ${s.project ?? ""}` : ""} (${(s.engine ?? "") === "codex" ? "Codex, " : ""}mode ${s.mode}${(s.profile ?? "") !== "" ? `, profile ${s.profile ?? ""}` : ""}); it joins the crew as ${s.agent}. Its replies arrive on your watch as SESSION lines; crew log ${s.id} shows it all`);
+      console.log(`${s.id} queued on ${s.runner}${(s.repo ?? "") !== "" ? ` in ${a.flag("no-worktree") ? "" : "a worktree of "}${s.repo ?? ""}` : ""}${(s.project ?? "") !== "" ? ` for ${s.project ?? ""}` : ""} (${(s.engine ?? "") === "codex" ? "Codex, " : ""}mode ${s.mode}${(s.profile ?? "") !== "" ? `, profile ${s.profile ?? ""}` : ""}); it joins the crew as ${s.agent}. Its replies arrive on your watch as SESSION lines; crew log ${s.id} shows it all`);
       return;
     }
     case "started": {
@@ -1518,6 +1545,17 @@ async function run(argv: string[]): Promise<void> {
       return;
     }
     case "repos": {
+      if ((a.positionals[1] ?? "") === "clone") {
+        // crew repos clone <repository> --on <runner>
+        const word = a.positionals[2] ?? "";
+        const on = a.get("on") ?? "";
+        if (word === "" || on === "") {
+          throw new UsageError("crew repos clone <repository> --on <runner>");
+        }
+        await call({ op: "repo-clone", as: whoAmI(asFlag), viewer: viewer(asFlag), repo: word, on, project: a.get("in") ?? "" });
+        console.log(`asked ${on} to clone ${word}: a line on your watch says how it went (crew repos shows it too)`);
+        return;
+      }
       if (a.flag("look")) {
         await call({ op: "repos-look", as: asFlag ?? "", viewer: viewer(asFlag) });
         console.log("asked the machines to look again (up to a minute): crew repos shows what they find");
@@ -1904,7 +1942,7 @@ async function run(argv: string[]): Promise<void> {
       const t = JSON.parse<Task>(
         await call({
           op: "post", as: whoAmI(asFlag), title, body,
-          to: a.get("to") ?? "", os: a.get("os") ?? "", tags: tagList(a.get("tags")), model: a.get("model") ?? "", project: a.get("in") ?? "",
+          to: a.get("to") ?? "", os: a.get("os") ?? "", tags: tagList(a.get("tags")), model: a.get("model") ?? "", project: a.get("in") ?? "", repo: a.get("repo") ?? "",
         }),
       );
       console.log(`posted #${t.id}: ${t.title}`);
