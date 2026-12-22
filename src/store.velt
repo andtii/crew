@@ -1276,7 +1276,7 @@ export class Store {
     }
     if (isGroup(to)) {
       if (groupName(to) === "") {
-        throw new CrewError(400, `${to}: name the tag or machine (tag:mac, machine:andii-alien01)`);
+        throw new CrewError(400, `${to}: name the tag or machine (tag:mac, machine:windows-pc-01)`);
       }
       if (this.s.agents.filter((a) => a.name !== from && inGroup(a, to) && (!on || scope === "" || this.projectOf(a.name) === scope)).length === 0) {
         throw new CrewError(404, `nobody in ${to}${on && scope !== "" ? ` in ${this.projectName(scope)}` : ""} (crew who lists names, tags and machines)`);

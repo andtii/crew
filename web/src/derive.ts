@@ -22,7 +22,7 @@ export function tileOf(id: string | undefined): Tile {
 
 // ---------- names ----------
 
-/** "s657" for andii-alien01-s657; a cloud or terminal session keeps its crew name. */
+/** "s657" for windows-pc-01-s657; a cloud or terminal session keeps its crew name. */
 export function short(name: string | null | undefined): string {
     if (!name) return '';
     if (name === OPERATOR) return 'you';

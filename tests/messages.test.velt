@@ -4,7 +4,7 @@ function setUp(): Store {
   const st = new Store(emptyState());
   st.join("mac-s11", "Mac.lan", "darwin", ["mac", "trusted"], "/x", 0);
   st.join("mac-3653", "Mac.lan", "darwin", ["mac", "trusted"], "/x", 0);
-  st.join("andii-alien01-s2", "ANDII-ALIEN01", "win32", ["windows"], "C:/x", 0);
+  st.join("windows-pc-01-s2", "WINDOWS-PC-01", "win32", ["windows"], "C:/x", 0);
   st.join("cloud-1", "runsc", "linux", ["cloud", "linux"], "/x", 0);
   return st;
 }
@@ -17,11 +17,11 @@ function heard(st: Store, name: string): string {
 export function test_group_messages() {
   const st = setUp();
   st.send("mac-s11", "tag:mac", "heavy?", 1);
-  st.send("andii-alien01-s2", "machine:mac", "mac only", 2);
-  st.send("mac-3653", "machine:andii-alien01", "pc only", 3);
+  st.send("windows-pc-01-s2", "machine:mac", "mac only", 2);
+  st.send("mac-3653", "machine:windows-pc-01", "pc only", 3);
   assertEq(heard(st, "mac-s11"), "mac only");
   assertEq(heard(st, "mac-3653"), "heavy?,mac only");
-  assertEq(heard(st, "andii-alien01-s2"), "pc only");
+  assertEq(heard(st, "windows-pc-01-s2"), "pc only");
   assertEq(heard(st, "cloud-1"), "");
   let none = false;
   try {

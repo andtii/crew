@@ -1,8 +1,8 @@
 import { parseSessionFile, sessionFileText, isSession, descendants } from "../src/leftovers";
 
 export function test_session_file_round_trip() {
-  const l = parseSessionFile("s7", sessionFileText(4242, "andii-alien01-s7"));
-  assertEq(`${l.session}:${l.pid}:${l.agent}`, "s7:4242:andii-alien01-s7");
+  const l = parseSessionFile("s7", sessionFileText(4242, "windows-pc-01-s7"));
+  assertEq(`${l.session}:${l.pid}:${l.agent}`, "s7:4242:windows-pc-01-s7");
   assertEq(parseSessionFile("s1", "").pid, -1);
   assertEq(parseSessionFile("s1", "garbage\n").pid, -1);
   assertEq(parseSessionFile("s1", "12").agent, "");

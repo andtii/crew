@@ -100,9 +100,9 @@ export function test_old_header_titles_are_fixed() {
   const st = new Store(emptyState());
   runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
   const a = spawnSession(st, "lead", "mac", null, "", "x", "", "", "", 0);
-  a.title = "#8 28s ago: andii-alien01-s4 (s4) -> mac-s26 (s26 on mac/claude2)  tasks #258...";
-  a.lines[0].text = "#8 28s ago: andii-alien01-s4 (s4) -> mac-s26 (s26 on mac/claude2)  tasks #258  sessions -\n\nTokio track C: rebase #3798";
-  const b = spawnSession(st, "lead", "mac", null, "", "y", "", "", `continues ${a.id}: #8 28s ago: andii-alien01-s4 (s4) -> mac-s26 (s26 on mac/claude2)...`, 0);
+  a.title = "#8 28s ago: windows-pc-01-s4 (s4) -> mac-s26 (s26 on mac/claude2)  tasks #258...";
+  a.lines[0].text = "#8 28s ago: windows-pc-01-s4 (s4) -> mac-s26 (s26 on mac/claude2)  tasks #258  sessions -\n\nTokio track C: rebase #3798";
+  const b = spawnSession(st, "lead", "mac", null, "", "y", "", "", `continues ${a.id}: #8 28s ago: windows-pc-01-s4 (s4) -> mac-s26 (s26 on mac/claude2)...`, 0);
   const c = spawnSession(st, "lead", "mac", null, "", "z", "", "", "fix #12: the flaky test", 0);
   assertEq(fixTitles(st), 2);
   assertEq(st.sessions[0].title, "continues s4: Tokio track C: rebase #3798");
@@ -130,9 +130,9 @@ export function test_a_message_ends_winding_down() {
 export function test_live_header_titles() {
   const st = new Store(emptyState());
   runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 0);
-  const a = spawnSession(st, "lead", "pc", null, "", "x", "", "", "#8 28s ago: andii-alien01-s4 (s4) -> mac-s26 (s26 on mac/claude2) tasks #258...", 0);
+  const a = spawnSession(st, "lead", "pc", null, "", "x", "", "", "#8 28s ago: windows-pc-01-s4 (s4) -> mac-s26 (s26 on mac/claude2) tasks #258...", 0);
   a.lines = [];
-  spawnSession(st, "lead", "pc", null, "", "y", "", "", "continues s41: #19 7s ago: mac-s39 (s39) -> andii-alien01-s40 (s40 on andii-alien01/claude3)...", 0);
+  spawnSession(st, "lead", "pc", null, "", "y", "", "", "continues s41: #19 7s ago: mac-s39 (s39) -> windows-pc-01-s40 (s40 on windows-pc-01/claude3)...", 0);
   assertEq(fixTitles(st), 2);
   assertEq(st.sessions[0].title, "continues s4");
   assertEq(st.sessions[1].title, "continues s41");
