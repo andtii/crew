@@ -1,0 +1,137 @@
+import { mkdirSync, writeFileSync, removeSync, realpathSync } from "velt/fs";
+import { tmpdir, platform } from "velt/os";
+import { remoteKey, remotesOf, joinPath, placeOf, nativePath, pickCheckout, findCheckouts, Checkout, WantedRepo, FoundRepo } from "../src/checkouts";
+import { emptyState, Store, OPERATOR } from "../src/store";
+import { runnerJoin, forgetRunner } from "../src/fleet";
+import { addProject, patchProject } from "../src/projects";
+import { wantedOn, foundOn, repoInfo } from "../src/repos";
+
+export function test_remote_addresses() {
+  for (const u of ["https://github.com/Acme/Router.git", "https://token@github.com/acme/router", "git@github.com:acme/router.git", "ssh://git@github.com:22/acme/router.git", "work-host:acme/router", "https://git.example.org/acme/router/"]) {
+    assertEq(remoteKey(u), "acme/router", u);
+  }
+  for (const u of ["", "/srv/acme/router", "../acme/router", "C:\\work\\acme\\router", "C:/work/acme/router", "file:///srv/acme/router", "https://github.com/acme"]) {
+    assertEq(remoteKey(u), "", u);
+  }
+}
+
+export function test_origin_comes_first() {
+  const c = `[core]\n\turl = https://x.org/not/this\n[remote "upstream"]\n\turl = https://github.com/acme/router\n[remote "origin"]\r\n\turl = git@github.com:ann/router.git\r\n\tfetch = +refs\n[branch "main"]\n\tremote = origin\n`;
+  assertEq(remotesOf(c).join(" "), "ann/router acme/router");
+  assertEq(remotesOf("[core]\n\tbare = false\n").length, 0);
+}
+
+export function test_paths_of_every_system() {
+  assertEq(joinPath("/work/a", "../b/./c"), "/work/b/c");
+  assertEq(joinPath("C:\\work\\a", "..\\b"), "C:/work/b");
+  assertEq(joinPath("/x", "D:\\y"), "D:/y");
+  assertEq(joinPath("/x", "\\\\server\\share\\y"), "//server/share/y");
+  assertEq(placeOf("~/dev/x", ["/srv"], "/home/ann"), "/home/ann/dev/x");
+  assertEq(placeOf("~", ["/srv"], "/home/ann"), "/home/ann");
+  assertEq(placeOf("dev/x", ["/srv", "/other"], "/home/ann"), "/srv/dev/x");
+  assertEq(placeOf("dev/x", ["C:\\work"], "C:\\Users\\ann"), "C:/work/dev/x");
+  assertEq(placeOf("dev/x", [], "/home/ann"), "/home/ann/dev/x");
+  assertEq(nativePath("C:/work/x", "win32"), "C:\\work\\x");
+  assertEq(nativePath("/work/x", "linux"), "/work/x");
+}
+
+export function test_which_of_several() {
+  const all: Checkout[] = [
+    { dir: "/w/router", keys: ["ann/router", "acme/router"], linked: false },
+    { dir: "/w/old/copies/router", keys: ["acme/router"], linked: false },
+    { dir: "/w/shop/branches/fix", keys: ["acme/router"], linked: true },
+    { dir: "/w/shop/deep/router/main", keys: ["acme/router"], linked: false },
+    { dir: "/w/blog", keys: ["acme/blog"], linked: false },
+  ];
+  assertEq(pickCheckout(all, "acme/router", []).map((c) => c.dir)[0], "/w/old/copies/router");
+  assertEq(pickCheckout(all, "acme/router", ["/w/shop"]).map((c) => c.dir)[0], "/w/shop/deep/router/main");
+  assertEq(pickCheckout(all, "acme/router", []).length, 4);
+  assertEq(pickCheckout(all, "acme/none", []).length, 0);
+}
+
+function repoAt(dir: string, url: string): void {
+  mkdirSync(`${dir}/.git`, { recursive: true });
+  writeFileSync(`${dir}/.git/config`, `[remote "origin"]\n\turl = ${url}\n`);
+}
+
+// A worktree of the repository at `of`, as git writes it.
+function worktreeAt(dir: string, of: string, name: string): void {
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(`${of}/worktrees/${name}`, { recursive: true });
+  writeFileSync(`${dir}/.git`, `gitdir: ${of}/worktrees/${name}\n`);
+  writeFileSync(`${of}/worktrees/${name}/commondir`, "../..\n");
+}
+
+function want(repo: string, dir: string = "", under: string[] = []): WantedRepo {
+  return { repo, dir, under };
+}
+
+export async function test_finds_them_on_disk() {
+  const top = joinPath("/", realpathSync(tmpdir())).replace("//?/", "");
+  const w = `${top}/crew-checkouts-${Date.now()}`;
+  const os = platform();
+  try {
+    repoAt(`${w}/shop/core/main`, "https://github.com/acme/core.git");
+    repoAt(`${w}/any-name`, "git@github.com:acme/router.git");
+    worktreeAt(`${w}/shop/core/branches/fix`, `${w}/shop/core/main/.git`, "fix");
+    // Only worktrees of a bare repository.
+    mkdirSync(`${w}/docs/.bare`, { recursive: true });
+    writeFileSync(`${w}/docs/.git`, "gitdir: ./.bare\n");
+    writeFileSync(`${w}/docs/.bare/config`, `[core]\n\tbare = true\n[remote "origin"]\n\turl = https://github.com/acme/docs\n`);
+    worktreeAt(`${w}/docs/trunk`, `${w}/docs/.bare`, "trunk");
+    // Not looked into: another checkout, and what holds others' code.
+    repoAt(`${w}/any-name/inner`, "https://github.com/acme/inner");
+    repoAt(`${w}/node_modules/dep`, "https://github.com/acme/dep");
+    repoAt(`${w}/copy/core`, "https://github.com/acme/core");
+    const found = await findCheckouts([
+      want("acme/core", "", ["Z:\\elsewhere\\shop", `${w}/shop`]), want("acme/router"), want("acme/docs"), want("acme/inner"), want("acme/dep"),
+      want("acme/store", "any-name"), want("acme/router", "any-name"), want("acme/gone", "nowhere"), want("acme/out", top),
+    ], [w], w, os);
+    const at = (p: string): string => nativePath(`${w}/${p}`, os);
+    assertEq(found[0].dir, at("shop/core/main"));
+    assertEq(found[0].others.join(" "), at("copy/core"));
+    assertEq(found[1].dir, at("any-name"));
+    assertEq(found[2].dir, at("docs/trunk"));
+    assertEq(found[3].dir, "");
+    assertEq(found[4].dir, "");
+    assertEq(found[5].note, "a checkout of acme/router");
+    assertEq(found[6].note, "");
+    assertEq(found[7].note, "no such folder");
+    assert(found[8].note.includes("outside the folders"), found[8].note);
+  } finally {
+    removeSync(w, { recursive: true });
+  }
+}
+
+export function test_the_hub_keeps_what_the_machines_say() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "pc", "win32", ["C:/work"], true, [], 0, ["work"], []);
+  runnerJoin(st, "mac", "mac", "darwin", ["/Users/ann"], true, [], 0, ["work"], []);
+  addProject(st, OPERATOR, "shop", "Shop", "Acme/Core", ["C:\\work\\shop"], "", 1, [{ repo: "router", follow: "quiet" }]);
+  patchProject(st, OPERATOR, "shop", { addPlaces: [{ repo: "router", runner: "pc", dir: "odd/router" }] });
+  assertEq(wantedOn(st, "pc").repos.map((r) => `${r.repo}=${r.dir}`).join(" "), "acme/core= acme/router=odd/router");
+  assertEq(wantedOn(st, "mac").repos[1].dir, "");
+  assertEq(wantedOn(st, "pc").repos[0].under.join(), "C:\\work\\shop");
+  const found: FoundRepo[] = [{ repo: "acme/core", dir: "C:\\work\\core", note: "", others: [] }, { repo: "acme/router", dir: "", note: "", others: [] }];
+  assert(foundOn(st, "pc", found, 5));
+  assert(!foundOn(st, "pc", found, 6));
+  assert(!foundOn(st, "nobody", found, 6));
+  const p = st.project("shop");
+  if (p == null) {
+    throw new Error("no shop");
+  }
+  const info = repoInfo(st, p);
+  assertEq(info[0].at[0].dir, "C:\\work\\core");
+  assertEq(info[0].at[0].looked, 6);
+  assertEq(info[0].at[1].looked, 0);
+  assert(info[1].at[0].said && !info[1].at[1].said);
+  // Found again: nothing said for it any more.
+  patchProject(st, OPERATOR, "shop", { addPlaces: [{ repo: "router", runner: "pc", dir: "" }] });
+  assertEq((p.places ?? []).length, 0);
+  // A repository that leaves takes its places along, and so does a machine.
+  patchProject(st, OPERATOR, "shop", { addPlaces: [{ repo: "router", runner: "pc", dir: "x" }, { repo: "core", runner: "pc", dir: "y" }] });
+  patchProject(st, OPERATOR, "shop", { dropRepos: ["router"] });
+  assertEq((p.places ?? []).map((x) => x.repo).join(), "acme/core");
+  forgetRunner(st, "pc", 10000000);
+  assertEq((p.places ?? []).length + (st.s.repoAt ?? []).length, 0);
+}

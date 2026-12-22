@@ -134,7 +134,7 @@ export function Nav() {
                 </button>
                 {repo.value && (
                     <div>
-                        <div class="dim xs">{reposOf(ui.project).length > 1 ? 'Main repository' : 'Repository'}</div>
+                        <div class="dim xs">{ui.project && reposOf(ui.project).length > 1 ? 'Main repository' : 'Repository'}</div>
                         <a class="mono xs" href={`https://github.com/${repo.value}`} target="_blank" rel="noreferrer">
                             {repo.value}
                         </a>

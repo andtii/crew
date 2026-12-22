@@ -5,7 +5,8 @@
 // Numbers repeat across repositories, so one that isn't the project's main repository is written
 // with its name: `#12` is the main one's, `router#12` another's, `owner/router#12` anyone's.
 
-import { Store, Project, ProjectRepo, CrewError, repoKey, repoName } from "./store";
+import { Store, Project, ProjectRepo, RepoPlace, RepoAt, CrewError, repoKey, repoName } from "./store";
+import { WantedRepo, FoundRepo } from "./checkouts";
 
 function own(x: string): string {
   return x.split("").join("");
@@ -128,4 +129,81 @@ export function prRef(x: string): { repo: string; n: i64 } {
   const digits = cut < 0 ? x : x.slice(cut + 1);
   const number = digits !== "" && digits.split("").every((c) => "0123456789".includes(c));
   return { repo: cut > 0 ? x.slice(0, cut) : "", n: number ? (parseInt(digits, 10) as i64) : 0 };
+}
+
+// ---- where they are ----
+
+export type RepoWants = { repos: WantedRepo[]; look: i64 };
+
+/// What a runner should look for: every project's repositories, except archived ones'.
+export function wantedOn(st: Store, runner: string): RepoWants {
+  const repos: WantedRepo[] = [];
+  for (const p of st.projects()) {
+    if ((p.archived ?? 0) > 0) {
+      continue;
+    }
+    for (const r of reposOf(p)) {
+      const k = repoKey(r.repo);
+      const said = (p.places ?? []).find((x) => x.runner === runner && repoKey(x.repo) === k);
+      repos.push({ repo: k, dir: said != null ? own(said.dir) : "", under: p.dirs.map((d) => own(d)) });
+    }
+  }
+  return { repos, look: st.s.repoLook ?? 0 };
+}
+
+/// Takes a runner's answer. Returns whether anything is different.
+export function foundOn(st: Store, runner: string, found: FoundRepo[], now: i64): bool {
+  const r = st.runners.find((x) => x.name === runner);
+  if (r == null) {
+    return false;
+  }
+  r.looked = now;
+  const mine: RepoAt[] = found.map((f) => ({ repo: own(f.repo), runner: own(runner), dir: own(f.dir), note: own(f.note), others: f.others.map((x) => own(x)) }));
+  const all = st.s.repoAt ?? [];
+  if (JSON.stringify(all.filter((x) => x.runner === runner)) === JSON.stringify(mine)) {
+    return false;
+  }
+  // Its own, and those of machines and repositories that are still here.
+  const kept = all.filter((x) => x.runner !== runner && st.projectForRepo(x.repo) !== "" && st.runners.some((y) => y.name === x.runner));
+  st.s.repoAt = [...kept, ...mine];
+  return true;
+}
+
+/// The places as they will be kept: only of the project's own repositories, one per machine.
+export function checkPlaces(p: Project, list: RepoPlace[], repos: ProjectRepo[], main: string): RepoPlace[] {
+  const keys = [repoKey(main), ...repos.map((r) => repoKey(r.repo))];
+  const out: RepoPlace[] = [];
+  for (const x of list) {
+    const k = x.repo.includes("/") ? repoKey(x.repo) : pickRepo(p, x.repo);
+    const at = x.runner.trim();
+    const others = out.filter((y) => y.repo !== k || y.runner !== at);
+    if (at !== "" && x.dir.trim() !== "" && keys.includes(k)) {
+      others.push({ repo: own(k), runner: own(at), dir: own(x.dir.trim()) });
+    }
+    out.splice(0, out.length);
+    for (const y of others) {
+      out.push(y);
+    }
+  }
+  return out;
+}
+
+export type RepoWhere = { runner: string; dir: string; note: string; others: string[]; said: bool; looked: i64 };
+export type RepoInfo = { repo: string; follow: string; main: bool; at: RepoWhere[] };
+
+/// A project's repositories and where every machine has them.
+export function repoInfo(st: Store, p: Project): RepoInfo[] {
+  return reposOf(p).map((r) => {
+    const k = repoKey(r.repo);
+    return {
+      repo: r.repo, follow: r.follow, main: k === repoKey(p.repo),
+      at: st.runners.map((m) => {
+        const f = (st.s.repoAt ?? []).find((x) => x.runner === m.name && x.repo === k);
+        return {
+          runner: own(m.name), dir: own(f?.dir ?? ""), note: own(f?.note ?? ""), others: (f?.others ?? []).map((x) => own(x)),
+          said: (p.places ?? []).some((x) => x.runner === m.name && repoKey(x.repo) === k), looked: m.looked ?? 0,
+        };
+      }),
+    };
+  });
 }

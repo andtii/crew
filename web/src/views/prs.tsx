@@ -59,7 +59,7 @@ const Row = (p: PrRow) => {
     const late = p.due && now.value - p.since > DAY;
     return (
         <a key={`${p.repo}#${p.number}`} class="pr line" href={prUrl(p) || undefined} target="_blank" rel="noreferrer">
-            <span class="mono sm accent pr-n ellipsis" title={p.repo || undefined}>{repoLabel(p.repo || st.repo)}#{p.number}</span>
+            <span class="mono sm accent pr-n ellipsis" title={p.repo || undefined}>{repoLabel(p.repo || st.repo) || (reposOf(ui.project).length > 1 ? shortRepo(p.repo || st.repo) : '')}#{p.number}</span>
             <span class="pr-main">
                 <span class="strong block">{t.areas.length > 0 ? `${t.areas.join(', ')}: ` : ''}{t.text}{t.ref ? ` (${t.ref})` : ''}</span>
                 <span class="sm muted">{markOf(p)}</span>

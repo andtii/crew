@@ -113,7 +113,10 @@ export function syncFor(project: string): { at: number; note: string; on: boolea
     if (!project) return { at: st.prsSyncedAt, note: st.prsSyncNote, on: st.repo !== '' };
     const xs = st.prSyncs.filter((y) => y.project === project);
     if (xs.length === 0) return { at: 0, note: '', on: false };
-    const note = xs.filter((x) => x.note).map((x) => { const l = repoLabel(x.repo, project); return l ? `${l}: ${x.note}` : x.note; }).join('; ');
+    // The same trouble everywhere (gh logged out) is said once.
+    const bad = xs.filter((x) => x.note);
+    const same = bad.length > 1 && bad.every((x) => x.note === bad[0].note);
+    const note = same ? bad[0].note : bad.map((x) => { const l = repoLabel(x.repo, project); return l ? `${l}: ${x.note}` : x.note; }).join('; ');
     // All of them were read since: the one that waited longest.
     return { at: Math.min(...xs.map((x) => x.at)), note, on: true };
 }

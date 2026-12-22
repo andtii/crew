@@ -142,7 +142,7 @@ async function projectsText(me: Agent): Promise<string> {
       return `The hub serves several projects (${all.map((p) => p.id).join(", ")}) and this folder is in none of them, so no messages or tasks reach you yet. If the user's work here belongs to one, ask which and run \`crew project use <id>\`; otherwise carry on without the crew.`;
     }
     const more = (mine.repos ?? []).slice(1).map((r) => r.repo);
-    const refs = more.length > 0 ? ` It has several repositories: ${mine.repo} is the main one, and ${more.join(", ")}. Write another one's numbers with its name, like ${shortRepo(more[0])}#12, in statuses, tasks, messages and crew pr mark: #12 alone is ${mine.repo}'s.` : "";
+    const refs = more.length > 0 ? ` It has several repositories: ${mine.repo} is the main one, and ${more.join(", ")}. Write another one's numbers with its name, like ${shortRepo(more[0])}#12, in statuses, tasks, messages and crew pr mark: #12 alone is ${mine.repo}'s. \`crew repos\` says where each machine has them.` : "";
     return `You work in the ${mine.name} project${mine.repo !== "" ? ` (${mine.repo})` : ""}: your messages, tasks, coordinator and memories are its own.${refs} Its rules: \`crew memory ${mine.id}/crew\`. Other projects on the hub (${all.filter((p) => p.id !== mine.id).map((p) => p.id).join(", ")}) are reached only coordinator to coordinator.`;
   } catch (e) {
     return "";

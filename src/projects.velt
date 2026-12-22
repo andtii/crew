@@ -6,16 +6,17 @@
 // on the way; the next ones take over what works in their folders or repository, and
 // `crew project move` the rest.
 
-import { Store, Project, ProjectRepo, CrewError, Session, CoordinatorSetup, Share, Memory, repoKey, repoName, fleetWide } from "./store";
+import { Store, Project, ProjectRepo, RepoPlace, CrewError, Session, CoordinatorSetup, Share, Memory, repoKey, repoName, fleetWide } from "./store";
 import { ended, setupOf, saveSetup, coordinatorOf, getMemory, modes, stop } from "./fleet";
 import { plainModel } from "./models";
-import { reposOf, checkRepos, checkFollow, pickRepo, withOwner } from "./repos";
+import { reposOf, checkRepos, checkFollow, checkPlaces, pickRepo, withOwner } from "./repos";
 
 export type ProjectRow = {
   id: string;
   name: string;
   repo: string;
   repos: ProjectRepo[]; // every one, the main one first
+  places: RepoPlace[]; // where a person said they are
   dirs: string[];
   between: string;
   coordinator: string; // its crew name, "" = none runs
@@ -42,6 +43,8 @@ export type ProjectPatch = {
   repos?: ProjectRepo[]; // the others, all of them
   addRepos?: ProjectRepo[]; // more of them, or another way to follow one
   dropRepos?: string[];
+  places?: RepoPlace[]; // where they are on a machine, all of them
+  addPlaces?: RepoPlace[]; // more of them, or another one; dir "" = find it
   dirs?: string[]; // all of them
   addDirs?: string[];
   dropDirs?: string[];
@@ -72,7 +75,7 @@ export function projectRows(st: Store): ProjectRow[] {
   return st.projects().map((p) => {
     const live = st.sessions.filter((x) => (x.project ?? "") === p.id && !ended(x));
     return {
-      id: p.id, name: p.name, repo: p.repo, repos: reposOf(p), dirs: p.dirs, between: p.between, coordinator: st.lead(p.id), setup: p.coordinator ?? null,
+      id: p.id, name: p.name, repo: p.repo, repos: reposOf(p), places: p.places ?? [], dirs: p.dirs, between: p.between, coordinator: st.lead(p.id), setup: p.coordinator ?? null,
       sessions: live.length as i64, working: live.filter((x) => x.status === "working").length as i64,
       members: st.s.agents.filter((a) => st.projectOf(a.name) === p.id).length as i64,
       tasks: st.s.tasks.filter((t) => (t.project ?? "") === p.id && (t.status === "open" || t.status === "claimed")).length as i64,
@@ -329,8 +332,10 @@ export function patchProject(st: Store, who: string, id: string, x: ProjectPatch
   if ((x.name ?? "").trim() !== "") {
     p.name = (x.name ?? "").trim();
   }
+  const places = checkPlaces(p, [...(x.places ?? p.places ?? []), ...(x.addPlaces ?? [])], others, repo);
   p.repo = repo;
   p.repos = others;
+  p.places = places;
   p.between = between;
   const dirs = (x.dirs ?? p.dirs).map((d) => d.trim()).filter((d) => d !== "" && !(x.dropDirs ?? []).includes(d));
   for (const d of x.addDirs ?? []) {

@@ -25,6 +25,7 @@ export type Project = {
   name: string; // Velt
   repo: string; // owner/name ("" = none); its main one where it has several
   repos?: ProjectRepo[]; // its other repositories (repos.velt)
+  places?: RepoPlace[]; // where a person said one is on a machine; the rest are found
   dirs: string[]; // its folders, on any machine: a session that joins from one belongs to it
   // What may cross to and from other projects' coordinators: "coordinators" | "ask" | "none".
   between: string;
@@ -49,6 +50,12 @@ export type Project = {
 // One more repository of a project. follow: its pull requests, as Project.follow ("on" | "quiet" |
 // "off").
 export type ProjectRepo = { repo: string; follow: string };
+
+// Where a repository is on a machine: said by a person (Project.places)...
+export type RepoPlace = { repo: string; runner: string; dir: string };
+// ...or as its runner reported it (checkouts.velt): dir "" = none there, note = what is wrong with
+// it, others = more checkouts of the same.
+export type RepoAt = { repo: string; runner: string; dir: string; note: string; others: string[] };
 
 // Sessions a machine keeps for a project.
 export type Share = { runner: string; max: i64 };
@@ -175,6 +182,7 @@ export type Runner = {
   profiles?: string[]; // the Claude Code profiles (subscriptions) it can start sessions under
   lastSeen: i64;
   version?: string; // the crew it runs (missing: older than updates from the dashboard)
+  looked?: i64; // when it last looked for the projects' repositories (missing: an older crew)
   build?: string; // its versions/<name> ("" = the installed binary)
   supervised?: bool; // under crew supervise: it can update itself and roll back
   previews?: bool; // it can open previews (preview.velt)
@@ -432,6 +440,8 @@ export type State = {
   prsSyncWanted?: bool; // crew prs --sync asked for one now
   prsSyncTriedAt?: i64; // the last try, failed or not
   prSyncs?: PrSync[]; // the other projects' repositories
+  repoAt?: RepoAt[]; // where the machines have the projects' repositories
+  repoLook?: i64; // when somebody last asked the machines to look again
   // Since when crew comments carry the <!-- crew --> marker (the hub's first start with it):
   // older comments can't be told apart, so they count as answered.
   prsMarkerSince?: i64;

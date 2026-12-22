@@ -20,7 +20,7 @@ import { MODEL_CHOICES, EFFORT_CHOICES, CODEX_EFFORT_CHOICES, codexModel, sessio
     type Preview,
     RpcError,
     type PrRow, type CoordinatorSetup, type Memory, type Question, type Todo, type CloudStart, type HubInfo , type Stats, type Projects, type ProjectRow, type PrSync,
-    type SetupPlan, type SetupDone, type ProjectPatch, type ProjectRepo, type Follow } from './api';
+    type SetupPlan, type SetupDone, type ProjectPatch, type ProjectRepo, type RepoPlace, type RepoAt, type Follow } from './api';
 import { refsIn } from './util';
 
 // A project's own pages, and the ones every project shares.
@@ -45,6 +45,7 @@ export const st = signal({
     prsSyncedAt: 0,
     prsSyncNote: '',
     prSyncs: [] as PrSync[],
+    repoAt: [] as RepoAt[],
     loaded: false, // the first snapshot is in
     coordinatorSetup: null as CoordinatorSetup | null,
     cloudStarts: [] as CloudStart[],
@@ -465,6 +466,7 @@ export async function refresh() {
     st.coordinatorTodos = s.coordinatorTodos ?? [];
     st.projects = s.projects ?? [];
     st.prSyncs = s.prSyncs ?? [];
+    st.repoAt = s.repoAt ?? [];
     st.publicUrl = s.publicUrl ?? '';
     st.previews = s.previews ?? [];
     st.defaultModel = s.defaultModel ?? '';
@@ -915,7 +917,7 @@ export async function copyMemoryTo(m: Memory, to: string) {
 
 // The settings page's draft: a copy of the project, saved as a whole.
 export const set = signal({
-    id: '', name: '', repo: '', follow: 'on' as Follow, repos: [] as ProjectRepo[], dirs: [] as string[], between: 'coordinators', shares: {} as Record<string, number>, some: false, profiles: [] as string[],
+    id: '', name: '', repo: '', follow: 'on' as Follow, repos: [] as ProjectRepo[], places: [] as RepoPlace[], dirs: [] as string[], between: 'coordinators', shares: {} as Record<string, number>, some: false, profiles: [] as string[],
     model: '', mode: '', cloudRepo: '', coOn: '', coDir: '', coProfile: '', coPrompt: '', coKeep: false, busy: false, saved: 0,
 });
 
@@ -924,7 +926,7 @@ export function openSettings() {
     if (!p) return;
     const c = p.setup;
     set.$set({
-        id: p.id, name: p.name, repo: p.repo, follow: p.follow, repos: reposOf(p.id).slice(p.repo ? 1 : 0).map((r) => ({ ...r })), dirs: [...p.dirs], between: p.between, shares: Object.fromEntries(p.shares.map((s) => [s.runner, s.max])),
+        id: p.id, name: p.name, repo: p.repo, follow: p.follow, repos: reposOf(p.id).slice(p.repo ? 1 : 0).map((r) => ({ ...r })), places: (p.places ?? []).map((x) => ({ ...x })), dirs: [...p.dirs], between: p.between, shares: Object.fromEntries(p.shares.map((s) => [s.runner, s.max])),
         some: p.profiles.length > 0, profiles: [...p.profiles], model: p.model, mode: p.mode, cloudRepo: p.cloudRepo,
         coOn: c?.runner ?? '', coDir: c?.dir ?? '', coProfile: c?.profile ?? '', coPrompt: c?.prompt ?? '', coKeep: c?.keep ?? false, busy: false, saved: 0,
     });
@@ -936,7 +938,7 @@ export async function saveSettings(ev?: Event) {
     if (!p || set.busy) return;
     set.busy = true;
     const patch: ProjectPatch = {
-        name: set.name, repo: set.repo.trim(), repos: set.repos.map((r) => ({ repo: r.repo.trim(), follow: r.follow })).filter((r) => r.repo), dirs: set.dirs.map((d) => d.trim()).filter(Boolean), between: set.between, follow: set.follow,
+        name: set.name, repo: set.repo.trim(), repos: set.repos.map((r) => ({ repo: r.repo.trim(), follow: r.follow })).filter((r) => r.repo), places: set.places.filter((x) => x.dir.trim()), dirs: set.dirs.map((d) => d.trim()).filter(Boolean), between: set.between, follow: set.follow,
         shares: Object.entries(set.shares).filter(([, max]) => max > 0).map(([runner, max]) => ({ runner, max })),
         profiles: set.some ? [...set.profiles] : [], model: set.model, mode: set.mode, cloudRepo: set.cloudRepo.trim(),
     };
