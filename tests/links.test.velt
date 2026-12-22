@@ -210,3 +210,18 @@ export function test_links_by_hand() {
   unlinkTask(st, OPERATOR, t.id, "router#9", 5);
   assertEq(refs(t), "acme/core#3");
 }
+
+// Listing a task whose pull request is in the ledger leaves the ledger's title whole: a string
+// freed there took the hub down (velt-lang/velt#5435).
+export function test_listing_links_leaves_the_ledger_whole() {
+  const st = setUp();
+  const title = "A title long enough to live on the heap, with ünïcode in it";
+  ledgerEvent(st, "pull_request", pr("opened", 41, "x", title, ""), 10, "", "acme/core");
+  const t = post(st, "a task", "see #41");
+  for (let i: i64 = 0; i < 2000; i++) {
+    const rows = linkRows(st, t);
+    assertEq(rows[0].title, title);
+    assertEq(rows[0].state, "REVIEW DUE");
+  }
+  assertEq((st.s.prs ?? [])[0].title, title);
+}
