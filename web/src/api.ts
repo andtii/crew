@@ -75,6 +75,14 @@ export type Task = {
     /** The model the session doing it should run ('' = the subscription's default). */
     model?: string;
     project?: string;
+    /** The session (s<n>, c<n>) started for it. */
+    session?: string;
+    /** Crew keeps it for that session: made when the session was started, closed when it is stopped. */
+    auto?: boolean;
+    /** How that session does: 'check' = it waits, or ended after its turn. */
+    phase?: '' | 'working' | 'check' | 'stopped';
+    /** What it says. */
+    doing?: string;
 };
 
 export type CrewEvent = {

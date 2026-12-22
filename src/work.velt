@@ -1,0 +1,246 @@
+// The tasks that keep themselves: every session started for a piece of work gets one (crew spawn
+// with a brief), tied to the session, so the board shows what is being worked on without anyone
+// writing it down. How it goes is read off the session each time (phaseOf), never stored. Crew
+// closes it when whoever is in charge stops the worker: as done when its last turn had ended, as
+// cancelled when it was stopped at work. The worker or its starter can close it with a result.
+
+import { Store, Session, Task } from "./store";
+
+const DAY: i64 = 86400000;
+const UNCLOSED: i64 = 3 * DAY; // an ended worker's task nobody looked at is closed after this
+// Short: the dashboard gets every task with each refresh, and the session has the whole of both.
+const BRIEF_MAX: i64 = 1000;
+const RESULT_MAX: i64 = 1000;
+
+// Its own bytes: what the state keeps must not share a string with a request (velt#3728).
+function own(x: string): string {
+  return x.split("").join("");
+}
+
+function over(status: string): bool {
+  return status === "exited" || status === "failed" || status === "lost";
+}
+
+function clip(x: string, max: i64, rest: string): string {
+  return x.length > max ? `${x.slice(0, max)}\n${rest}` : own(x);
+}
+
+// What it is about: a title without "continues s4: ", heading marks and "Task: ".
+export function workTitle(title: string): string {
+  let t = title.trim();
+  while (t.startsWith("continues ") && t.indexOf(": ") > 0) {
+    t = t.slice(t.indexOf(": ") + 2).trim();
+  }
+  while (t.startsWith("#") && (t.startsWith("# ") || t.startsWith("##"))) {
+    t = t.slice(1).trim();
+  }
+  if (t.startsWith("Task: ")) {
+    t = t.slice(6).trim();
+  }
+  return t !== "" ? own(t) : own(title);
+}
+
+// The last thing a session said in the turn it is in or ended with ("" = nothing).
+function lastWords(s: Session): string {
+  for (let i = s.lines.length - 1; i >= 0; i--) {
+    if (s.lines[i].kind === "assistant") {
+      return s.lines[i].text;
+    }
+    if (s.lines[i].kind === "user") {
+      return "";
+    }
+  }
+  return "";
+}
+
+function line(text: string, max: i64): string {
+  const l = text.trim().split("\n")[0];
+  return l.length > max ? `${l.slice(0, max - 1)}…` : own(l);
+}
+
+function sessionOf(st: Store, id: string): Session | null {
+  return st.sessions.find((x) => x.id === id) ?? null;
+}
+
+// The task of a session (or cloud start) that crew keeps, still open or not: the newest.
+function taskOf(st: Store, id: string): Task | null {
+  for (let i = st.s.tasks.length - 1; i >= 0; i--) {
+    const t = st.s.tasks[i];
+    if ((t.auto ?? false) && (t.session ?? "") === id) {
+      return t;
+    }
+  }
+  return null;
+}
+
+// Records what `id` (a session, or a cloud start) was started for. Nobody is told: its starter
+// knows, and hears from the session itself.
+export function trackWork(st: Store, id: string, agent: string, by: string, title: string, brief: string, model: string, project: string, now: i64): void {
+  const t: Task = {
+    id: st.s.nextTask, title: workTitle(title), body: clip(brief, BRIEF_MAX, `[cut: crew log ${id} has all of it]`), from: own(by), to: null, os: null, tags: [],
+    status: "claimed", claimedBy: own(agent), result: null, notes: [], created: now, updated: now, auto: true, session: own(id),
+  };
+  if (model !== "") {
+    t.model = own(model);
+  }
+  if (project !== "") {
+    t.project = own(project);
+  }
+  st.s.nextTask++;
+  st.s.tasks.push(t);
+}
+
+// "working", "check" (it waits, or ended after its turn: someone looks at the result), "stopped"
+// (it failed, was lost or is gone), or "" for a task no session is tied to.
+export function phaseOf(st: Store, t: Task): string {
+  const id = t.session ?? "";
+  if (id === "" || t.status !== "claimed") {
+    return "";
+  }
+  const s = sessionOf(st, id);
+  if (s != null) {
+    return s.status === "idle" || s.status === "exited" ? "check" : over(s.status) ? "stopped" : "working";
+  }
+  const c = (st.s.cloudStarts ?? []).find((x) => x.id === id) ?? null;
+  if (c == null) {
+    return "stopped";
+  }
+  return c.status === "left" ? "check" : c.status === "failed" ? "stopped" : "working";
+}
+
+// How it goes, in a line: what the worker says it does, or the first line of what it said last.
+function doingOf(st: Store, t: Task, phase: string): string {
+  if (phase === "") {
+    return "";
+  }
+  const s = sessionOf(st, t.session ?? "");
+  if (phase === "stopped" && s != null && s.exit !== "") {
+    return line(s.exit, 200);
+  }
+  if (phase === "check" && s != null && lastWords(s) !== "") {
+    return line(lastWords(s), 200);
+  }
+  const who = t.claimedBy ?? "";
+  const a = st.s.agents.find((x) => x.name === who) ?? null;
+  return a != null && !a.status.startsWith("on #") ? line(a.status, 200) : "";
+}
+
+// A task as the lists show it, with how it goes.
+export function taskRow(st: Store, t: Task): Task {
+  const phase = phaseOf(st, t);
+  return {
+    id: t.id, title: t.title, body: t.body, from: t.from, to: t.to, os: t.os, tags: t.tags, status: t.status, claimedBy: t.claimedBy,
+    result: t.result, notes: t.notes, created: t.created, updated: t.updated, seenBy: t.seenBy ?? [], model: t.model ?? "", project: t.project ?? "",
+    auto: t.auto ?? false, session: t.session ?? "", phase, doing: doingOf(st, t, phase),
+  };
+}
+
+function close(t: Task, status: string, result: string, by: string, why: string, now: i64): void {
+  t.status = status;
+  t.result = result;
+  t.updated = now;
+  t.notes.push({ at: now, by: own(by), text: why });
+}
+
+// `who` stopped the worker, or took it off the hub: its task is over. Called before the session
+// changes, whose state says how. A worker that ends itself leaves its task to be checked.
+export function workStopped(st: Store, id: string, who: string, now: i64): void {
+  const t = taskOf(st, id);
+  if (t == null || t.status !== "claimed" || who === (t.claimedBy ?? "")) {
+    return;
+  }
+  const s = sessionOf(st, id);
+  const said = s != null ? clip(lastWords(s), RESULT_MAX, `[cut: crew log ${id}]`) : "";
+  if (phaseOf(st, t) === "check") {
+    close(t, "done", said, who, `closed: ${who} ended ${id} after its last turn`, now);
+  } else {
+    close(t, "cancelled", said, who, `closed: ${who} ended ${id} before it was done`, now);
+  }
+}
+
+// A session told something new has work again.
+export function workResumed(st: Store, id: string, who: string, now: i64): void {
+  const t = taskOf(st, id);
+  if (t == null || t.status === "claimed" || t.status === "open") {
+    return;
+  }
+  t.status = "claimed";
+  t.result = null;
+  t.updated = now;
+  t.notes.push({ at: now, by: own(who), text: `opened again: ${who} gave ${id} more to do` });
+}
+
+// When a session or cloud start last changed (now: it is gone from the hub).
+function endOf(st: Store, id: string, now: i64): i64 {
+  const s = sessionOf(st, id);
+  const c = (st.s.cloudStarts ?? []).find((x) => x.id === id) ?? null;
+  return s != null ? s.updated : c != null ? c.updated : now;
+}
+
+// The hub drops these sessions (old, ended): their tasks end as they stood, while that is known.
+export function workDropped(st: Store, ids: string[], now: i64): void {
+  for (const id of ids) {
+    const t = taskOf(st, id);
+    if (t == null || t.status !== "claimed") {
+      continue;
+    }
+    const s = sessionOf(st, id);
+    const ok = phaseOf(st, t) === "check";
+    close(t, ok ? "done" : "cancelled", s != null ? clip(lastWords(s), RESULT_MAX, "[cut]") : "", "crew", `closed by crew: ${id} ended ${ok ? "after its last turn" : "at work"}, and nobody closed it`, endOf(st, id, now));
+  }
+}
+
+// Handed over: the work goes on in `to`.
+export function workMoved(st: Store, from: string, to: string): void {
+  for (const t of st.s.tasks) {
+    if ((t.session ?? "") === from && t.status === "claimed") {
+      t.session = own(to);
+    }
+  }
+}
+
+// Every hour: tasks whose worker ended days ago, or is gone from the hub, and nobody closed.
+export function closeOldWork(st: Store, now: i64): i64 {
+  const old: string[] = [];
+  for (const t of st.s.tasks) {
+    if (!(t.auto ?? false) || t.status !== "claimed") {
+      continue;
+    }
+    const id = t.session ?? "";
+    const s = sessionOf(st, id);
+    const c = (st.s.cloudStarts ?? []).find((x) => x.id === id) ?? null;
+    const at = endOf(st, id, t.updated);
+    const gone = s != null ? over(s.status) : c != null ? c.status === "left" || c.status === "failed" : true;
+    if (gone && now - at > UNCLOSED) {
+      old.push(own(id));
+    }
+  }
+  workDropped(st, old, now);
+  return old.length as i64;
+}
+
+// Once, minutes after the hub's start: sessions at work from before crew kept tasks for them get
+// theirs. Not at the start itself: an update tries the new hub on a copy of the state and expects the same tasks back.
+export function adoptWork(st: Store, now: i64): i64 {
+  let n: i64 = 0;
+  for (let i = 0; i < st.sessions.length; i++) {
+    const s = st.sessions[i];
+    if (over(s.status) || s.status === "stopping" || (s.role ?? "") !== "" || st.s.tasks.some((t) => (t.session ?? "") === s.id || (t.status === "claimed" && t.claimedBy === s.agent))) {
+      continue;
+    }
+    // "continues s720" says nothing: what the first of its line was about.
+    let title = s.title;
+    let prev = s.continues ?? "";
+    for (let k = 0; k < 20 && title.startsWith("continues ") && title.indexOf(": ") < 0 && prev !== ""; k++) {
+      const p = sessionOf(st, prev);
+      if (p == null) {
+        break;
+      }
+      title = p.title;
+      prev = p.continues ?? "";
+    }
+    trackWork(st, s.id, s.agent, s.by, title, "", s.model, s.project ?? "", now);
+    n++;
+  }
+  return n;
+}

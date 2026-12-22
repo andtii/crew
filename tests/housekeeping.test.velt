@@ -38,12 +38,12 @@ export function test_tidy_keeps_what_is_live() {
   assertEq(st.sessions.map((s) => s.id).join(","), `${recent.id},${live.id}`);
   assertEq(st.sessions[0].lines.length, 100);
   assertEq(st.sessions[1].lines.length, 301);
-  assertEq(st.s.tasks.map((x) => x.id).join(","), `${t2.id},${t3.id}`);
+  assertEq(st.s.tasks.map((x) => x.id).join(","), `2,3,${t2.id},${t3.id}`); // 2 and 3: those of the sessions kept
   const names = st.s.agents.map((a) => a.name);
   assert(!names.includes("agent-gone"));
   assert(names.includes("agent-recent"));
   assert(names.includes("agent-old-but-needed"));
-  assertEq(`${t.sessions}/${t.tasks}`, "1/1");
+  assertEq(`${t.sessions}/${t.tasks}`, "1/2"); // the old one's own task went with it
 }
 
 // A log over 5 MB moves to <file>.1 and starts again.

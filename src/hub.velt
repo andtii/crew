@@ -27,6 +27,7 @@ import { projectRows, addProject, setProject, patchProject, archiveProject, copy
 import { planSetup, applySetup, SetupPlan } from "./setup";
 import { todosFor, todoDone, remind } from "./todos";
 import { tidy, tidiedText } from "./housekeeping";
+import { taskRow, adoptWork } from "./work";
 import { keepCoordinator } from "./keeper";
 import { hubInfo, queueRunnerUpdates, runnerUpdateReport, hubSelfOf, ownWeb, ownCommandFile, pickRelease, updateHub, rollbackHub, restartHub, queueRunnerRestarts, probation, releaseLoop, releaseRepoNow, distVersion, newestBackup, updateBusy, HubCtx } from "./hubupdate";
 
@@ -212,7 +213,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
     case "tasks": {
       const all = r.all ?? false;
       const of = scopeOf(st, r);
-      return ok(st.s.tasks.filter((t) => (all || t.status === "open" || t.status === "claimed") && (of === "" || (t.project ?? "") === of)));
+      return ok(st.s.tasks.filter((t) => (all || t.status === "open" || t.status === "claimed") && (of === "" || (t.project ?? "") === of)).map((t) => taskRow(st, t)));
     }
     case "projects":
       return ok(projectRows(st));
@@ -264,7 +265,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
         t.seenBy = seen;
         st.dirty = true;
       }
-      return ok(t);
+      return ok(taskRow(st, t));
     }
     case "todo":
       return ok(todosFor(st, need(r.as, "name"), now));
@@ -288,7 +289,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       const evs = st.s.events;
       return ok({
         agents: st.s.agents,
-        tasks: st.s.tasks,
+        tasks: st.s.tasks.map((t) => taskRow(st, t)),
         events: evs.slice(evs.length > 300 ? evs.length - 300 : 0),
         last: st.lastSeq(),
         polls: st.polls,
@@ -1259,6 +1260,8 @@ async function prLoop(store: shared<Mutex<Store>>, logPath: string): Promise<voi
 async function watchdog(store: shared<Mutex<Store>>, logPath: string): Promise<void> {
   await delay(20000); // runners report in first
   let tidiedAt: i64 = 0;
+  const began = nowMs();
+  let adopted = false;
   const keepDays = (parseInt(setting("CREW_KEEP_DAYS"), 10) || 14) as i64;
   // A session working with nothing new for this long: its starter hears it once (crew#48 D2).
   const stallMs = ((parseInt(setting("CREW_STALL_MIN"), 10) || 45) as i64) * 60000;
@@ -1281,7 +1284,12 @@ async function watchdog(store: shared<Mutex<Store>>, logPath: string): Promise<v
     const urls = setting("CREW_ALERT_WEBHOOK").split(",").map((u) => u.trim()).filter((u) => u !== "");
     const minSetting = setting("CREW_ALERT_MIN");
     const min = minSetting !== "" ? minSetting : "warning";
+    const adopt = !adopted && nowMs() - began > 180000;
+    adopted = adopted || adopt;
     store.with((s) => {
+      if (adopt && adoptWork(s, nowMs()) > 0) {
+        s.dirty = true;
+      }
       const seen = s.s.nextSeq - 1;
       if (decideDue(s, nowMs()) > 0) {
         wakeIdle(s, seen, nowMs());

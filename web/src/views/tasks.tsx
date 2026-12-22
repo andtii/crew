@@ -27,6 +27,7 @@ function metaOf(t: Task): string {
         return `${who}${needs.length > 0 ? `, needs ${needs.join(', ')}` : ''}${on}. ${by.charAt(0).toUpperCase()}${by.slice(1)} posted it ${ago(t.created, at)} ago.${notes}`;
     }
     const last = t.notes[t.notes.length - 1];
+    if (t.status === 'claimed' && t.phase) return [t.session, (t.doing ?? '').replace(/\.$/, '') || (t.phase === 'stopped' ? 'it no longer runs' : ''), `${ago(t.created, at)} since it started`].filter(Boolean).join('. ');
     if (t.status === 'claimed') return `${short(t.claimedBy)} has it, from ${short(t.from)}, ${ago(t.updated, at)} ago${last ? `. ${last.text.split('\n')[0]}` : ''}`;
     return `${t.claimedBy ? `${short(t.claimedBy)}, ` : ''}${ago(t.updated, at)} ago${t.result ? `. ${t.result.split('\n')[0]}` : ''}`;
 }
@@ -39,7 +40,9 @@ export function Tasks() {
     const who = [...new Set(tasks.value.flatMap((t) => [t.from, t.claimedBy, t.to]).filter((x): x is string => !!x && x !== 'coordinator' && x !== 'operator'))].sort();
     const visible = f ? tasks.value.filter((t) => t.claimedBy === f || t.from === f || t.to === f) : tasks.value;
     const open = visible.filter((t) => t.status === 'open').sort((a, b) => a.created - b.created);
-    const claimed = visible.filter((t) => t.status === 'claimed').sort((a, b) => b.updated - a.updated);
+    const taken = visible.filter((t) => t.status === 'claimed').sort((a, b) => b.updated - a.updated);
+    const waiting = taken.filter((t) => t.phase === 'check' || t.phase === 'stopped');
+    const claimed = taken.filter((t) => !waiting.includes(t));
     const over = visible.filter((t) => t.status !== 'open' && t.status !== 'claimed').sort((a, b) => b.updated - a.updated).slice(0, 40);
     const sel = st.tasks.find((t) => t.id === ui.task) ?? null;
     const pick = (t: Task) => (ui.task === t.id ? go('tasks') : go('tasks', String(t.id)));
@@ -51,6 +54,8 @@ export function Tasks() {
                     <span class="strong block">{t.title}</span>
                     <span class="sm muted clamp">{label(t) ? `${label(t)}. ` : ''}{metaOf(t)}</span>
                 </span>
+                {t.phase === 'check' && Chip('warn', 'check result')}
+                {t.phase === 'stopped' && Chip('bad', 'stopped')}
                 {t.status === 'failed' && Chip('bad', 'gave up')}
                 {t.status === 'cancelled' && Chip('off', 'cancelled')}
                 {t.status === 'done' && Chip('ok', 'done')}
@@ -99,6 +104,12 @@ export function Tasks() {
                         <section class="card" aria-labelledby="t-claimed">
                             <div class="card-head"><h2 id="t-claimed">In progress <span class="count">{claimed.length}</span></h2></div>
                             {claimed.map(Row)}
+                        </section>
+                    )}
+                    {waiting.length > 0 && (
+                        <section class="card" aria-labelledby="t-waiting">
+                            <div class="card-head"><h2 id="t-waiting">Waiting for a check <span class="count">{waiting.length}</span></h2></div>
+                            {waiting.map(Row)}
                         </section>
                     )}
                     {over.length > 0 && (
@@ -199,7 +210,7 @@ function NewTask() {
 
 function TaskDetail(t: Task) {
     const live = t.status === 'open' || t.status === 'claimed';
-    const refs = refsIn(t.title, t.body);
+    const refs = refsIn(t.title, t.doing, t.body);
     return (
         <div class="pane-body">
             <div class="row-gap">
@@ -230,6 +241,19 @@ function TaskDetail(t: Task) {
                 <dt>Created</dt>
                 <dd title={new Date(t.created).toLocaleString()}>{ago(t.created, now.value)} ago</dd>
             </dl>
+            {t.session && (
+                <div class="row-gap wrap">
+                    <button class="btn sm" onClick={() => go('sessions', t.session)}>Open {t.session}</button>
+                    {t.phase === 'check' && <span class="sm muted">It finished its turn. Stopping it closes the task as done.</span>}
+                    {t.phase === 'stopped' && <span class="sm muted">It no longer runs. A message to it starts it again.</span>}
+                </div>
+            )}
+            {t.doing && (
+                <div>
+                    <h3 class="subhead">{t.phase === 'check' ? 'It said last' : t.phase === 'stopped' ? 'Why it stopped' : 'It says'}</h3>
+                    <div>{t.doing}</div>
+                </div>
+            )}
             {refs.length > 0 && <div class="refs">{refs.map(Ref)}</div>}
             {t.body && (
                 <div>
