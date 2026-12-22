@@ -58,6 +58,33 @@ export function updateBusy(st: Store, now: i64): bool {
   return u != null && busyPhase(u.phase) && now - u.at < 900000;
 }
 
+// At a start: an update the hub before this one was in the middle of when it stopped (a crash, a
+// power cut) is over, so the next one can start at once. "" when there is none, or when the
+// supervisor's state (`rs`) says it goes on: staged, on trial, or gone back and not told yet
+// (probation ends those). Else what was said about it.
+export function endInterrupted(st: Store, rs: RoleState, dist: string, now: i64): string {
+  const u = st.s.update;
+  if (u == null || !busyPhase(u.phase)) {
+    return "";
+  }
+  const state = rs.state ?? "";
+  if (state === "staged" || state === "trial" || (state === "rolled-back" && !(rs.reported ?? false))) {
+    return "";
+  }
+  const tag = `${u.tag}`;
+  const by = `${u.by}`;
+  const was = `${u.phase}`;
+  // It passed its trial, and the hub stopped before it could say so.
+  const kept = was === "restarting" && state === "good" && tag !== "" && (rs.current ?? "") === tag;
+  const text = kept
+    ? `hub updated to ${tag}: kept (the hub stopped before it could say so)${dist !== tag ? "; crew dist pull on the hub machine hands it to the runners" : ""}`
+    : `hub update to ${tag} was interrupted (the hub stopped while ${was}), nothing changed: start it again`;
+  setUpdate(st, kept ? "done" : "failed", tag, text, by, now);
+  const from = kept ? `${rs.from ?? ""}` : `${rs.current ?? ""}`;
+  recordUpdate(st, { at: now, from, to: tag, outcome: kept ? "installed" : "failed", text, by });
+  return text;
+}
+
 // What a hub update may install: a tag of the repository's releases (as last read), or the
 // latest one. Throws when it can't start.
 export function pickRelease(st: Store, tag: string, now: i64): string {
@@ -241,14 +268,53 @@ export async function copyState(dataPath: string, to: string, waitMs: i64 = COPY
   }
 }
 
+// How long a trial hub lives when nobody ends it: the hub that started it stopped mid-way.
+const TRIAL_HUB_MS: i64 = 300000;
+
+export async function endTrialHub(after: i64 = TRIAL_HUB_MS): Promise<void> {
+  await delay(after);
+  exit(0);
+}
+
+// Whether something serves on this port here: it answers, or takes the connection and says nothing.
+async function portTaken(port: i64): Promise<bool> {
+  const at = Date.now() as i64;
+  try {
+    await timeout(fetch(`http://127.0.0.1:${port}/health`), 3000);
+    return true;
+  } catch (e) {
+    return (Date.now() as i64) - at >= 2900;
+  }
+}
+
+// The first of ten ports from `first` that nothing serves on: a trial hub left by a hub that
+// stopped mid-way may still have the first one.
+export async function trialPort(first: i64): Promise<i64> {
+  for (let p = first; p < first + 10; p++) {
+    if (!(await portTaken(p))) {
+      return p;
+    }
+  }
+  throw new Error(`no free port for the trial hub (${first} to ${first + 9})`);
+}
+
 // The new build as a hub on a spare port, over a copy of the state, kept from everything else (a
 // home of its own, so no ~/.crew/env: no tunnel, alert webhooks or token; CREW_TRIAL turns off
 // discovery, GitHub and the alerts in builds that know it). "" when it loaded the state and
 // answered with the same tasks and sessions, else why not.
 export async function trialHub(exe: string, dataPath: string, port: i64): Promise<string> {
-  const dir = `${home()}/trial`;
+  // Each port has its own directory: one left running keeps its files (Windows doesn't remove
+  // them). What earlier trials left goes, as far as it can: they hold copies of the state.
+  const dir = `${home()}/trial-${port}`;
   try {
-    removeSync(dir, { recursive: true });
+    for (const n of readDirSync(home())) {
+      if (n !== "trial" && !/^trial-[0-9]+$/.test(n)) continue;
+      try {
+        removeSync(`${home()}/${n}`, { recursive: true });
+      } catch (e) {
+        // in use
+      }
+    }
   } catch (e) {
     // none
   }
@@ -409,7 +475,7 @@ export async function updateHub(store: shared<Mutex<Store>>, ctx: HubCtx, tag: s
     }
     phase(store, "testing", tag, `hub update to ${tag}: trying the new build`, by, ctx);
     const said = await checkBinary(exe);
-    const tried = await trialHub(exe, ctx.dataPath, ctx.port + 100);
+    const tried = await trialHub(exe, ctx.dataPath, await trialPort(ctx.port + 100));
     if (tried !== "") {
       throw new Error(`the new build as a hub over a copy of the state: ${tried}`);
     }
