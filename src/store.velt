@@ -109,6 +109,7 @@ export type Task = {
   doing?: string; // in lists: what its session says; not stored
   repo?: string; // which of the project's repositories it is about (owner/name)
   links?: TaskLink[]; // the issues and pull requests it is about (links.velt)
+  unlinked?: string[]; // "owner/name#12" taken off by hand: crew doesn't link them again by itself
   linkRows?: LinkRow[]; // in lists: those links, with what GitHub last said; not stored
 };
 
@@ -118,6 +119,7 @@ export type TaskLink = {
   number: i64;
   kind: string; // "pr" | "issue" | "" (not known yet)
   how: string; // "written in the brief", "opened by s672", "linked by operator", ...
+  does?: bool; // a pull request that does the task: it moves the task (merged: done); one only mentioned is shown
   state: string; // "" (open, as far as crew knows) | "merged" | "closed"
   title: string;
   at: i64;
@@ -125,7 +127,7 @@ export type TaskLink = {
 
 // A link as lists show it: its label ("#12", "router#12") and its state now, from the PR ledger
 // while the pull request is open.
-export type LinkRow = { ref: string; repo: string; number: i64; kind: string; how: string; state: string; title: string; url: string };
+export type LinkRow = { ref: string; repo: string; number: i64; kind: string; how: string; does: bool; state: string; title: string; url: string };
 
 // `to` null: every agent sees it (filtered by task match for task.new).
 export type Event = {

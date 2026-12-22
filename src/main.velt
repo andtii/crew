@@ -61,8 +61,9 @@ Tasks:
   crew post <title> [--body <text> | --body-file <f>] [--to <name>|coordinator] [--os darwin|linux|win32] [--tags a,b] [--model m]
             [--repo <r>]          which of the project's repositories it is about: a session started for it
                                   gets a worktree there
-            [--link #12,router#4] issues and pull requests it is about (numbers in the title and brief link
-                                  by themselves). Tasks are T-12; #12 is always GitHub's
+            [--link 12,router#4]  issues and pull requests it does (a number written in the title or brief is
+                                  linked too, but only shown). Tasks are T-12; #12 is always GitHub's. In a
+                                  shell, # after a space starts a comment: write 12, or quote it
   crew tasks [--all]              open and claimed tasks (--all: finished ones too); every session started
                                   with crew spawn has one, which crew keeps
   crew show <id>                  a task with its notes, result, issues and pull requests (id: T-12 or 12)
@@ -74,11 +75,13 @@ Tasks:
   crew cancel <id> [why]          (poster only)
   crew assign <id> <name|anyone>  point a task at one agent (poster only; releases a claim)
   crew wait <id> [--minutes 60]   block until the task is done or failed, print the result
-  crew link <id> <#12|router#12|url>   link an issue or pull request by hand; crew links most by itself:
-                                  a pull request from the branch crew made for the task's session, or
-                                  one whose branch, title or text says T-<id>. A merge closes the task;
-                                  changes asked, a failed check or a close come to you as NOTEs
-  crew unlink <id> <#12|...>      take a link off
+  crew link <id> <12|router#12|url>   link an issue or pull request that does the task, by hand
+                                  (12 is #12; quote '#12' in a shell). Crew links most by itself: a pull
+                                  request from the branch crew made for the task's session, or one with
+                                  T-<id> in its branch or title, or "Fixes T-<id>" in its text. Its merge
+                                  closes the task; changes asked, a failed check or a close come to
+                                  whoever has it as NOTEs
+  crew unlink <id> <12|...>       take a link off; crew doesn't link it again by itself
 
 Claude Code and Codex hooks (install.sh / install.ps1 set them up; CREW_TAGS=a,b sets the tags):
   crew install-hooks [--project] [--exe <path>] [--engine claude|codex]
@@ -2008,7 +2011,7 @@ async function run(argv: string[]): Promise<void> {
     }
     case "link":
     case "unlink": {
-      if (a.positionals.length < 3) throw new UsageError(`crew ${cmd} <id> <#12|router#12|GitHub address>`);
+      if (a.positionals.length < 3) throw new UsageError(`crew ${cmd} <id> <12|router#12|GitHub address> (a shell drops an unquoted #12: write 12 or '#12')`);
       const t = JSON.parse<Task>(await call({ op: cmd, as: whoAmI(asFlag), id: idArg(a, 1), text: a.positionals[2] }));
       console.log(`T-${t.id}: ${linksText(t) !== "" ? linksText(t) : "no links"}`);
       return;

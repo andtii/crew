@@ -124,12 +124,44 @@ export function test_trouble_goes_to_the_worker() {
   linkEvent(st, "pull_request", pr("closed", 7, "fix", "router: retries", "", false, "acme/router"), 14, "acme/router", "shop");
   const said = lines(st, "mac-s9");
   assertEq(said.length, 4, said.join("\n"));
-  assertEq(said[0], `NOTE T-${t.id} from github: changes asked on router#7 by rev: they are yours to make (crew show T-${t.id}).`);
+  assertEq(said[0], `NOTE T-${t.id} from github: changes asked on router#7 by rev: they are yours to make (crew show ${t.id}).`);
   assert(said[1].includes("CHANGES NEEDED on router#7"));
   assert(said[2].includes("a check failed on router#7: CI (run 99)"));
   assert(said[3].includes("router#7 was closed without a merge"));
   assertEq(t.status, "claimed");
   assertEq((t.links ?? [])[0].state, "closed");
+}
+
+// "Fixes T-n" in the text does the task; the merge queue's failure on it comes to its worker.
+export function test_fixes_in_the_text_and_the_merge_queue() {
+  const st = setUp();
+  const t = post(st, "fix the router", "");
+  t.status = "claimed";
+  t.claimedBy = "mac-s9";
+  linkEvent(st, "pull_request", pr("opened", 8, "retry", "router: retries", `Two changes.\n\nFixes T-${t.id}`, false), 10, "acme/core", "shop");
+  assertEq((t.links ?? [])[0].how, `says it does T-${t.id}`);
+  assert((t.links ?? [])[0].does ?? false);
+  const run = JSON.stringify({ action: "completed", repository: { full_name: "acme/core" }, workflow_run: { id: 7, name: "CI", conclusion: "failure", head_branch: "gh-readonly-queue/main/pr-8-abc123", event: "merge_group", pull_requests: [] } });
+  linkEvent(st, "workflow_run", run, 11, "acme/core", "shop");
+  assert(lines(st, "mac-s9").some((l) => l.includes("the merge queue failed on #8")), lines(st, "mac-s9").join("\n"));
+  linkEvent(st, "pull_request", pr("closed", 8, "retry", "router: retries", `Fixes T-${t.id}`, true), 12, "acme/core", "shop");
+  assertEq(t.status, "done");
+}
+
+// A number the brief mentions is shown, and moves into In review only when a pull request that
+// does the task links it.
+export function test_a_mentioned_link_becomes_doing() {
+  const st = setUp();
+  const id = sessionOn(st, "crew/port-it");
+  const s = st.sessions.find((x) => x.id === id);
+  const t = post(st, "port it", "Goes with #41.");
+  t.status = "claimed";
+  t.claimedBy = s?.agent ?? "";
+  assert(!((t.links ?? [])[0].does ?? false));
+  linkEvent(st, "pull_request", pr("opened", 41, "crew/port-it", "port", ""), 10, "acme/core", "shop");
+  assertEq((t.links ?? []).length, 1);
+  assert((t.links ?? [])[0].does ?? false);
+  assertEq((t.links ?? [])[0].how, `opened by ${id}`);
 }
 
 // An issue labelled crew becomes a task for the coordinator, once.

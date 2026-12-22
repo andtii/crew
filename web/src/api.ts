@@ -102,11 +102,11 @@ export type Task = {
 
 /** An issue or pull request a task is about. `state`: an open pull request's ledger status
  *  (REVIEW DUE, WAITING AUTHOR, DRAFT, APPROVED, NOT LANDED…), else open, merged, closed or ''. */
-export type LinkRow = { ref: string; repo: string; number: number; kind: '' | 'pr' | 'issue'; how: string; state: string; title: string; url: string };
+export type LinkRow = { ref: string; repo: string; number: number; kind: '' | 'pr' | 'issue'; how: string; does: boolean; state: string; title: string; url: string };
 
-/** Whether a link is a pull request still in review: one that is open, not a draft, and not
- *  waiting for its author's changes. */
-export const inReview = (l: LinkRow) => l.kind === 'pr' && !['merged', 'closed', 'DRAFT', 'WAITING AUTHOR', ''].includes(l.state);
+/** Whether a link is a pull request doing the task that is still in review: open, not a draft,
+ *  and not waiting for its author's changes. One the brief only mentions doesn't count. */
+export const inReview = (l: LinkRow) => l.does && l.kind === 'pr' && !['merged', 'closed', 'DRAFT', 'WAITING AUTHOR', ''].includes(l.state);
 
 export type CrewEvent = {
     seq: number;
