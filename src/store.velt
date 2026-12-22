@@ -563,6 +563,11 @@ export class Store {
     this.commands = s.commands ?? [];
   }
 
+  setRunners(xs: Runner[]): void {
+    this.runners = xs;
+    this.s.runners = xs;
+  }
+
   setSessions(xs: Session[]): void {
     this.sessions = xs;
     this.s.sessions = xs;

@@ -367,6 +367,7 @@ export function test_a_machine_that_is_gone_can_be_forgotten() {
   assert(refused(() => { forgetRunner(st, "pc", later); }).includes("still has sessions"));
   s.status = "exited";
   assert(forgetRunner(st, "pc", later) === "pc");
+  assert(!(st.s.runners ?? []).some((r) => r.name === "pc")); // from what is saved too: it came back when the hub restarted
   assert(st.runners.length === 0 && (st.project("velt")?.shares ?? []).length === 0);
 }
 
