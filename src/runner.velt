@@ -14,7 +14,7 @@ import { timeout } from "velt/task";
 import { Profile, ProfileFile, readProfileFile, findProfiles, pickDefault, profileFor, describe, AuthStatus, parseAuthStatus, withAuth } from "./profiles";
 import { say } from "./log";
 import { LineIn } from "./fleet";
-import { claudeArgs, writeSystemPrompt, userFrame, interruptFrame, modelFrame, parseFrame, splitLines, resolveClaude, resolveExe, installed, usageArgs, usageRequestFrame, parseUsageAnswer, UsageAnswer, ImageIn } from "./claude";
+import { claudeArgs, writeSystemPrompt, userFrame, interruptFrame, modelFrame, parseFrame, byStatus, splitLines, resolveClaude, resolveExe, installed, usageArgs, usageRequestFrame, parseUsageAnswer, UsageAnswer, ImageIn } from "./claude";
 import { initFrames, threadFrame, turnFrame, steerFrame, interruptFrame as codexInterrupt, accountFrames, loginFrame, modelsFrame, parseModels, parseCodex, CodexTrack, CodexFrame, CODEX_GUIDE } from "./codex";
 import { engineOf } from "./profiles";
 import { eventLine, crewText } from "./events";
@@ -209,10 +209,10 @@ function clip(s: string, max: i64): string {
 
 // Reports to the hub, trying again a few times while it is away; a report it never takes is
 // dropped (the session goes on).
-async function report(me: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, profile: string = "", limitUntil: i64 = -1, usage: UsageWindow[] = [], tokens: TokensIn = { context: -1.0, output: 0.0, spent: 0.0 }): Promise<void> {
+async function report(me: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, profile: string = "", limitUntil: i64 = -1, usage: UsageWindow[] = [], tokens: TokensIn = { context: -1.0, output: 0.0, spent: 0.0 }, woken: bool = false): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      await call({ op: "session-out", as: me, session: id, lines, status, claudeId, cost, exit, dir, profile, limitUntil, usage, context: tokens.context, outTokens: tokens.output, spentTokens: tokens.spent, runModel: tokens.model ?? "" });
+      await call({ op: "session-out", as: me, session: id, lines, status, claudeId, cost, exit, dir, profile, limitUntil, usage, context: tokens.context, outTokens: tokens.output, spentTokens: tokens.spent, runModel: tokens.model ?? "", woken });
       return;
     } catch (e) {
       if (e.message.includes("no session")) {
@@ -267,45 +267,50 @@ async function pump(me: string, log: string, id: string, child: ChildProcess, pr
     }
     const sp = splitLines(rest + chunk);
     rest = sp.rest;
-    const out: LineIn[] = [];
-    let status = "";
-    let claudeId = "";
-    let cost = -1.0;
-    let limitUntil: i64 = -1;
-    let usage: UsageWindow[] = [];
-    const tokens: TokensIn = { context: -1.0, output: 0.0, spent: 0.0 };
-    for (const l of sp.lines) {
-      const f = parseFrame(l);
-      if (f.context >= 0.0 && f.msgId !== lastMsg) {
-        lastMsg = f.msgId;
-        tokens.context = f.context;
-        tokens.output += f.output;
-        tokens.spent += f.context + f.output;
+    for (const part of byStatus(sp.lines.map((l) => parseFrame(l)))) {
+      const out: LineIn[] = [];
+      let status = "";
+      let woken = false;
+      let claudeId = "";
+      let cost = -1.0;
+      let limitUntil: i64 = -1;
+      let usage: UsageWindow[] = [];
+      const tokens: TokensIn = { context: -1.0, output: 0.0, spent: 0.0 };
+      for (const f of part) {
+        if (f.context >= 0.0 && f.msgId !== lastMsg) {
+          lastMsg = f.msgId;
+          tokens.context = f.context;
+          tokens.output += f.output;
+          tokens.spent += f.context + f.output;
+        }
+        for (const o of f.lines) {
+          out.push({ kind: o.kind, text: o.text, sub: o.sub ?? "", ref: o.ref ?? "" });
+        }
+        if (f.claudeId !== "") {
+          claudeId = f.claudeId;
+        }
+        if (f.model !== "") {
+          tokens.model = f.model;
+        }
+        if (f.cost >= 0.0) {
+          cost = f.cost;
+        }
+        if (f.usage.length > 0) {
+          usage = f.usage;
+        }
+        if (f.limitUntil >= 0.0) {
+          limitUntil = f.limitUntil > 0.0 ? (f.limitUntil * 1000.0) as i64 : 0;
+        }
+        if (f.turnEnded) {
+          status = "idle";
+          woken = f.woken;
+        } else if (f.working) {
+          status = "working";
+        }
       }
-      for (const o of f.lines) {
-        out.push({ kind: o.kind, text: o.text, sub: o.sub ?? "", ref: o.ref ?? "" });
+      if (out.length > 0 || status !== "" || claudeId !== "" || usage.length > 0 || tokens.context >= 0.0 || (tokens.model ?? "") !== "") {
+        await report(me, id, out, status, claudeId, cost, "", "", "", limitUntil, usage, tokens, woken);
       }
-      if (f.claudeId !== "") {
-        claudeId = f.claudeId;
-      }
-      if (f.model !== "") {
-        tokens.model = f.model;
-      }
-      if (f.cost >= 0.0) {
-        cost = f.cost;
-      }
-      if (f.usage.length > 0) {
-        usage = f.usage;
-      }
-      if (f.limitUntil >= 0.0) {
-        limitUntil = f.limitUntil > 0.0 ? (f.limitUntil * 1000.0) as i64 : 0;
-      }
-      if (f.turnEnded) {
-        status = "idle";
-      }
-    }
-    if (out.length > 0 || status !== "" || claudeId !== "" || usage.length > 0 || tokens.context >= 0.0 || (tokens.model ?? "") !== "") {
-      await report(me, id, out, status, claudeId, cost, "", "", "", limitUntil, usage, tokens);
     }
   }
   let code: i64 = -1;

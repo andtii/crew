@@ -1131,7 +1131,8 @@ export function stallCheck(st: Store, now: i64, limitMs: i64): i64 {
 
 // A crew-started session that is idle doesn't see its watch until something gives it a turn: an
 // answer to its question or a message to it (not a broadcast) after event `since` gives it one,
-// as crew say does (crew#48). Returns how many were woken.
+// as crew say does (crew#48). One on a turn nobody gave it (woke) gets it too: what woke it may be
+// that its watch ended. Returns how many were woken.
 export function wakeIdle(st: Store, since: i64, now: i64): i64 {
   const due: string[] = [];
   const texts: string[] = [];
@@ -1141,7 +1142,7 @@ export function wakeIdle(st: Store, since: i64, now: i64): i64 {
     }
     const to = e.to === COORDINATOR ? (coordinatorOf(st, e.project ?? "")?.agent ?? "") : (e.to ?? "");
     // A Codex session's runner brings it every event itself.
-    const s = st.sessions.find((x) => x.agent === to && x.status === "idle" && engineOfSession(x) !== "codex") ?? null;
+    const s = st.sessions.find((x) => x.agent === to && (x.status === "idle" || (x.status === "working" && (x.woke ?? false))) && engineOfSession(x) !== "codex") ?? null;
     if (s == null || e.from === to) {
       continue;
     }
@@ -1178,6 +1179,7 @@ export function say(st: Store, who: string, id: string, text: string, now: i64, 
   if (bad !== "") {
     throw new CrewError(400, bad);
   }
+  s.woke = false; // somebody waits for its reply
   if (ended(s)) {
     if (s.claudeId === "") {
       throw new CrewError(409, `${s.id} is ${s.status} and never started; spawn a new one`);
@@ -1463,7 +1465,8 @@ export function relieve(st: Store, who: string, id: string, reason: string, forc
 }
 
 // What a runner reports: transcript lines, and the facts that changed ("" / -1 = unchanged).
-export function report(st: Store, runnerName: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, now: i64, profile: string = "", limitUntil: i64 = -1, usage: UsageWindow[] = [], context: i64 = -1, outTokens: i64 = 0, spentTokens: i64 = 0, runModel: string = ""): Session {
+// woken: the turn that ended was begun by a background job or Monitor event, not by a message.
+export function report(st: Store, runnerName: string, id: string, lines: LineIn[], status: string, claudeId: string, cost: f64, exit: string, dir: string, now: i64, profile: string = "", limitUntil: i64 = -1, usage: UsageWindow[] = [], context: i64 = -1, outTokens: i64 = 0, spentTokens: i64 = 0, runModel: string = "", woken: bool = false): Session {
   runnerSeen(st, runnerName, now);
   const s = session(st, id);
   if (s.runner !== runnerName) {
@@ -1555,11 +1558,18 @@ export function report(st: Store, runnerName: string, id: string, lines: LineIn[
   status = st2;
   if (status !== "" && status !== before && !(before === "stopping" && status !== "exited" && status !== "failed")) {
     s.status = status;
+    // A turn nobody gave it, unless somebody spoke to it meanwhile, ends without a word to its
+    // starter: its watch alone wakes it every half hour, and each SESSION IDLE would cost the
+    // starter a turn too. It counts as a turn (it cost one).
+    const unasked = woken && (s.woke ?? false);
+    s.woke = status === "working" && before === "idle";
     if (status === "idle") {
       s.turns++;
       countTurn(st, now);
-      const said = lastSaid(s);
-      st.emit(now, "session.idle", s.agent, s.by, 0, `${s.id} waits for input (crew log ${s.id}; crew say ${s.id} ...): ${firstLine(said, 300)}`);
+      if (!unasked) {
+        const said = lastSaid(s);
+        st.emit(now, "session.idle", s.agent, s.by, 0, `${s.id} waits for input (crew log ${s.id}; crew say ${s.id} ...): ${firstLine(said, 300)}`);
+      }
     } else if (endedStatus(status)) {
       st.emit(now, "session.exited", s.agent, s.by, 0, `${s.id} ${status}${s.exit !== "" ? `: ${s.exit}` : ""}`);
       // A successor that never got going (no such folder on that machine, a profile that

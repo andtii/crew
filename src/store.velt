@@ -264,6 +264,7 @@ export type Session = {
   tokensOut?: i64; // output tokens, all turns
   tokensSpent?: i64; // every token sent and written, all turns
   contextWarned?: i64; // told about its context (automatic handovers off)
+  woke?: bool; // working, on a turn nobody gave it: a background job or Monitor event (crew watch) began it
   stalledAt?: i64; // when its starter was told it has been working with nothing new (stallCheck)
   exit: string; // why it ended
   created: i64;
