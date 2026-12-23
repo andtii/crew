@@ -1999,6 +1999,11 @@ export function cloudSayArgs(pre: string[], c: Command): string[] {
   return args;
 }
 
+/// Whether an error says that no connection was made at all: sending again can't say it twice.
+export function neverLeft(why: string): bool {
+  return ["ENETUNREACH", "EHOSTUNREACH", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"].some((x) => why.includes(x));
+}
+
 // A message into a cloud session this runner started: `claude -p <text> --cloud <session>` under
 // its profile posts it as the next turn (it doesn't wait for the answer: the session's own hooks
 // send its chat to the hub). Only a failure is reported.
@@ -2012,20 +2017,28 @@ async function cloudSay(o: RunnerOptions, c: Command, now: Offer): Promise<void>
     env2.set("CLAUDE_CONFIG_DIR", p.dir);
   }
   let why = "";
-  try {
-    const child = spawnChild(exe.program, args, { cwd: o.home, env: env2, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-    const out = await timeout(readAll(child), 120000);
-    let code: i64 = -1;
+  // The network may be away for a moment; what never left can be sent again.
+  for (let tries: i64 = 1; tries <= 6; tries++) {
+    why = "";
     try {
-      code = await child.wait();
+      const child = spawnChild(exe.program, args, { cwd: o.home, env: env2, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const out = await timeout(readAll(child), 120000);
+      let code: i64 = -1;
+      try {
+        code = await child.wait();
+      } catch (e) {
+        // its answer is what counts
+      }
+      if (code !== 0 || !sentOk(out)) {
+        why = `could not send to the cloud session: ${clip(out.trim().split("\n")[0], 300)}`;
+      }
     } catch (e) {
-      // its answer is what counts
+      why = `could not send to the cloud session: ${e.message}`;
     }
-    if (code !== 0 || !sentOk(out)) {
-      why = `could not send to the cloud session: ${clip(out.trim().split("\n")[0], 300)}`;
+    if (!neverLeft(why)) {
+      break;
     }
-  } catch (e) {
-    why = `could not send to the cloud session: ${e.message}`;
+    await sleep(15000);
   }
   tell(o.log, `crew runner ${o.name}: ${c.session} cloud-say ${why === "" ? "sent" : why}`);
   try {

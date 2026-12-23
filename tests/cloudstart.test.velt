@@ -2,7 +2,7 @@ import { emptyState, Store, OPERATOR, ProfileInfo, COORDINATOR, Command } from "
 import { runnerJoin, runnerSeen, takeCommands, spawnCloud, cloudReport, cloudStarted, cloudLines, cloudSay, cloudStop, removeClouds, cloudAsSession, cloudOf, endSilentClouds, closedText } from "../src/fleet";
 import { tidy, tidiedText } from "../src/housekeeping";
 import { transcriptLines } from "../src/claude";
-import { sentOk, cloudSayArgs } from "../src/runner";
+import { sentOk, neverLeft, cloudSayArgs } from "../src/runner";
 import { instructions, parseOutcome, createBody, uuidFrom, cloudBrief } from "../src/cloudstart";
 
 const MIN: i64 = 60000;
@@ -132,6 +132,7 @@ export function test_cloud_on_a_runner() {
   assertEq(spawnCloud(st, OPERATOR, "x", 0, "", "claude2", REPO, 1 * MIN, "mac").runner, "mac");
   assertEq(sentOk(`{"ok": true, "session_id": "cse_1", "url": "u"}`), true);
   assertEq(sentOk(`Error: Attaching to an existing cloud session is not enabled`), false);
+  assert(neverLeft("could not send: connect ENETUNREACH 1.2.3.4:443") && !neverLeft("read ECONNRESET") && !neverLeft(""));
 }
 
 // The message and the session, after what starts Claude Code; the command keeps its own.

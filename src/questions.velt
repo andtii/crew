@@ -4,8 +4,8 @@
 // the asker said so, decided after a while with its recommendation. The answer reaches the asker as
 // an ANSWER line on its watch, which wakes a session that is waiting.
 
-import { Store, Question, QuestionOption, CrewError, OPERATOR, Relay, Session } from "./store";
-import { coordinatorOf, ended, say as sayTo } from "./fleet";
+import { Store, Question, QuestionOption, CrewError, OPERATOR, Relay } from "./store";
+import { coordinatorOf, ended, say as sayTo, cloudOf, cloudSay, engineOfSession } from "./fleet";
 
 // How long the first decider (a coordinator) has before a question goes to a person by itself.
 const LEAD_MS: i64 = 1800000;
@@ -86,7 +86,7 @@ export function ask(st: Store, who: string, question: string, options: QuestionO
   if (forWhom.length > 0 && decideAfterMs > 0) {
     throw new CrewError(400, "--for asks for a person's own word, so it can't decide itself (leave --decide-after out)");
   }
-  const whom = forWhom.map((x) => runningSession(st, x, st.projectOf(who)).agent.clone());
+  const whom = forWhom.map((x) => runningSession(st, x, st.projectOf(who)));
   const n = st.s.nextQuestion ?? 1;
   st.s.nextQuestion = n + 1;
   const q: Question = {
@@ -137,13 +137,45 @@ export function getQuestion(st: Store, id: i64): Question {
   return q;
 }
 
-// A session that runs, by its id or its name, in this project.
-function runningSession(st: Store, name: string, project: string): Session {
+// The name of a session that runs, given its id or its name, in this project; a cloud one too.
+function runningSession(st: Store, name: string, project: string): string {
   const s = st.sessions.find((x) => (x.id === name || x.agent === name) && (x.project ?? "") === project);
-  if (s == null || ended(s)) {
-    throw new CrewError(404, `no session ${name} runs in ${st.projectName(project)}`);
+  if (s != null && !ended(s)) {
+    return s.agent.clone();
   }
-  return s;
+  const c = cloudOf(st, name);
+  if (c != null && c.agent !== "" && (c.project ?? "") === project && c.status === "joined") {
+    return c.agent.clone();
+  }
+  throw new CrewError(404, `no session ${name} runs in ${st.projectName(project)}`);
+}
+
+// Gives the operator's words to a session as a turn of its own, also when it is busy: what comes
+// over its watch is an event, and a session's safety check rightly doesn't take that for a
+// person's word. False when crew can't reach it so (it ended, or a person started it).
+function asTurn(st: Store, name: string, project: string, text: string, now: i64): bool {
+  try {
+    const s = st.sessions.find((x) => (x.id === name || x.agent === name) && (x.project ?? "") === project);
+    if (s != null) {
+      if (ended(s)) {
+        return false;
+      }
+      sayTo(st, OPERATOR, s.id, text, now);
+      return true;
+    }
+    const c = cloudOf(st, name);
+    if (c == null || c.session === "" || c.status !== "joined" || (c.project ?? "") !== project) {
+      return false;
+    }
+    cloudSay(st, OPERATOR, c.id, text, now);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function tail(told: string[], missed: string[]): string {
+  return `${told.length > 0 ? ` (the hub gave this answer to ${told.join(", ")} itself: no need to pass it on)` : ""}${missed.length > 0 ? ` (not to ${missed.join(", ")}: it doesn't run)` : ""}`;
 }
 
 // An answer: an option's number (1-based), or free text (choice 0). `tell`: sessions a person's
@@ -186,14 +218,19 @@ export function answer(st: Store, who: string, id: i64, choice: i64, text: strin
   const asked = q.question.split("\r").join(" ").split("\n").join(" ");
   if (who === OPERATOR && !special) {
     for (const name of tell ?? q.forWhom ?? []) {
-      const s = st.sessions.find((x) => (x.id === name || x.agent === name) && (x.project ?? "") === (q.project ?? ""));
-      if (s == null || ended(s)) {
-        missed.push(name.clone());
-      } else if (s.agent !== q.from) {
-        // A turn of its own, also when it is busy: what comes over its watch isn't a person's word.
-        sayTo(st, OPERATOR, s.id, `[crew] The operator answered this on the dashboard, for you too.\nq${id}, asked by ${q.from}: ${asked}\nThe operator's answer: ${said}`, now);
-        told.push(s.agent.clone());
+      if (name === q.from) {
+        continue;
       }
+      if (asTurn(st, name, q.project ?? "", `[crew] The operator answered this on the dashboard, for you too.\nq${id}, asked by ${q.from}: ${asked}\nThe operator's answer: ${said}`, now)) {
+        told.push(name.clone());
+      } else {
+        missed.push(name.clone());
+      }
+    }
+    // The asker too: it may be what it was refused before. (Codex gets its events as turns already.)
+    const asker = st.sessions.find((x) => x.agent === q.from);
+    if (asker == null || engineOfSession(asker) !== "codex") {
+      asTurn(st, q.from, q.project ?? "", `[crew] The operator answered your question on the dashboard.\nq${id}: ${asked}\nThe operator's answer: ${said}${tail(told, missed)}\n(It is on your watch too.)`, now);
     }
   }
   q.status = "answered";
@@ -201,8 +238,7 @@ export function answer(st: Store, who: string, id: i64, choice: i64, text: strin
   q.answer = said;
   q.answeredBy = who;
   q.answeredAt = now;
-  const also = `${told.length > 0 ? ` (the hub gave this answer to ${told.join(", ")} itself: no need to pass it on)` : ""}${missed.length > 0 ? ` (not to ${missed.join(", ")}: it doesn't run)` : ""}`;
-  st.emit(now, "answer", who, q.from, 0, `q${id} (${q.question}): ${said}${also}`);
+  st.emit(now, "answer", who, q.from, 0, `q${id} (${q.question}): ${said}${tail(told, missed)}`);
   if (relay != null && choice === 1) {
     st.deliver(relay, now);
   }

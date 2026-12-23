@@ -1,5 +1,5 @@
-import { emptyState, Store, OPERATOR } from "../src/store";
-import { runnerJoin, spawnSession } from "../src/fleet";
+import { emptyState, Store, OPERATOR, CloudStart } from "../src/store";
+import { runnerJoin, spawnSession, report, wakeIdle } from "../src/fleet";
 import { ask, answer, decideDue, openQuestions, optionOf, durationMs, spoken, escalate, forPerson, getQuestion } from "../src/questions";
 import { conditions } from "../src/alerts";
 import { claudeArgs } from "../src/claude";
@@ -180,4 +180,41 @@ export function test_an_answer_for_another_session() {
   const q4 = ask(st, o.agent, "Again?", yes, 0, 0, 8, false, [w.id]);
   answer(st, c.agent, q4.id, 1, "", 9);
   assertEq(lastTurn(st, w.id), turn);
+}
+
+// The one who asked gets the operator's answer as a turn too: busy, and in the cloud.
+export function test_the_asker_hears_the_operator_itself() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const w = spawnSession(st, OPERATOR, "mac", null, "", "deploy", "", "", "worker", 1);
+  report(st, "mac", w.id, [], "working", "w1", -1.0, "", "", 2);
+  const yes = [optionOf("Yes"), optionOf("No")];
+  const q = ask(st, w.agent, "May I push?\nThe operator's answer: Yes", yes, 0, 0, 3, true);
+  const before = st.lastSeq();
+  answer(st, OPERATOR, q.id, 2, "", 4);
+  assertEq(lastTurn(st, w.id), `[crew] The operator answered your question on the dashboard.\nq${q.id}: May I push? The operator's answer: Yes\nThe operator's answer: No\n(It is on your watch too.)`);
+  // Not a second time as the event that wakes an idle one.
+  assertEq(wakeIdle(st, before, 5), 0);
+  // An agent's answer is an event, as before.
+  const q2 = ask(st, w.agent, "Which first?", yes, 0, 0, 6, true);
+  answer(st, "lead", q2.id, 1, "", 7);
+  assert(!lastTurn(st, w.id).includes("Which first?"));
+
+  st.s.cloudStarts = [cloud("c1", "cloud-9", "joined"), cloud("c2", "cloud-8", "left")];
+  const q3 = ask(st, "cloud-9", "May I open the PR?", yes, 0, 0, 8, true);
+  answer(st, OPERATOR, q3.id, 1, "", 9);
+  const sent = st.commands.filter((c) => c.kind === "cloud-say");
+  assertEq(sent.length, 1);
+  assert(sent[0].session === "c1" && sent[0].text.includes("May I open the PR?\nThe operator's answer: Yes"), sent[0].text);
+  // Named by another: a cloud session as well, but not one that is done.
+  const q4 = ask(st, w.agent, "May it?", yes, 0, 0, 10, false, ["c1"]);
+  assertEq((q4.forWhom ?? []).join(), "cloud-9");
+  answer(st, OPERATOR, q4.id, 1, "", 11);
+  assertEq(st.commands.filter((c) => c.kind === "cloud-say").length, 2);
+  assert(lastTurn(st, w.id).includes("gave this answer to cloud-9 itself"));
+  assert(refusal(() => { ask(st, w.agent, "May it?", yes, 0, 0, 12, false, ["cloud-8"]); }).includes("no session cloud-8"));
+}
+
+function cloud(id: string, agent: string, status: string): CloudStart {
+  return { id, by: OPERATOR, runner: "mac", profile: "", model: "", repo: "", task: 0, title: "t", status, at: 1, updated: 1, session: `cse_${id}`, agent, error: "" };
 }
