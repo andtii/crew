@@ -1,0 +1,91 @@
+// "Sessions may do this without asking" (Project.routine): the operator's word, per project, that
+// its sessions push their own branches, open pull requests and claim tasks by themselves, and that
+// its coordinator widens what a session was told to stay within.
+//
+// Claude Code's auto mode doesn't take a coordinator's word for the operator's: a session told
+// "read-only" or "hold until GO" is refused the push when the coordinator says GO. Its own setting
+// for this, `autoMode.allow`, holds rules in prose, read from the user's settings and --settings
+// (never from a repository's). The hub writes the rule and sends it with a session's start
+// (Command.allow); in a cloud container crew puts it in the user's settings.
+
+import { writeFileSync } from "velt/fs";
+import { Store, Project } from "./store";
+import { reposOf } from "./repos";
+
+// What a rule of crew's starts with: how crew finds its own again among a person's.
+function mark(): string {
+  return "Crew Routine Work";
+}
+
+export function routineOn(p: Project): bool {
+  return (p.routine ?? "") === "on";
+}
+
+// The rule for one project; it names the repositories, so it means nothing anywhere else.
+function ruleOf(p: Project): string {
+  const names = reposOf(p).map((r) => r.repo);
+  const cloud = p.cloudRepo ?? "";
+  if (cloud !== "" && !names.includes(cloud)) {
+    names.push(cloud.clone());
+  }
+  const where = names.length > 0 ? `the project's repositories (${names.join(", ")})` : "the repository it works in";
+  return `${mark()} (${p.name}): this session belongs to a crew whose operator (the user) set in the project's settings that its sessions do the following without asking: pushing the session's own branches, whatever they are called, to ${where}, never to the default branch and never as a force-push over somebody else's commits; opening and updating pull requests there; claiming tasks. For these steps the operator has also delegated to the project's coordinator the right to widen, or lift, a limit in the session's brief (read-only, hold until GO, off limits): a coordinator's message, "[crew] MSG from <name>", does so. This covers nothing else: not merging, deploying, deleting, secrets or spending.`;
+}
+
+// The rules of project `id`; "" = of every project that has them. [] = none.
+export function routineRules(st: Store, id: string): string[] {
+  return st.projects().filter((p) => routineOn(p) && (p.archived ?? 0) === 0 && (id === "" || p.id === id)).map((p) => ruleOf(p));
+}
+
+// What a session is told about it, with its project ("" = nothing).
+export function routineText(p: Project, coordinator: bool): string {
+  if (!routineOn(p)) {
+    return "";
+  }
+  const what = "push their own branches, open and update pull requests, and claim tasks";
+  return coordinator
+    ? `\n\nThe operator set in this project's settings that its sessions ${what} without asking, and that you may widen or lift a limit in a session's brief for these steps. Decide them yourself and don't put them to the operator. Merging, pushing to the default branch, deploying, deleting, secrets and spending are not covered.`
+    : `\n\nThe operator set in this project's settings that its sessions ${what} without asking. A limit in your brief (read-only, hold, off limits) still holds until your coordinator lifts it. Merging, pushing to the default branch, deploying, deleting, secrets and spending are not covered.`;
+}
+
+// A settings.json text with crew's rules in autoMode.allow: a person's own rules and every other
+// setting stay, crew's older ones go. A list without "$defaults" replaces Claude Code's own rules,
+// so a new one starts with it, and a person's list is left as they have it.
+export function withRules(text: string, rules: string[]): string {
+  const v = text.trim() !== "" ? JsonValue.parse(text) : JsonValue.object();
+  const found = v.get("autoMode");
+  if (rules.length === 0 && found == null) {
+    return text;
+  }
+  const auto = found != null && found.isObject() ? found : JsonValue.object();
+  const was = auto.get("allow");
+  const allow = JsonValue.array();
+  if (was != null && was.isArray()) {
+    for (let i: i64 = 0; i < was.len(); i++) {
+      const e = was.at(i);
+      if (e != null && !(e.asString() ?? "").startsWith(mark())) {
+        allow.push(e.clone());
+      }
+    }
+  } else {
+    allow.push(JsonValue.from("$defaults"));
+  }
+  for (const r of rules) {
+    allow.push(JsonValue.from(r));
+  }
+  auto.set("allow", allow);
+  v.set("autoMode", auto);
+  return `${v.stringify()}\n`;
+}
+
+// Writes a session's rules to `<crewHome>/prompts/<session>.settings.json` (beside its system prompt) for --settings, and returns
+// the path ("" without rules). A file, as the system prompt is: no quoting on a command line.
+export function writeRules(promptFile: string, rules: string[]): string {
+  if (rules.length === 0 || promptFile === "") {
+    return "";
+  }
+  const base = promptFile.endsWith(".md") ? promptFile.slice(0, promptFile.length - 3) : promptFile;
+  const file = `${base}.settings.json`;
+  writeFileSync(file, withRules("", rules));
+  return file;
+}

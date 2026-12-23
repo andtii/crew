@@ -39,7 +39,7 @@ export function writeSystemPrompt(crewHome: string, session: string, system: str
   return file;
 }
 
-export function claudeArgs(mode: string, model: string, resume: string, systemFile: string = "", effort: string = ""): string[] {
+export function claudeArgs(mode: string, model: string, resume: string, systemFile: string = "", effort: string = "", settingsFile: string = ""): string[] {
   const a = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--permission-mode", mode];
   // crew's intro and the session's memories: in the system prompt, so the first message stays
   // what was asked (a slash command such as /maintain still runs). From a file, not the command
@@ -47,6 +47,11 @@ export function claudeArgs(mode: string, model: string, resume: string, systemFi
   // alone passed that (CreateProcess: "The filename or extension is too long", os error 206).
   if (systemFile !== "") {
     a.push("--append-system-prompt-file", systemFile);
+  }
+  // What the operator lets this project's sessions do without asking (routine.velt), on top of the
+  // user's own settings.
+  if (settingsFile !== "") {
+    a.push("--settings", settingsFile);
   }
   // Nobody can answer Claude Code's own question picker in a headless session: it would end the
   // turn unanswered. Sessions crew starts ask with `crew ask` (see the intro) instead.

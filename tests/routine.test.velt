@@ -1,0 +1,99 @@
+import { emptyState, Store, OPERATOR } from "../src/store";
+import { runnerJoin, spawnSession, takeCommands, systemFor, say, report } from "../src/fleet";
+import { addProject, patchProject, projectRows } from "../src/projects";
+import { routineRules, withRules, writeRules } from "../src/routine";
+import { claudeArgs, writeSystemPrompt } from "../src/claude";
+import { cloudScript } from "../src/cloud";
+import { readFileSync } from "velt/fs";
+import { tmpdir } from "velt/os";
+
+function refused(f: () => void throws Error): string {
+  try {
+    f();
+  } catch (e) {
+    return e.message;
+  }
+  return "";
+}
+
+function shop(): Store {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "pc", "win32", ["C:/Dev"], true, [], 0, ["work"]);
+  addProject(st, OPERATOR, "shop", "Shop", "acme/shop", ["C:\\Dev\\shop"], "", 1);
+  addProject(st, OPERATOR, "blog", "Blog", "acme/blog", ["C:\\Dev\\blog"], "", 1);
+  patchProject(st, OPERATOR, "shop", { addRepos: [{ repo: "router", follow: "on" }] });
+  return st;
+}
+
+export function test_only_the_operator_changes_it() {
+  const st = shop();
+  st.join("me", "pc", "win32", ["trusted", "maintainer"], "", 1);
+  assert(refused(() => { patchProject(st, "me", "shop", { routine: true, name: "Other" }); }).includes("only the operator"));
+  assertEq(projectRows(st)[0].name, "Shop");
+  assertEq(projectRows(st)[0].routine, false);
+  patchProject(st, OPERATOR, "shop", { routine: true });
+  assertEq(projectRows(st)[0].routine, true);
+  // Another setting leaves it, and so does a page saved with it as it was; off is the operator's too.
+  patchProject(st, "me", "shop", { name: "Shop 2" });
+  patchProject(st, "me", "shop", { routine: true });
+  assertEq(projectRows(st)[0].routine, true);
+  assert(refused(() => { patchProject(st, "me", "shop", { routine: false }); }).includes("only the operator"));
+  patchProject(st, OPERATOR, "shop", { routine: false });
+  assertEq(routineRules(st, "").length, 0);
+}
+
+export function test_a_start_and_a_resume_carry_it() {
+  const st = shop();
+  const s = spawnSession(st, OPERATOR, "pc", null, "", "work", "", "", "", 2, "work", false, "", [], "", false, "", "shop");
+  assertEq((takeCommands(st, "pc")[0].allow ?? []).length, 0);
+  assert(!systemFor(st, "", "shop").includes("without asking"));
+  patchProject(st, OPERATOR, "shop", { routine: true });
+  // The one that runs keeps what it started with; resumed it gets the rule.
+  say(st, OPERATOR, s.id, "more", 3);
+  assertEq((takeCommands(st, "pc")[0].allow ?? []).length, 0);
+  report(st, "pc", s.id, [], "exited", "sid", -1.0, "", "", 4);
+  say(st, OPERATOR, s.id, "again", 5);
+  const c = takeCommands(st, "pc")[0];
+  assertEq(c.kind, "start");
+  const rules = c.allow ?? [];
+  assertEq(rules.length, 1);
+  assert(rules[0].startsWith("Crew Routine Work (Shop)") && rules[0].includes("acme/shop, acme/router") && rules[0].includes("never to the default branch"));
+  assert((c.system ?? "").includes("without asking"));
+  assert(systemFor(st, "coordinator", "shop").includes("you may widen or lift"));
+  // Another project's session has none of it.
+  spawnSession(st, OPERATOR, "pc", null, "", "work", "", "", "", 6, "work", false, "", [], "", false, "", "blog");
+  assertEq((takeCommands(st, "pc")[0].allow ?? []).length, 0);
+  assertEq(routineRules(st, "blog").length, 0);
+  assertEq(routineRules(st, "").length, 1);
+}
+
+// Claude Code's own rules and a person's stay, and so does every other setting.
+export function test_rules_in_settings() {
+  const a = JsonValue.parse(withRules("", ["Crew Routine Work (Shop): x \"y\""]));
+  assertEq(a.get("autoMode")?.get("allow")?.at(0)?.asString() ?? "", "$defaults");
+  assertEq(a.get("autoMode")?.get("allow")?.at(1)?.asString() ?? "", "Crew Routine Work (Shop): x \"y\"");
+  const own = `{"model":"opus","autoMode":{"environment":["$defaults","ours"],"allow":["mine","Crew Routine Work (Old): z"]}}`;
+  const b = JsonValue.parse(withRules(own, ["Crew Routine Work (New): z"]));
+  assertEq(b.get("model")?.asString() ?? "", "opus");
+  assertEq(b.get("autoMode")?.get("environment")?.len() ?? 0, 2);
+  assertEq(b.get("autoMode")?.get("allow")?.len() ?? 0, 2);
+  assertEq(b.get("autoMode")?.get("allow")?.at(0)?.asString() ?? "", "mine");
+  assert(!withRules(own, []).includes("Crew Routine Work"));
+  // Twice is once, and nothing to add to nothing writes nothing.
+  assertEq(withRules(withRules("", ["Crew Routine Work: q"]), ["Crew Routine Work: q"]), withRules("", ["Crew Routine Work: q"]));
+  assertEq(withRules("", []), "");
+  assertEq(withRules("{ \"a\": 1 }", []), "{ \"a\": 1 }");
+}
+
+export function test_rules_reach_claude_through_a_file() {
+  const home = `${tmpdir()}/crew-routine-test-${Date.now()}`;
+  const prompt = writeSystemPrompt(home, "s7", "hello");
+  assertEq(writeRules(prompt, []), "");
+  const file = writeRules(prompt, ["Crew Routine Work (Shop): x"]);
+  assertEq(file, `${home}/prompts/s7.settings.json`);
+  assert(readFileSync(file).includes("$defaults"));
+  const a = claudeArgs("auto", "", "", prompt, "", file);
+  assertEq(a[a.indexOf("--settings") + 1], file);
+  assert(!claudeArgs("auto", "", "", prompt).includes("--settings"));
+  assert(cloudScript("https://crew.example.com").includes(`crew" routine --file "$HOME/.claude/settings.json"`));
+}

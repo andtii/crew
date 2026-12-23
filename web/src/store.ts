@@ -1053,7 +1053,7 @@ export async function copyMemoryTo(m: Memory, to: string) {
 // The settings page's draft: a copy of the project, saved as a whole.
 export const set = signal({
     id: '', name: '', repo: '', follow: 'on' as Follow, repos: [] as ProjectRepo[], places: [] as RepoPlace[], layout: { folder: '', main: '', tree: '', branch: '' } as Layout, dirs: [] as string[], between: 'coordinators', shares: {} as Record<string, number>, some: false, profiles: [] as string[],
-    model: '', mode: '', cloudRepo: '', coOn: '', coDir: '', coProfile: '', coPrompt: '', coKeep: false, busy: false, saved: 0,
+    model: '', mode: '', cloudRepo: '', routine: false, coOn: '', coDir: '', coProfile: '', coPrompt: '', coKeep: false, busy: false, saved: 0,
 });
 
 export function openSettings() {
@@ -1062,7 +1062,7 @@ export function openSettings() {
     const c = p.setup;
     set.$set({
         id: p.id, name: p.name, repo: p.repo, follow: p.follow, repos: reposOf(p.id).slice(p.repo ? 1 : 0).map((r) => ({ ...r })), places: (p.places ?? []).map((x) => ({ ...x })), layout: { folder: '', main: '', tree: '', branch: '', ...p.layout }, dirs: [...p.dirs], between: p.between, shares: Object.fromEntries(p.shares.map((s) => [s.runner, s.max])),
-        some: p.profiles.length > 0, profiles: [...p.profiles], model: p.model, mode: p.mode, cloudRepo: p.cloudRepo,
+        some: p.profiles.length > 0, profiles: [...p.profiles], model: p.model, mode: p.mode, cloudRepo: p.cloudRepo, routine: p.routine ?? false,
         coOn: c?.runner ?? '', coDir: c?.dir ?? '', coProfile: c?.profile ?? '', coPrompt: c?.prompt ?? '', coKeep: c?.keep ?? false, busy: false, saved: 0,
     });
 }
@@ -1075,7 +1075,7 @@ export async function saveSettings(ev?: Event) {
     const patch: ProjectPatch = {
         name: set.name, repo: set.repo.trim(), repos: set.repos.map((r) => ({ repo: r.repo.trim(), follow: r.follow })).filter((r) => r.repo), places: set.places.filter((x) => x.dir.trim()), layout: { ...set.layout }, dirs: set.dirs.map((d) => d.trim()).filter(Boolean), between: set.between, follow: set.follow,
         shares: Object.entries(set.shares).filter(([, max]) => max > 0).map(([runner, max]) => ({ runner, max })),
-        profiles: set.some ? [...set.profiles] : [], model: set.model, mode: set.mode, cloudRepo: set.cloudRepo.trim(),
+        profiles: set.some ? [...set.profiles] : [], model: set.model, mode: set.mode, cloudRepo: set.cloudRepo.trim(), routine: set.routine,
     };
     if (set.coOn && set.coPrompt.trim()) {
         patch.setup = { ...(p.setup ?? { tags: ['maintainer', 'github'] }), runner: set.coOn, dir: set.coDir.trim(), profile: set.coProfile, prompt: set.coPrompt, keep: set.coKeep } as CoordinatorSetup;

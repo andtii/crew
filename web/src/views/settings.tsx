@@ -226,6 +226,16 @@ export function Settings() {
                 </div>,
             )}
 
+            {Card(
+                { title: 'Sessions may do this without asking', id: 'set-routine' },
+                <>
+                    <label class="check sm set-check">
+                        <input type="checkbox" model={() => set.routine} /> Push their own branches, open pull requests and claim tasks
+                    </label>
+                    <div class="card-note">The coordinator may then also lift a limit in a session’s brief. Merging, pushing to the default branch, deploying, deleting, secrets and spending still need you. Sessions get it when they start or resume.</div>
+                </>,
+            )}
+
             <div class="row-gap wrap set-save">{Save()}</div>
 
             <section class="card archive" aria-label="Archive">

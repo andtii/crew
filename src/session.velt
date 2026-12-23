@@ -23,6 +23,7 @@ import { LineIn } from "./fleet";
 import { cloudSessionId, cloudLink, checkoutRepo } from "./cloud";
 import { Agent } from "./store";
 import { ProjectRow } from "./projects";
+import { withRules } from "./routine";
 
 type HookInput = { session_id?: string; cwd?: string; source?: string; stop_hook_active?: bool; transcript_path?: string };
 
@@ -109,6 +110,7 @@ export async function sessionStart(engine: string = "claude"): Promise<void> {
     if (envFile !== "") {
       appendFileSync(envFile, `export CREW_AS=${ag.name}\n`);
     }
+    await cloudRules(ag);
     const projects = await projectsText(ag);
     const others = JSON.parse<Agent[]>(await call({ op: "who", as: ag.name }))
       .filter((a) => a.name !== ag.name)
@@ -130,6 +132,26 @@ export async function sessionStart(engine: string = "claude"): Promise<void> {
     }
     // No hub: say so in one line and get out of the way.
     console.log(`Crew: no hub reachable (${e.message}); crew commands will fail until one is up.`);
+  }
+}
+
+// A cloud container keeps the settings its setup wrote, for days when the environment is reused: they
+// are brought up to date for the project the session joined.
+async function cloudRules(me: Agent): Promise<void> {
+  if (cloudSessionId() === "") {
+    return;
+  }
+  try {
+    const of = me.project ?? "";
+    const rules: string[] = of === "" ? [] : JSON.parse<string[]>(await call({ op: "routine", project: of }));
+    const file = `${process.env.HOME ?? "."}/.claude/settings.json`;
+    const before = existsSync(file) ? readFileSync(file) : "";
+    const after = withRules(before, rules);
+    if (after !== before) {
+      writeFileSync(file, after);
+    }
+  } catch (e) {
+    // an older hub, or settings that aren't JSON: they stay as they are
   }
 }
 

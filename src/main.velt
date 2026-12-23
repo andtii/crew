@@ -17,6 +17,7 @@ import { PrRow } from "./prs";
 import { mkdirSync, realpathSync, readDirSync, statSync } from "velt/fs";
 import { exec } from "velt/process/child";
 import { CloudStart, Session, Runner, Alert, HandoffRecord, LoginRecord, Memory, Question, Share, ProjectRepo, RepoPlace, Preview } from "./store";
+import { withRules } from "./routine";
 import { ProjectRow, Moved, ProjectPatch, LayoutPatch } from "./projects";
 import { SetupPlan, SetupDone } from "./setup";
 import { optionOf, durationMs } from "./questions";
@@ -300,6 +301,8 @@ subscriptions are shared; a hub with none works as one):
                                   [--model m|none] [--mode m|none] what they start with
                                   [--prs on|quiet|off] follow its pull requests (quiet: no reminders)
                                   [--cloud-repo url|none] [--archive on|off]
+                                  [--routine on|off] its sessions push their own branches, open pull
+                                  requests and claim tasks without asking (only you change it)
   crew project setup [--yes]      how crew would sort what is here into projects (--yes does it; the
                                   dashboard's Setup lets you change it first)
                                   [--repos b,c=quiet] [--drop-repos b] its other repositories (owner/name, or
@@ -406,6 +409,7 @@ function parser(): ArgParser {
     .option("shares", {})
     .option("prs", {})
     .option("cloud-repo", {})
+    .option("routine", {})
     .option("archive", {})
     .option("from", {})
     .flag("yes", {})
@@ -899,7 +903,7 @@ function moreRepos(p: ProjectRow): string {
 function projectLine(p: ProjectRow): string {
   const lead = p.coordinator !== "" ? `coordinator ${p.coordinator}` : "no coordinator";
   const rule = p.between === "ask" ? "; messages to other projects wait for you" : p.between === "none" ? "; no messages between projects" : "";
-  const extra = `${p.shares.length > 0 ? `; keeps ${p.shares.map((s) => `${s.max} on ${s.runner}`).join(", ")}` : ""}${p.profiles.length > 0 ? `; runs on ${p.profiles.join(", ")}` : ""}${p.archived > 0 ? "; archived" : ""}`;
+  const extra = `${p.shares.length > 0 ? `; keeps ${p.shares.map((s) => `${s.max} on ${s.runner}`).join(", ")}` : ""}${p.profiles.length > 0 ? `; runs on ${p.profiles.join(", ")}` : ""}${p.routine ? "; routine work without asking" : ""}${p.archived > 0 ? "; archived" : ""}`;
   return `${p.id}  ${p.name}${p.repo !== "" ? `  ${p.repo}` : ""}${moreRepos(p)}  ${p.sessions} session(s), ${p.working} working; ${p.members} member(s), ${p.tasks} task(s), ${p.memories} memories; ${lead}${rule}${extra}${p.dirs.length > 0 ? `  ${p.dirs.join(", ")}` : ""}`;
 }
 
@@ -1006,6 +1010,13 @@ async function projectCommand(a: ParsedArgs): Promise<void> {
       if (a.get("profiles") != null) patch.profiles = a.get("profiles") === "all" ? [] : tagList(a.get("profiles"));
       if (a.get("model") != null) patch.model = noneOr(a.get("model") ?? "");
       if (a.get("mode") != null) patch.mode = noneOr(a.get("mode") ?? "");
+      const routine = a.get("routine");
+      if (routine != null) {
+        if (routine !== "on" && routine !== "off") {
+          throw new UsageError("--routine on|off");
+        }
+        patch.routine = routine === "on";
+      }
       if (a.get("cloud-repo") != null) patch.cloudRepo = noneOr(a.get("cloud-repo") ?? "");
       await call({ op: "project-set", as: whoAmI(asFlag), project: arg, patch });
       const archive = a.get("archive") ?? "";
@@ -2013,6 +2024,23 @@ async function run(argv: string[]): Promise<void> {
           console.log(`hooks added to ${p}${why !== "" ? ` (not trusted yet: ${why})` : ""}`);
         }
       }
+      return;
+    }
+    case "routine": {
+      // The rules auto mode gets for this hub's projects; --file puts them in a settings.json (the
+      // cloud setup script does; crew's own there are replaced).
+      const rules = JSON.parse<string[]>(await call({ op: "routine", project: a.get("in") ?? "" }));
+      const file = a.get("file") ?? "";
+      if (file === "") {
+        console.log(rules.length > 0 ? rules.join("\n\n") : "no project lets its sessions do anything without asking (crew project set <id> --routine on)");
+        return;
+      }
+      const before = existsSync(file) ? readFileSync(file) : "";
+      const after = withRules(before, rules);
+      if (after !== before) {
+        writeFileSync(file, after);
+      }
+      console.log(`${rules.length} rule(s) in ${file}`);
       return;
     }
     case "session-start":

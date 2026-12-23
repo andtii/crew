@@ -458,6 +458,14 @@ sees in the repositories, folders and memories, and `--yes` makes them. The dash
 - **New sessions** start with the project's `--model` and `--mode` where it has them, else the
   crew's; its cloud sessions work in `--repo`, or in `--cloud-repo` if that is another. They are
   told their project and given its `crew` memory, like the ones on your machines.
+- **Without asking**: "Sessions may do this without asking" in the project's settings (or `crew project
+  set velt --routine on`) lets its sessions push their own branches, open pull requests and claim
+  tasks, and lets its coordinator lift a limit in a session's brief ("read-only", "hold until GO").
+  Without it, Claude Code's `auto` mode can refuse such a push even when the coordinator says go. It
+  is one rule in `autoMode.allow`, added to a session's settings when it starts or resumes, and in a
+  cloud container by crew's setup script; your own settings on your machines stay as they are.
+  Merging, pushing to the default branch, deploying, deleting, secrets and spending aren't covered.
+  Only the operator changes it.
 - **Done with one?** `crew project set velt --archive on` stops its coordinator and takes it off the
   sidebar; memories and history stay, and `--archive off` brings it back.
 - `crew who`, `tasks`, `sessions`, `memories` and `cloud` show your project's; `--in <id>` another's,
