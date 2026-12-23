@@ -27,7 +27,7 @@ import { trustCodexHooks } from "./codexsetup";
 import { Agent, Task, Event, seen } from "./store";
 import { prRef, RepoInfo } from "./repos";
 import { TreeRow, OwnerRepo } from "./cleanup";
-import { eventLine } from "./events";
+import { eventLine, watchLine } from "./events";
 import { taskNumber } from "./links";
 import { secretCommand } from "./secretrun";
 import {
@@ -333,6 +333,7 @@ Messages and events:
   crew send <to> <text> [--wake]  to a name, tag:<tag>, machine:<runner> or all (all: quiet unless --wake),
                                   in your project; <project>:coordinator reaches another's coordinator
   crew inbox                      events since you last looked
+  crew message <n>                one of them in full, by the number crew watch gives a long one
   crew watch [--minutes 29]       one line per event as it happens (for a Monitor; ends with WATCH ENDED)
 `;
 
@@ -1380,6 +1381,7 @@ async function run(argv: string[]): Promise<void> {
       let since = (a.getInt("since") ?? 0) as i64;
       const follow = a.flag("follow");
       let first = true;
+      let heard = Date.now() as i64;
       while (true) {
         const s = JSON.parse<Session>(await call({ op: "session", as: asFlag ?? "", session: id, since }));
         if (first) console.log(sessionLine(s));
@@ -1391,6 +1393,14 @@ async function run(argv: string[]): Promise<void> {
         if (!follow) return;
         if (["idle", "exited", "failed", "lost"].includes(s.status)) {
           console.log(`(${s.id} ${s.status})`);
+          return;
+        }
+        // A cloud session never says it is idle: its log ends once nothing came for a minute.
+        if (s.lines.length > 0) {
+          heard = Date.now() as i64;
+        }
+        if ((s.role ?? "") === "cloud" && (Date.now() as i64) - heard >= 60000) {
+          console.log(`(${s.id} has said nothing for a minute; it runs in the cloud, so crew can't tell whether it is done)`);
           return;
         }
         await delay(1500);
@@ -2124,6 +2134,16 @@ async function run(argv: string[]): Promise<void> {
       console.log((r.asked ?? 0) > 0 ? `not sent yet: messages between these projects wait for the operator's yes (q${r.asked ?? 0}); the answer arrives on your watch` : "sent");
       return;
     }
+    case "message": {
+      const n = idArg(a, 1);
+      const p = await poll(whoAmI(asFlag), n - 1, 0);
+      const e = p.events.find((x) => x.seq === n);
+      if (e == null) {
+        throw new Error(`no message ${n} for you (the hub keeps the latest ones)`);
+      }
+      console.log(`${eventLine(e)}  [${clock(e.at)}]`);
+      return;
+    }
     case "inbox": {
       const me = whoAmI(asFlag);
       const since = readSeq(me);
@@ -2163,13 +2183,13 @@ async function run(argv: string[]): Promise<void> {
           const loud = s.events.filter((e) => !(e.quiet ?? false));
           for (const e of s.events) {
             if (e.quiet ?? false) {
-              held.push(`${eventLine(e)}  [${clock(e.at)}]`);
+              held.push(`${watchLine(e)}  [${clock(e.at)}]`);
             }
           }
           if (loud.length > 0) {
             for (const l of held) console.log(l);
             held.length = 0;
-            for (const e of loud) console.log(`${eventLine(e)}  [${clock(e.at)}]`);
+            for (const e of loud) console.log(`${watchLine(e)}  [${clock(e.at)}]`);
           }
           if (s.since !== since) {
             since = s.since;
