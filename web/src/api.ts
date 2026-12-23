@@ -370,6 +370,7 @@ export function ended(s: Session): boolean {
 export type Snapshot = {
     defaultEffort?: string; // the crew's default reasoning effort (crew effort default)
     defaultModel?: string; // the crew's default model (crew model default)
+    usagePolicy?: { owner: boolean; at: number }; // when crew moves sessions to another subscription; missing: an older hub
     defaultCodexModel?: string; // the same for Codex sessions
     agents: Agent[];
     tasks: Task[];

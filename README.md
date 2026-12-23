@@ -325,11 +325,26 @@ the code); it waits 15 minutes for the code. Whoever asked hears `LOGIN` lines o
 
 ### Handoff: work that outlives a subscription
 
-Any session crew started (a worker or a coordinator) can outlive its subscription: it winds down
+**Crew moves its own sessions first.** When a limit every model shares (five hours, a week) is 98% used, a
+Claude Code session crew started on that subscription moves to another one on its machine: when its
+turn ends it stops, and it resumes there with its whole conversation, its name, its tasks and its
+sessions. It takes the ready subscription with the most left, on another account, that the project
+may use. A session the limit already stopped moves the same way and carries on; with nowhere to go
+it waits, and carries on by itself when its limit resets. Its background jobs and monitors end when
+it moves, which the `USAGE LOW` lines at 80, 90 and 95% say in time.
+
+- `crew usage policy --at 95`, or Fleet > Subscriptions on the dashboard, sets another percentage;
+  `--owner on` (the tick there) switches all of this off.
+- `crew switch s12 --profile spare` moves one now, or when its turn ends.
+- Cloud sessions stay on their account: their coordinator is told which they are, to start the
+  work again on another subscription. Codex sessions and ones you started yourself stay too.
+- The runner must be from this version on. Under an older one sessions hand over, as below.
+
+Any session crew started (a worker or a coordinator) can outlive its subscription another way too: it winds down
 safely, writes handoff notes, and a fresh session on another subscription starts from them and
 carries on. When one of a profile's windows crosses 80, 90 and 95%, every session running on it
 gets a `USAGE LOW` line on its watch (`crew usage` shows its own numbers any time); at 95% the
-sessions are also asked to wind down, once each (`CREW_AUTO_HANDOFF=0` on the hub: only told).
+sessions crew can't move are also asked to wind down, once each (`CREW_AUTO_HANDOFF=0` on the hub: only told).
 
 Winding down means: start nothing new, finish or undo the step in progress, commit work in
 progress to the branch and push it, write notes for a successor that knows nothing else (goal,

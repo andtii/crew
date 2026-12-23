@@ -1,0 +1,61 @@
+// A Claude Code conversation lives in the configuration directory (one per subscription) it was held
+// under: projects/<folder>/<session id>.jsonl, a directory of the same name beside it (its
+// subagents, long results), and file-history/<session id>. Copied to another subscription's
+// directory it resumes there.
+
+import { existsSync, statSync, mkdirSync, readDirSync, copyFileSync } from "velt/fs";
+
+// A profile's directory; "" is Claude Code's own default.
+export function configDir(dir: string): string {
+  return dir !== "" ? dir : `${process.env.HOME ?? process.env.USERPROFILE ?? "."}/.claude`;
+}
+
+function copyTree(from: string, to: string): void {
+  mkdirSync(to, { recursive: true });
+  for (const n of readDirSync(from)) {
+    if (statSync(`${from}/${n}`).isDirectory()) {
+      copyTree(`${from}/${n}`, `${to}/${n}`);
+    } else {
+      copyFileSync(`${from}/${n}`, `${to}/${n}`);
+    }
+  }
+}
+
+// Copies conversation `id` from one configuration directory to another. "" = done, else why not.
+// A longer one that is there already stays: conversations only grow.
+export function bringConversation(from: string, to: string, id: string): string {
+  if (from === to) {
+    return "";
+  }
+  if (id === "" || !id.split("").every((c) => "0123456789abcdefABCDEF-".includes(c))) {
+    return `not a session id: ${id}`;
+  }
+  try {
+    const all = `${from}/projects`;
+    if (!existsSync(all)) {
+      return `no conversations in ${from}`;
+    }
+    for (const folder of readDirSync(all)) {
+      const file = `${all}/${folder}/${id}.jsonl`;
+      if (!existsSync(file)) {
+        continue;
+      }
+      const there = `${to}/projects/${folder}`;
+      if (existsSync(`${there}/${id}.jsonl`) && statSync(`${there}/${id}.jsonl`).size > statSync(file).size) {
+        return "";
+      }
+      mkdirSync(there, { recursive: true });
+      copyFileSync(file, `${there}/${id}.jsonl`);
+      if (existsSync(`${all}/${folder}/${id}`)) {
+        copyTree(`${all}/${folder}/${id}`, `${there}/${id}`);
+      }
+      if (existsSync(`${from}/file-history/${id}`)) {
+        copyTree(`${from}/file-history/${id}`, `${to}/file-history/${id}`);
+      }
+      return "";
+    }
+    return "its conversation wasn't found";
+  } catch (e) {
+    return `copying its conversation failed: ${e.message}`;
+  }
+}

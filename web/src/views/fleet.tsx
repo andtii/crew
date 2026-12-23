@@ -301,12 +301,43 @@ function SessionDefaults() {
     );
 }
 
+// When crew takes its sessions off a subscription that runs out.
+function Switching() {
+    const p = st.usagePolicy;
+    if (!p) return null;
+    const save = (body: Record<string, unknown>) => act('usage-policy', body).then(refresh);
+    return Card(
+        { title: 'When a subscription runs out', id: 'fl-switch' },
+        <div class="box">
+            <div class="row-gap wrap">
+                <label class="check sm">
+                    <input type="checkbox" checked={!p.owner} onChange={(e: Event) => save({ text: (e.target as HTMLInputElement).checked ? 'off' : 'on' })} /> Move sessions to another subscription by themselves
+                </label>
+                {!p.owner && (
+                    <label class="field inline-field">
+                        From
+                        <select value={String(p.at)} onChange={(e: Event) => save({ at: Number((e.target as HTMLSelectElement).value) })}>
+                            {[...new Set([80, 85, 90, 95, 98, 100, p.at])].sort((a, b) => a - b).map((n) => <option key={n} value={String(n)}>{n}% used</option>)}
+                        </select>
+                    </label>
+                )}
+            </div>
+            <div class="dim sm">
+                {p.owner
+                    ? 'Nothing moves: a session stops at its limit until that resets. Only the coordinators hear that a subscription fills up.'
+                    : 'A session moves when its turn ends, on the same machine, with its whole conversation. Without another subscription with room it carries on by itself when its limit resets. Cloud and Codex sessions, and ones you started yourself, can’t move.'}
+            </div>
+        </div>,
+    );
+}
+
 function Subscriptions() {
     if (st.profiles.length === 0) return <>{SessionDefaults()}<div class="card empty-row">No profiles reported yet.</div></>;
     const runners = [...new Set(st.profiles.map((p) => p.runner))].sort();
     return (
         <>
             {SessionDefaults()}
+            {Switching()}
             <div class="row-gap wrap">
                 <span class="dim sm">Usage as each runner last read it; the runners check every 10 minutes.</span>
                 <button class="btn sm push" onClick={checkUsage} disabled={checking.on} title="Asks each profile whether it is signed in and how much usage is left (free, no model call)">

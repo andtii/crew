@@ -210,10 +210,14 @@ CREW_ALERT_MIN=info|warning|critical):
 Handing over (any session: winds down, writes notes, a fresh one continues):
   crew usage                      the profile you run on and its usage (USAGE LOW lines arrive on your
                                   watch at 80, 90 and 95% of a window)
-  crew usage policy [--owner on|off] [--profiles a,b|all]
+  crew usage policy [--at 98] [--owner on|off] [--profiles a,b|all]
+                                  --at: from how many percent of a limit crew moves its sessions to
+                                  another subscription on their machine, conversation and all; one a
+                                  limit stopped moves too, or carries on when it resets
                                   --owner on: the owner manages usage (USAGE LOW to the coordinator
-                                  only, nobody winds down for it); --profiles: the only profiles
+                                  only, nobody moves or winds down for it); --profiles: the only profiles
                                   crew picks and starts sessions on
+  crew switch <session> [--profile any|<name>]   move one now, or when its turn ends
   crew handoff --brief-file <notes> [--profile any|<name>] [--on <runner>] [--os ...] [--dir <d>] [--keep]
                                   start a successor on another profile (any: the most left, never
                                   yours) in your directory with your notes; the tasks you hold and
@@ -1464,6 +1468,11 @@ async function run(argv: string[]): Promise<void> {
       }
       return;
     }
+    case "switch": {
+      const s = JSON.parse<Session>(await call({ op: "session-switch", as: whoAmI(asFlag), session: sessionArg(a), profile: a.get("profile") ?? "any" }));
+      console.log((s.moving ?? "") !== "" ? `${s.id} moves from ${s.profile ?? ""} to ${s.moving ?? ""}` : `${s.id} moves when its turn ends`);
+      return;
+    }
     case "relieve": {
       const s = JSON.parse<Session>(await call({
         op: "relieve", as: whoAmI(asFlag), session: sessionArg(a), text: a.get("reason") ?? rest(a, 2),
@@ -1793,14 +1802,18 @@ async function run(argv: string[]): Promise<void> {
     }
     case "usage": {
       if (a.positionals.length > 1 && a.positionals[1] === "policy") {
-        // crew usage policy [--owner on|off] [--profiles a,b|all]
+        // crew usage policy [--at 98] [--owner on|off] [--profiles a,b|all]
+        const at = a.get("at") ?? "";
+        if (at !== "" && (at.length > 3 || !at.split("").every((c) => "0123456789".includes(c)))) {
+          throw new UsageError("crew usage policy --at <percent, 50 to 100>");
+        }
         let who = "operator";
         try {
           who = whoAmI(asFlag);
         } catch (e) {
           // not a crew session: as the operator
         }
-        const r = JSON.parse<{ text: string }>(await call({ op: "usage-policy", as: who, text: a.get("owner") ?? "", profile: a.get("profiles") ?? "" }));
+        const r = JSON.parse<{ text: string }>(await call({ op: "usage-policy", as: who, text: a.get("owner") ?? "", profile: a.get("profiles") ?? "", at: at !== "" ? parseInt(at, 10) as i64 : -1 as i64 }));
         console.log(`usage policy: ${r.text}`);
         return;
       }
@@ -1808,7 +1821,7 @@ async function run(argv: string[]): Promise<void> {
       const now = Date.now() as i64;
       console.log(`you run on ${p.runner}/${p.name}${p.plan !== "" ? ` [${p.plan}]` : ""}: ${p.state}  ${usageText(p, now)}`);
       if (p.used >= 0.8) {
-        console.log("running low: hand over before it runs out (crew handoff --brief-file <notes> --profile any)");
+        console.log("running low: crew moves sessions it started to another subscription by itself (crew usage policy says from when); any other hands over before it runs out (crew handoff --brief-file <notes> --profile any)");
       }
       return;
     }

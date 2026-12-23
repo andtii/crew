@@ -62,6 +62,7 @@ export const st = signal({
     signIn: false, // the hub wants a token this browser doesn't have
     publicUrl: '',
     previews: [] as Preview[],
+    usagePolicy: null as { owner: boolean; at: number } | null,
     defaultModel: '', // the crew's default model ('' = each subscription's)
     defaultCodexModel: '', // the same for Codex sessions
     defaultEffort: '', // the crew's default reasoning effort ('' = Claude Code's)
@@ -484,6 +485,7 @@ export async function refresh() {
     st.publicUrl = s.publicUrl ?? '';
     st.previews = s.previews ?? [];
     st.defaultModel = s.defaultModel ?? '';
+    st.usagePolicy = s.usagePolicy ?? null;
     st.defaultCodexModel = s.defaultCodexModel ?? '';
     st.defaultEffort = s.defaultEffort ?? '';
     st.hub = s.hub ?? null;
