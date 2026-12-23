@@ -6,6 +6,7 @@
 // hour; the alerts say when there has been no coordinator for a while.
 
 import { Store, Session, OPERATOR } from "./store";
+import { cleanText } from "./memories";
 import { coordinatorOf, setupOf, ended, say, spawnSession, runner } from "./fleet";
 
 const HOUR: i64 = 3600000;
@@ -105,7 +106,8 @@ function keepOne(st: Store, project: string, now: i64): string {
       lines.push(`- T-${t.id} (${t.status}${t.claimedBy != null ? ` by ${t.claimedBy}` : ""}): ${t.title}`);
     }
     const inherit = lines.length > 0 ? `\n\n[crew] You start fresh: the coordinator before you (${last != null ? `${last.id}, ${last.status}` : "gone"}) could not be resumed. You take over what it left (crew sessions, crew tasks; crew memory coordinator-live has its notes):\n${lines.join("\n")}` : "";
-    const s = spawnSession(st, OPERATOR, setup.runner, null, setup.dir, `${setup.prompt}${inherit}`, "", setup.model ?? "", "coordinator", now, setup.profile, true, "coordinator", setup.tags, "", true, "", project, setup.engine ?? "");
+    const clean = last != null ? cleanText(st, project) : "";
+    const s = spawnSession(st, OPERATOR, setup.runner, null, setup.dir, `${setup.prompt}${inherit}${clean !== "" ? `\n\n[crew] The coordinator before you had no chance to clean the memories. Once you know where things stand: ${clean}` : ""}`, "", setup.model ?? "", "coordinator", now, setup.profile, true, "coordinator", setup.tags, "", true, "", project, setup.engine ?? "");
     for (const x of kids) {
       x.by = s.agent;
     }

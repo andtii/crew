@@ -1,7 +1,7 @@
 // What a project's sessions know from the start, and what they can open when they need it.
 
 import type { Memory } from '../api';
-import { st, ui, now, mem, memoryRef, editMemory, saveMemory, copyMemoryTo, NEW_MEMORY, projectOf, openProjects } from '../store';
+import { st, ui, now, mem, memoryRef, editMemory, saveMemory, copyMemoryTo, showBefore, bringBack, NEW_MEMORY, projectOf, openProjects } from '../store';
 import { memoriesOf, startMemories, memoryName, chars, short, tileOf, SHARED, leadOf } from '../derive';
 import { ago } from '../util';
 import { Icon, Header, Tile } from '../ui';
@@ -120,6 +120,7 @@ function One(m: Memory, name: string) {
     const editing = mem.editing === ref;
     const p = projectOf(m.project);
     const others = openProjects.value.filter((x) => x.row.id !== m.project);
+    const before = mem.was && memoryRef(mem.was) === ref ? (mem.was.was ?? '') : '';
     const lead = m.name === 'coordinator' && leadOf(ui.project).status === 'none';
     return (
         <section class="card main-pane" aria-labelledby="mem">
@@ -140,12 +141,25 @@ function One(m: Memory, name: string) {
             <div class="mem-facts sm muted">
                 <span>Read by {readers(m, p?.name ?? name)}{lead ? ', when it has one' : ''}</span>
                 {m.updated > 0 && <span title={new Date(m.updated).toLocaleString()}>Changed {ago(m.updated, now.value)} ago by {short(m.by)}</span>}
+                {!!m.wasAt && !editing && (
+                    <button class="linkish" aria-expanded={before ? 'true' : 'false'} onClick={() => (before ? (mem.was = null) : showBefore(m))}>
+                        {before ? 'Show it as it is now' : `Before ${short(m.wasBy ?? '')} rewrote it ${ago(m.wasAt, now.value)} ago`}
+                    </button>
+                )}
                 {st.projects.length > 0 && <span class="mono xs" title="Its name for crew memory">{ref}</span>}
             </div>
             {editing ? (
                 <form class="box form" onSubmit={saveMemory}>
-                    {Editor('What it must know: conventions, decisions, what is in flight…')}
+                    {Editor('What it must know: conventions, decisions, lessons…')}
                 </form>
+            ) : before ? (
+                <div class="mem-text-view">
+                    <div class="row-gap wrap">
+                        <span class="muted sm">This is the text before the rewrite: {chars(before.length)} characters, now {chars(m.text.length)}.</span>
+                        <button class="btn" disabled={mem.busy} onClick={() => bringBack(m)}>Bring it back</button>
+                    </div>
+                    {Markdown(before)}
+                </div>
             ) : (
                 <div class="mem-text-view">
                     {m.updated > 0 ? Markdown(m.text) : <p class="muted">Nothing here yet. {m.name === 'crew' ? 'Write what every session must know from the start, or let them write it as they learn.' : 'Its coordinator writes down what the next one must know.'}</p>}

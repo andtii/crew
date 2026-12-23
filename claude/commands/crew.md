@@ -167,11 +167,17 @@ you're told "[crew] Wind down and hand over", do it at the next safe point:
 
 1. Start nothing new. Finish the step you're in, or undo it, so the work builds.
 2. Commit work in progress to your branch (WIP in the message) and push it.
-3. Write notes for your successor to a file. It knows nothing else: the goal; what's done
+3. A coordinator cleans the memories every session after it reads (`crew memories`: its
+   `coordinator` ones and `crew`): out goes what is over (merged pull requests, finished releases
+   and tasks, waits that ended), and lines about the same thing become one. The operator's
+   decisions, rules, lessons and what still waits stay; check with `crew prs`, `crew tasks` and
+   `crew questions --all`, and keep what you aren't sure about. `crew memory <name> > f`, edit,
+   `crew memory set <name> --file f`; `crew memory undo <name>` brings the text before back.
+4. Write notes for your successor to a file. It knows nothing else: the goal; what's done
    (commits, PRs, task ids); what's left, in order; decisions and why; open questions; how to
    verify; the exact branch, paths and commands. A coordinator adds what each of its sessions
    and tasks is doing and what it expects next.
-4. `crew handoff --brief-file notes.md --profile any`. A fresh session on the profile with the
+5. `crew handoff --brief-file notes.md --profile any`. A fresh session on the profile with the
    most usage left starts from your notes in your directory, with your tasks, your sessions and
    your spawner, and you stop.
 

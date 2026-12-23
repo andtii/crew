@@ -1,0 +1,100 @@
+import { emptyState, Store, PrState, ProfileInfo, OPERATOR } from "../src/store";
+import { runnerJoin, takeCommands, spawnSession, report, handoff, relieve, setMemory, getMemory } from "../src/fleet";
+import { cleanText, overIn, listed } from "../src/memories";
+
+const H: i64 = 3600000;
+
+function pr(n: i64): PrState {
+  return { number: n, title: "t", author: "a", draft: false, head: "", openedAt: 1, readyAt: 1, pushedAt: 1, verdict: "", verdictAt: 0, verdictBy: "", verdictHead: "", review: "", reviewAt: 0, mark: "", markBy: "", markAt: 0, updated: 1 };
+}
+
+function info(name: string): ProfileInfo {
+  return { name, note: "", account: "", loggedIn: true, limitedUntil: 0, limit: "" };
+}
+
+function hub(): Store {
+  const st = new Store(emptyState());
+  st.hubRepo = "acme/shop";
+  st.s.prsSyncedAt = 1;
+  st.s.prs = [pr(7)];
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0, [], [info("work"), info("spare")]);
+  return st;
+}
+
+function said(st: Store, session: string, kind: string): string {
+  const all = takeCommands(st, "mac").filter((c) => c.session === session && c.kind === kind);
+  return all.length > 0 ? all[all.length - 1].text : "";
+}
+
+export function test_what_is_over_is_named() {
+  const st = hub();
+  const t = st.post("a", "old", "", null, null, [], 1);
+  const o = st.post("a", "new", "", null, null, [], 1);
+  st.claim("w", t.id, 1);
+  st.finish("w", t.id, "done", "ok", 2);
+  assertEq(overIn(st, "", `#5 merged, #7 waits, other/repo#9; T-${t.id} done, T-${o.id} open`).join(" "), `#5 T-${t.id}`);
+  // Nothing is said about pull requests that were never read.
+  st.s.prsSyncedAt = 0;
+  assertEq(overIn(st, "", "#5").length, 0);
+}
+
+// A coordinator is asked to clean before it writes its notes; a worker isn't.
+export function test_a_coordinator_cleans_before_it_hands_over() {
+  const st = hub();
+  setMemory(st, OPERATOR, "coordinator", "#5 waits for its merge.\nNever deploy on a Friday.", false, 1);
+  setMemory(st, OPERATOR, "deploy", "not a coordinator's", false, 1);
+  const c = spawnSession(st, OPERATOR, "mac", null, "", "lead", "", "", "", 2, "work", false, "coordinator");
+  const w = spawnSession(st, c.agent, "mac", null, "", "work", "", "", "", 2, "work");
+  report(st, "mac", c.id, [], "idle", "c1", -1.0, "", "", 3);
+  report(st, "mac", w.id, [], "idle", "w1", -1.0, "", "", 3);
+  relieve(st, OPERATOR, w.id, "", false, "", 4);
+  assert(!said(st, w.id, "say").includes("Clean the memories"));
+  relieve(st, OPERATOR, c.id, "", false, "", 4);
+  const ask = said(st, c.id, "say");
+  assert(ask.includes("3. Clean the memories") && ask.includes("coordinator: 2 line(s)") && ask.includes("): #5\n"), ask);
+  assert(ask.includes("4. Write handoff notes") && ask.includes("5. Run: crew handoff") && !ask.includes("deploy:"), ask);
+  // It did: its successor isn't asked again.
+  setMemory(st, c.agent, "coordinator", "Never deploy on a Friday.", false, 5);
+  const h = handoff(st, c.agent, "notes", null, null, "any", "", "", "", false, 6);
+  assert(!said(st, h.successor.id, "start").includes("Clean the memories"));
+}
+
+export function test_a_successor_cleans_what_was_left() {
+  const st = hub();
+  setMemory(st, OPERATOR, "crew", "#5 waits.", false, 1);
+  const c = spawnSession(st, OPERATOR, "mac", null, "", "lead", "", "", "", 2, "work", false, "coordinator");
+  report(st, "mac", c.id, [], "idle", "c1", -1.0, "", "", 3 * H);
+  // Adding a line is no clean-up.
+  setMemory(st, c.agent, "crew", "#6 too.", true, 3 * H);
+  takeCommands(st, "mac");
+  const h = handoff(st, c.agent, "notes", null, null, "any", "", "", "", false, 3 * H + 1);
+  const start = said(st, h.successor.id, "start");
+  assert(start.includes("left the memories as they were") && start.includes("#5 #6"), start);
+  assertEq(cleanText(hub(), ""), "");
+}
+
+export function test_the_text_before_is_kept() {
+  const st = hub();
+  setMemory(st, "a", "crew", "one", false, 1);
+  assertEq(getMemory(st, "crew")?.was ?? "none", "none");
+  setMemory(st, "a", "crew", "two", true, 2);
+  setMemory(st, "b", "crew", "three", false, 3);
+  // One clean-up in several steps has one way back.
+  setMemory(st, "b", "crew", "four", false, 4);
+  assertEq(getMemory(st, "crew")?.was ?? "", "one\ntwo");
+  setMemory(st, "b", "crew", "one\ntwo", false, 5);
+  assertEq(getMemory(st, "crew")?.text ?? "", "one\ntwo");
+  assertEq(getMemory(st, "crew")?.was ?? "", "four");
+  // Later, or by somebody else, it is another one.
+  setMemory(st, "b", "crew", "five", false, 2 * H);
+  assertEq(getMemory(st, "crew")?.was ?? "", "one\ntwo");
+  const m = getMemory(st, "crew");
+  if (m != null) {
+    assertEq(listed(m).was ?? "", "");
+    assertEq(listed(m).text, "five");
+    assertEq(m.was ?? "", "one\ntwo");
+  }
+  // The line crew memory prints above the text doesn't get into it.
+  setMemory(st, "b", "crew", "# memory acme/crew  (changed 12-23 16:21:59Z by b)\n\n# Rules\nsix\n", false, 3 * H);
+  assertEq(getMemory(st, "crew")?.text ?? "", "# Rules\nsix");
+}

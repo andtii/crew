@@ -405,7 +405,7 @@ button.more { padding: 0; border: 0; background: none; color: var(--accent); fon
 .ag-stop { position: absolute; top: 6px; right: 8px; }
 .sub-strip { display: flex; flex-direction: column; gap: 6px; align-items: stretch; }
 .worker { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12.5px; }
-.worker .linkish { background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; font: inherit; text-align: left; }
+.worker .linkish, .mem-facts .linkish { background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; font: inherit; text-align: left; }
 .worker-ctl { margin-left: auto; display: inline-flex; gap: 4px; }
 
 /* The coordinator's loose ends; a PR's unanswered comment. */

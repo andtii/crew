@@ -1,0 +1,102 @@
+// Keeping the memories of a project short and true: every session reads them at its start, and what
+// was in flight when a line was written (a pull request, a task, a plan) mostly isn't a week later.
+// A coordinator that hands over goes through them first; when it couldn't, its successor does.
+
+import { Store, Session, Memory } from "./store";
+import { refsIn, taskRefsIn, repoFor } from "./links";
+import { ledgerRepo, followed, syncOf } from "./prs";
+
+// How long one clean-up may take: several rewrites within it count as one, with one way back.
+const ONE_CLEANUP: i64 = 3600000;
+// So many numbers are written out; a clean-up starts somewhere.
+const SHOWN: i64 = 60;
+
+function own(x: string): string {
+  return x.split("").join("");
+}
+
+// A text as `crew memory <name> > file` wrote it, without the line above it that says which it is.
+export function headless(text: string): string {
+  const t = text.trim();
+  const first = t.split("\n")[0];
+  return first.startsWith("# memory ") && first.includes("  (changed ") ? t.slice(first.length).trim() : t;
+}
+
+// Replaces a memory's text, and keeps the one before it for a way back (crew memory undo).
+export function rewrite(m: Memory, text: string, who: string, now: i64): void {
+  const before = own(m.text);
+  const back = m.was != null && (m.was ?? "") === text;
+  if (before !== text && (back || (m.wasAt ?? 0) === 0 || (m.wasBy ?? "") !== who || now - (m.wasAt ?? 0) > ONE_CLEANUP)) {
+    m.was = before;
+    m.wasBy = own(who);
+    m.wasAt = now;
+  }
+  m.text = own(text);
+  m.rewrittenAt = now;
+  m.updated = now;
+  m.by = own(who);
+}
+
+// The memories a coordinator keeps: its own and the ones every session of the project reads.
+function kept(st: Store, project: string): Memory[] {
+  return (st.s.memories ?? []).filter((m) => (m.project ?? "") === project && (m.name === "crew" || m.name.startsWith("coordinator")) && m.text.trim() !== "");
+}
+
+// The numbers in a text that are over as far as the hub knows: no open pull request of a
+// repository it reads (it may be an issue: the reader checks), and tasks that are done.
+export function overIn(st: Store, project: string, text: string): string[] {
+  const out: string[] = [];
+  const on = followed(st);
+  const prs = st.s.prs ?? [];
+  for (const r of refsIn(text)) {
+    const repo = repoFor(st, project, r.name);
+    if (repo === "") {
+      continue;
+    }
+    const led = ledgerRepo(st, repo);
+    if (on.includes(led) && syncOf(st, led).at > 0 && !prs.some((p) => p.number === r.n && (p.repo ?? "") === led)) {
+      out.push(`${r.name}#${r.n}`);
+    }
+  }
+  for (const n of taskRefsIn(text)) {
+    const t = st.s.tasks.find((x) => x.id === n);
+    if (t != null && t.status !== "open" && t.status !== "claimed") {
+      out.push(`T-${n}`);
+    }
+  }
+  return out;
+}
+
+// What a coordinator is asked to do with its project's memories; "" when there are none.
+export function cleanText(st: Store, project: string): string {
+  const ms = kept(st, project);
+  if (ms.length === 0) {
+    return "";
+  }
+  const rows: string[] = [];
+  for (const m of ms) {
+    const over = overIn(st, project, m.text);
+    const more = over.length > SHOWN ? ` and ${over.length - SHOWN} more` : "";
+    const said = over.length > 0 ? `; no longer open (merged, closed or done; a # may also be an issue): ${over.slice(0, SHOWN).join(" ")}${more}` : "";
+    rows.push(`   - ${project !== "" ? `${project}/` : ""}${m.name}: ${m.text.split("\n").length} line(s), ${m.text.length} characters${said}`);
+  }
+  return `Clean the memories, which every session after you reads:\n${rows.join("\n")}\n` +
+    `   For each: crew memory <name> > <file>, edit the file, crew memory set <name> --file <file>. Take out what is over (merged or closed pull requests, finished releases and tasks, waits that ended, plans carried out, notes a later line corrects) and put lines about the same thing together. Keep what still holds: the operator's decisions and rules, how things are done, lessons, where things are, what still waits for somebody. Check a line against crew prs, crew tasks and crew questions --all before you take it out, and keep it when you aren't sure. What is in flight goes in the handoff notes, not in a memory. The text before is kept: the dashboard's Memory page brings it back.`;
+}
+
+// Whether a coordinator that hands over has left the memories as they were: since it was asked to
+// hand over, or in the last two hours when it does so by itself.
+export function uncleaned(st: Store, s: Session, now: i64): bool {
+  const asked = s.relievedAt ?? 0;
+  const since = asked > 0 ? asked : now - 2 * ONE_CLEANUP;
+  return (s.role ?? "") === "coordinator" && !kept(st, s.project ?? "").some((m) => (m.rewrittenAt ?? 0) >= since);
+}
+
+// A memory without the text before its last rewrite, for lists.
+export function listed(m: Memory): Memory {
+  const x = m.clone();
+  if (x.was != null) {
+    x.was = "";
+  }
+  return x;
+}
