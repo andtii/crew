@@ -9,6 +9,7 @@ import { coordinatorDownFor } from "./keeper";
 import { Store, Alert, Session, Runner, OPERATOR } from "./store";
 import { ended, usedOf, roomOf, engineOfInfo } from "./fleet";
 import { extraCa } from "./cloud";
+import { Note } from "./push";
 
 type Cond = { key: string; severity: string; title: string; text: string; sustain: bool };
 
@@ -342,6 +343,14 @@ export function render(ns: Notice[], link: string): string[] {
     lines.push(link);
   }
   return [head, lines.join("\n")];
+}
+
+// A notice as a notification on a device; what the same alert says later takes its place.
+export function noteOf(n: Notice): Note {
+  const title = n.kind === "resolved" ? `Resolved: ${n.alert.title}` : `${icon(n)} ${n.alert.title}`;
+  const body = n.kind === "resolved" ? "" : `${n.alert.text}`;
+  const tag = `alert-${n.alert.id}`;
+  return { title, body, tag };
 }
 
 type SlackBody = { text: string };

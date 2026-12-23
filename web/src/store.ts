@@ -23,6 +23,7 @@ import { MODEL_CHOICES, EFFORT_CHOICES, CODEX_EFFORT_CHOICES, codexModel, sessio
     vaultToken, keepVaultToken, deviceKey, keepDeviceKey, type SecretAsk, type SecretInfo, type SecretState,
     type SetupPlan, type SetupDone, type ProjectPatch, type ProjectRepo, type Layout, type RepoPlace, type RepoAt, TreeRow, type Follow } from './api';
 import { refsIn } from './util';
+import { startPush } from './push';
 
 // A project's own pages, and the ones every project shares.
 export type View = 'home' | 'overview' | 'sessions' | 'tasks' | 'prs' | 'messages' | 'memory' | 'secrets' | 'settings' | 'fleet' | 'setup' | 'new';
@@ -57,7 +58,7 @@ export const st = signal({
     contextLimit: 500000,
     coordinatorTodos: [] as Todo[],
     projects: [] as Projects, // none: the hub works as one
-    notify: false, // browser notifications for new alerts
+    signIn: false, // the hub wants a token this browser doesn't have
     publicUrl: '',
     previews: [] as Preview[],
     defaultModel: '', // the crew's default model ('' = each subscription's)
@@ -496,47 +497,30 @@ export async function refresh() {
 }
 
 let stopped = false;
+let pushStarted = false;
 async function loop() {
     let last = 0;
     while (!stopped) {
         try {
-            if (!st.connected) last = await refresh();
+            if (!st.connected) {
+                last = await refresh();
+                if (st.signIn || !pushStarted) void startPush();
+                pushStarted = true;
+                st.signIn = false;
+            }
             st.connected = true;
             st.error = '';
             const p = await rpc<{ events: CrewEvent[]; last: number }>('feed', { since: last, wait: 25 });
-            if (p.events.length > 0) notifyAlerts(p.events);
             // With nothing happening too: who is there goes by when they were last seen, so a page
             // that keeps an old list calls every machine and session gone after a while.
             if (p.events.length > 0 || Date.now() - refreshedAt > 40000) last = await refresh();
         } catch (e) {
             st.connected = false;
-            st.error = (e as Error).message;
+            st.signIn = e instanceof RpcError && e.status === 401;
+            st.error = st.signIn ? '' : (e as Error).message;
             await new Promise((r) => setTimeout(r, 3000));
         }
     }
-}
-
-// New alerts as browser notifications, when turned on (the page has to be open somewhere).
-function notifyAlerts(evs: CrewEvent[]) {
-    if (!st.notify || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
-    for (const e of evs) {
-        if (e.kind !== 'alert' && e.kind !== 'alert.resolved') continue;
-        try {
-            new Notification('crew', { body: e.text, tag: `crew-${e.seq}` });
-        } catch {
-            // not allowed here
-        }
-    }
-}
-
-export async function toggleNotify() {
-    if (st.notify) {
-        st.notify = false;
-    } else if (typeof Notification !== 'undefined') {
-        const p = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
-        st.notify = p === 'granted';
-    }
-    save('crew.notify', st.notify ? '1' : '');
 }
 
 function save(key: string, value: string) {
@@ -1353,7 +1337,6 @@ let tail: ReturnType<typeof setInterval> | undefined;
 
 export function start() {
     stopped = false;
-    st.notify = load('crew.notify') === '1' && typeof Notification !== 'undefined' && Notification.permission === 'granted';
     readHash();
     window.addEventListener('hashchange', readHash);
     loop();

@@ -1,0 +1,312 @@
+// ES256 (ECDSA on P-256 with SHA-256), which signs what the hub sends to browsers' push services
+// (push.velt). Velt 0.6 checks such signatures but can't make them: the arithmetic mod n and the
+// signing are Velt's own (std/crypto/scalar_p256.velt and ecdsa_p256_sign.velt of its next version,
+// Copyright (c) 2026 The Velt contributors, MIT). Once Velt has p256Sign, this file goes.
+//
+// Constant time in the key and the nonce; the nonce is RFC 6979's, so it needs no randomness.
+
+import { hmacSha256, p256PublicKey, sha256 } from "velt/crypto";
+
+// The group order n, big-endian bytes.
+const N: u8[] = [
+  0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+  0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+];
+
+// n, little-endian limbs, and -n^-1 mod 2^64.
+const N0: u64 = 0xf3b9cac2fc632551;
+const N1: u64 = 0xbce6faada7179e84;
+const N2: u64 = 0xffffffffffffffff;
+const N3: u64 = 0xffffffff00000000;
+const NINV: u64 = 0xccd1c8aaee00bc4f;
+
+/** 2^512 mod n: multiplying by it enters the Montgomery domain. */
+const R2: u64[] = [0x83244c95be79eea2, 0x4699799c49bd6fa6, 0x2845b2392b6bec59, 0x66e12d94f3d95620];
+
+// n - 2, little-endian limbs: the inversion's exponent.
+const NM2: u64[] = [0xf3b9cac2fc63254f, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000];
+
+// `t + a * b + c` as 128 bits (it cannot overflow).
+function mac(t: u64, a: u64, b: u64, c: u64): [u64, u64] {
+  const lo = a * b;
+  const s = lo + t;
+  const s2 = s + c;
+  return [s2, Math.umulh(a, b) + ((s < lo) as u64) + ((s2 < c) as u64)];
+}
+
+// `a - b - c` (c is 0 or 1) and its borrow.
+function sbb(a: u64, b: u64, c: u64): [u64, u64] {
+  const d = a - b;
+  return [d - c, ((a < b) as u64) | ((d < c) as u64)];
+}
+
+/** `n` registers of scalars mod the P-256 order, all zero. */
+class ScalarP256 {
+  r: u64[];
+
+  /** `n` registers, each zero. */
+  constructor(n: usize) {
+    this.r = [];
+    for (let i: usize = 0; i < 4 * n; i++) {
+      this.r.push(0);
+    }
+  }
+
+  // Stores `t` (with the carry `t4`, below 2n) minus n when that is not negative.
+  private store(d: usize, t0: u64, t1: u64, t2: u64, t3: u64, t4: u64) {
+    const [d0, b0] = sbb(t0, N0, 0);
+    const [d1, b1] = sbb(t1, N1, b0);
+    const [d2, b2] = sbb(t2, N2, b1);
+    const [d3, b3] = sbb(t3, N3, b2);
+    const [_, b4] = sbb(t4, 0, b3);
+    const keep = 0 - b4;
+    const o = 4 * d;
+    this.r[o + 3] = (t3 & keep) | (d3 & ~keep);
+    this.r[o] = (t0 & keep) | (d0 & ~keep);
+    this.r[o + 1] = (t1 & keep) | (d1 & ~keep);
+    this.r[o + 2] = (t2 & keep) | (d2 & ~keep);
+  }
+
+  /** `d = a * b / 2^256` mod n (the Montgomery product); `d` may be `a` or `b`. */
+  mul(d: usize, a: usize, b: usize) {
+    const r = this.r;
+    const oa = 4 * a;
+    const ob = 4 * b;
+    const b3 = r[ob + 3];
+    const b0 = r[ob];
+    const b1 = r[ob + 1];
+    const b2 = r[ob + 2];
+    // The highest indexes first: their bounds checks cover the others.
+    const a3 = r[oa + 3];
+    let t0: u64 = 0;
+    let t1: u64 = 0;
+    let t2: u64 = 0;
+    let t3: u64 = 0;
+    let t4: u64 = 0;
+    let t5: u64 = 0;
+    let c: u64 = 0;
+    for (let i: usize = 0; i < 4; i++) {
+      const ai = r[oa + i];
+      [t0, c] = mac(t0, ai, b0, 0);
+      [t1, c] = mac(t1, ai, b1, c);
+      [t2, c] = mac(t2, ai, b2, c);
+      [t3, c] = mac(t3, ai, b3, c);
+      const s = t4 + c;
+      t5 = (s < c) as u64;
+      t4 = s;
+      // t = (t + m n) / 2^64, with m making the low limb zero.
+      const m = t0 * NINV;
+      [t0, c] = mac(t0, m, N0, 0);
+      [t0, c] = mac(t1, m, N1, c);
+      [t1, c] = mac(t2, m, N2, c);
+      [t2, c] = mac(t3, m, N3, c);
+      const s2 = t4 + c;
+      t3 = s2;
+      t4 = t5 + ((s2 < c) as u64);
+    }
+    this.store(d, t0, t1, t2, t3, t4);
+  }
+
+  /** `d = a + b` mod n (in or out of the Montgomery domain alike); `d` may be `a` or `b`. */
+  add(d: usize, a: usize, b: usize) {
+    const r = this.r;
+    const oa = 4 * a;
+    const ob = 4 * b;
+    // The highest indexes first: their bounds checks cover the others.
+    const a3 = r[oa + 3];
+    const b3 = r[ob + 3];
+    const s0 = r[oa] + r[ob];
+    const c0 = (s0 < r[ob]) as u64;
+    const x1 = r[oa + 1] + r[ob + 1];
+    const s1 = x1 + c0;
+    const c1 = ((x1 < r[ob + 1]) as u64) | ((s1 < c0) as u64);
+    const x2 = r[oa + 2] + r[ob + 2];
+    const s2 = x2 + c1;
+    const c2 = ((x2 < r[ob + 2]) as u64) | ((s2 < c1) as u64);
+    const x3 = a3 + b3;
+    const s3 = x3 + c2;
+    const c3 = ((x3 < b3) as u64) | ((s3 < c2) as u64);
+    // Both below n, so the sum is below 2n: one conditional subtraction.
+    this.store(d, s0, s1, s2, s3, c3);
+  }
+
+  /**
+   * Register `d` = the big-endian bytes `b[at..at + len]` (at most 32) as a number reduced
+   * mod n, in the Montgomery domain; `tmp` is scratch. Returns whether the number was below n
+   * (so a caller can refuse an out-of-range r or s).
+   */
+  decode(d: usize, b: u8[], at: usize, len: usize, tmp: usize): bool {
+    const w: u64[] = [0, 0, 0, 0];
+    for (let i: usize = 0; i < len; i++) {
+      const k = len - 1 - i;
+      w[k >> 3] |= (b[at + i] as u64) << ((8 * (k & 7)) as u64);
+    }
+    const [_0, b0] = sbb(w[0], N0, 0);
+    const [_1, b1] = sbb(w[1], N1, b0);
+    const [_2, b2] = sbb(w[2], N2, b1);
+    const [_3, b3] = sbb(w[3], N3, b2);
+    // Below 2^256 < 2n: one conditional subtraction reduces (store does it).
+    this.store(tmp, w[0], w[1], w[2], w[3], 0);
+    for (let i: usize = 0; i < 4; i++) {
+      this.r[4 * d + i] = R2[i];
+    }
+    this.mul(d, tmp, d);
+    return b3 == 1;
+  }
+
+  /** Whether register `a` is zero (public data: variable time). */
+  isZero(a: usize): bool {
+    const o = 4 * a;
+    return (this.r[o] | this.r[o + 1] | this.r[o + 2] | this.r[o + 3]) == 0;
+  }
+
+  /** Register `a` out of the Montgomery domain, as four little-endian limbs. */
+  limbs(a: usize, tmp: usize): u64[] {
+    for (let i: usize = 0; i < 4; i++) {
+      this.r[4 * tmp + i] = i == 0 ? 1 : 0;
+    }
+    this.mul(tmp, a, tmp);
+    return [this.r[4 * tmp], this.r[4 * tmp + 1], this.r[4 * tmp + 2], this.r[4 * tmp + 3]];
+  }
+
+  /** `d = 1 / a` as a^(n - 2) (`d` not `a`); the exponent is public, so this branches on it. */
+  invert(d: usize, a: usize) {
+    // d = 1 in the domain: R mod n is the Montgomery form of 1, which a * R2 * 1 gives.
+    let started = false;
+    for (let i: usize = 0; i < 256; i++) {
+      const bit = 255 - i;
+      if (started) {
+        this.mul(d, d, d);
+      }
+      if (((NM2[bit >> 6] >> ((bit & 63) as u64)) & 1) == 1) {
+        if (started) {
+          this.mul(d, d, a);
+        } else {
+          for (let k: usize = 0; k < 4; k++) {
+            this.r[4 * d + k] = this.r[4 * a + k];
+          }
+          started = true;
+        }
+      }
+    }
+  }
+}
+
+// Whether 0 < k < n; nothing branches on or indexes by a byte's value.
+function inRange(k: u8[]): bool {
+  if (k.length != 32) {
+    return false;
+  }
+  let any: u64 = 0;
+  let borrow: u64 = 0;
+  for (let i: usize = 0; i < 32; i++) {
+    const d = (k[31 - i] as u64) - (N[31 - i] as u64) - borrow;
+    borrow = d >> 63;
+    any |= k[31 - i] as u64;
+  }
+  return (((any + 0xff) >> 8) & borrow) == 1;
+}
+
+// Scalar registers.
+const S_E: usize = 0;
+const S_R: usize = 1;
+const S_D: usize = 2;
+const S_K: usize = 3;
+const S_TMP: usize = 4;
+
+/** The signature of `message` by `privateKey` (32 bytes): r and s, 32 bytes each (RFC 7518 §3.4). */
+export function es256(privateKey: u8[], message: u8[]): u8[] {
+  if (!inRange(privateKey)) {
+    throw new Error("not a P-256 private key");
+  }
+  const h = modN(sha256(message));
+  const s = new ScalarP256(5);
+  s.decode(S_E, h, 0, 32, S_TMP);
+  s.decode(S_D, privateKey, 0, 32, S_TMP);
+  // RFC 6979 §3.2 b..g.
+  let v: u8[] = [];
+  let k: u8[] = [];
+  for (let i: usize = 0; i < 32; i++) {
+    v.push(1);
+    k.push(0);
+  }
+  k = hmacSha256(k, joined(v, 0, privateKey, h));
+  v = hmacSha256(k, v);
+  k = hmacSha256(k, joined(v, 1, privateKey, h));
+  v = hmacSha256(k, v);
+  while (true) {
+    // §3.2 h: one HMAC gives a candidate.
+    v = hmacSha256(k, v);
+    if (inRange(v)) {
+      const sig = signWith(s, v);
+      if (sig.length > 0) {
+        return sig;
+      }
+    }
+    const next: u8[] = v.slice();
+    next.push(0);
+    k = hmacSha256(k, next);
+    v = hmacSha256(k, v);
+  }
+}
+
+// The signature with the nonce `nonce` (0 < nonce < n), or [] when r or s is zero.
+function signWith(s: ScalarP256, nonce: u8[]): u8[] {
+  const point = p256PublicKey(nonce);
+  // r = x(kG) mod n (x is below 2n, and decode reduces once).
+  s.decode(S_R, point, 1, 32, S_TMP);
+  if (s.isZero(S_R)) {
+    return [];
+  }
+  // s = (e + r d) / k.
+  s.decode(S_K, nonce, 0, 32, S_TMP);
+  s.invert(S_TMP, S_K);
+  s.mul(S_K, S_R, S_D);
+  s.add(S_K, S_K, S_E);
+  s.mul(S_K, S_K, S_TMP);
+  if (s.isZero(S_K)) {
+    return [];
+  }
+  const out: u8[] = [];
+  put(out, s.limbs(S_R, S_TMP));
+  put(out, s.limbs(S_K, S_TMP));
+  return out;
+}
+
+// Little-endian limbs as 32 big-endian bytes.
+function put(out: u8[], x: u64[]) {
+  for (let i: usize = 0; i < 32; i++) {
+    out.push(((x[3 - (i >> 3)] >> ((56 - 8 * (i & 7)) as u64)) & 0xff) as u8);
+  }
+}
+
+// bits2octets (RFC 6979 §2.3.4): a hash, which is public, as a number mod n.
+function modN(digest: u8[]): u8[] {
+  const h: u8[] = digest.slice();
+  let below = false;
+  for (let i: usize = 0; i < 32; i++) {
+    if (h[i] != N[i]) {
+      below = h[i] < N[i];
+      break;
+    }
+  }
+  if (!below) {
+    let borrow: i32 = 0;
+    for (let i: usize = 0; i < 32; i++) {
+      const j = 31 - i;
+      const d = (h[j] as i32) - (N[j] as i32) - borrow;
+      borrow = d < 0 ? 1 : 0;
+      h[j] = (d & 0xff) as u8;
+    }
+  }
+  return h;
+}
+
+// V || sep || x || h, the input of RFC 6979's K updates.
+function joined(v: u8[], sep: u8, x: u8[], h: u8[]): u8[] {
+  const out: u8[] = v.slice();
+  out.push(sep);
+  for (const b of x) out.push(b);
+  for (const b of h) out.push(b);
+  return out;
+}

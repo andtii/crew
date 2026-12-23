@@ -892,3 +892,11 @@ a.line:hover { background: var(--hover); text-decoration: none; }
 .hidden-value { -webkit-text-security: disc; resize: vertical; }
 .secret-cmd { margin: 8px 0 4px; white-space: pre-wrap; max-height: 220px; overflow: auto; }
 .secret-past { padding: 10px 20px; border-top: 1px solid var(--line-soft); }
+
+/* the Notifications panel and signing in */
+.notify { display: flex; flex-direction: column; gap: 12px; }
+.notify h2 { font-size: 16px; }
+.notify-steps { margin: 0; padding-left: 22px; list-style: decimal; }
+.notify-steps li + li { margin-top: 10px; }
+.notify .bad { color: var(--bad); overflow-wrap: anywhere; }
+.notify-dev { padding: 8px 0; }

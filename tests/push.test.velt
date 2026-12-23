@@ -1,0 +1,120 @@
+import { p256PrivateKey, p256PublicKey, p256Verify, sha256 } from "velt/crypto";
+import { base64UrlDecode, hexDecode, hexEncode, utf8Decode, utf8Encode } from "velt/encoding";
+import { existsSync, readFileSync, removeSync, writeFileSync } from "velt/fs";
+import { tmpdir } from "velt/os";
+import { es256 } from "../src/es256";
+import { Push, hostOf, pushService, vapid } from "../src/push";
+
+// r and s as the DER that p256Verify reads.
+function der(sig: u8[]): u8[] {
+  const body: u8[] = [];
+  for (const at of [0, 32]) {
+    const n = sig.slice(at, at + 32);
+    let from = 0;
+    while (from < 31 && n[from] === 0) from++;
+    const pad = n[from] >= 128;
+    body.push(2 as u8);
+    body.push((32 - from + (pad ? 1 : 0)) as u8);
+    if (pad) body.push(0 as u8);
+    for (const b of n.slice(from)) body.push(b as u8);
+  }
+  const out: u8[] = [0x30, body.length as u8];
+  for (const b of body) out.push(b);
+  return out;
+}
+
+// RFC 6979 A.2.5, P-256 with SHA-256.
+export function test_es256_makes_the_signatures_of_the_rfc() {
+  const key = hexDecode("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
+  assertEq(hexEncode(es256(key, utf8Encode("sample"))), "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8");
+  assertEq(hexEncode(es256(key, utf8Encode("test"))), "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083");
+}
+
+export function test_velt_accepts_what_es256_signs() {
+  for (let i = 0; i < 40; i++) {
+    const key = p256PrivateKey();
+    const text = utf8Encode(`message ${i}`);
+    const sig = es256(key, text);
+    assertEq(sig.length, 64);
+    assert(p256Verify(p256PublicKey(key), sha256(text), der(sig)));
+    assert(!p256Verify(p256PublicKey(key), sha256(utf8Encode("another")), der(sig)));
+  }
+}
+
+export function test_only_push_services_are_posted_to() {
+  for (const a of ["https://web.push.apple.com/abc", "https://fcm.googleapis.com/fcm/send/x:y", "https://updates.push.services.mozilla.com/wpush/v2/z", "https://db5p.notify.windows.com/w/?token=1"]) {
+    assert(pushService(a), a);
+  }
+  for (const a of ["http://web.push.apple.com/abc", "https://127.0.0.1/x", "https://evil.example/web.push.apple.com", "https://web.push.apple.com.evil.example/", "https://web.push.apple.com@evil.example/", "https://evil.example#.push.apple.com", "https://push.apple.com:22/x", ""]) {
+    assert(!pushService(a), a);
+  }
+  assertEq(hostOf("https://Web.Push.Apple.com?x"), "web.push.apple.com");
+}
+
+export function test_the_signed_header() {
+  const key = p256PrivateKey();
+  const h = vapid(key, "https://web.push.apple.com/abc?d", 1000000);
+  assert(h.startsWith("vapid t="));
+  const t = h.slice(8).split(", k=");
+  const parts = t[0].split(".");
+  assertEq(utf8Decode(base64UrlDecode(parts[0])), `{"typ":"JWT","alg":"ES256"}`);
+  assertEq(utf8Decode(base64UrlDecode(parts[1])), `{"aud":"https://web.push.apple.com","exp":44200,"sub":"https://example.com"}`);
+  assert(p256Verify(base64UrlDecode(t[1]), sha256(utf8Encode(`${parts[0]}.${parts[1]}`)), der(base64UrlDecode(parts[2]))));
+}
+
+export function test_a_device_gets_its_own_notes() {
+  const p = new Push("");
+  const a = p.add("https://web.push.apple.com/a", "iPad", 1);
+  const b = p.add("https://fcm.googleapis.com/b", "Android phone", 2);
+  assertEq(p.queue([{ title: "one", body: "1", tag: "alert-1" }], "").to.length, 2);
+  p.queue([{ title: "two", body: "2", tag: "alert-2" }], a.id);
+  assertEq((p.take(a.key) ?? []).map((n) => n.title).join(), "one,two");
+  // Asked again (the second wake of the two): the same.
+  assertEq((p.take(a.key) ?? []).length, 2);
+  assertEq((p.take(b.key) ?? []).map((n) => n.title).join(), "one");
+  p.queue([{ title: "three", body: "3", tag: "alert-3" }], "");
+  assertEq((p.take(a.key) ?? []).map((n) => n.title).join(), "three");
+  assert(p.take("") == null);
+  assert(p.take("nope") == null);
+}
+
+export function test_devices_come_and_go() {
+  const p = new Push("");
+  const a = p.add("https://web.push.apple.com/a", "iPad", 1);
+  const again = p.add("https://web.push.apple.com/a", "iPad", 2);
+  assertEq(again.id, a.id);
+  assert(p.take(a.key) == null, "the old key is gone");
+  assertEq(p.rows().length, 1);
+  p.said(a.id, 500, "web.push.apple.com: HTTP 500", 3);
+  assertEq(p.rows()[0].failed, "web.push.apple.com: HTTP 500");
+  p.said(a.id, 201, "", 4);
+  assertEq(p.rows()[0].failed, "");
+  assertEq(p.rows()[0].sentAt, 4);
+  p.said(a.id, 410, "web.push.apple.com: HTTP 410", 5);
+  assertEq(p.rows().length, 0);
+  for (let i = 0; i < 25; i++) p.add(`https://web.push.apple.com/${i}`, "x", i as i64);
+  assertEq(p.rows().length, 20);
+}
+
+export function test_kept_in_its_file() {
+  const path = `${tmpdir()}/crew-push-test.json`;
+  for (const f of [path, `${path}.broken`]) {
+    if (existsSync(f)) removeSync(f);
+  }
+  const p = new Push(path);
+  const key = p.publicKey();
+  const d = p.add("https://web.push.apple.com/a", "iPad", 1);
+  const q = new Push(path);
+  assertEq(q.publicKey(), key);
+  assertEq(q.rows()[0].label, "iPad");
+  assert(q.take(d.key) != null);
+  assert(!readFileSync(path).includes(d.key), "a device's key itself isn't kept");
+  writeFileSync(path, "{");
+  const r = new Push(path);
+  assertEq(r.rows().length, 0);
+  assert(existsSync(`${path}.broken`));
+  assert(r.publicKey() !== "");
+  assertEq(r.problem, "");
+  removeSync(path);
+  removeSync(`${path}.broken`);
+}
