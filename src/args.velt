@@ -1,0 +1,48 @@
+// Texts on the command line may start with a dash: a memory's line is often "- like this". The
+// argument parser takes whatever starts with one for an option, so such a text is marked before
+// it parses and unmarked after. No option has a space in its name: "- text", "--- a heading" and
+// "--force is needed" are texts, "--force" and "--title=two words" aren't.
+
+import { ArgParser, ParsedArgs } from "velt/cli";
+
+const MARK = "\u0001";
+
+export function isText(arg: string): bool {
+  if (!arg.startsWith("-")) {
+    return false;
+  }
+  const eq = arg.indexOf("=");
+  const name = eq < 0 ? arg : arg.slice(0, eq);
+  return [" ", "\t", "\n", "\r"].some((c) => name.includes(c));
+}
+
+// Whether `arg` is an option that takes the next argument, whatever that starts with.
+function wantsValue(p: ArgParser, arg: string): bool {
+  if (!arg.startsWith("--") || arg === "--" || isText(arg)) {
+    return false;
+  }
+  try {
+    p.parse([arg]);
+  } catch (e) {
+    return e.message.includes("requires a value");
+  }
+  return false;
+}
+
+export function parseTexts(p: ArgParser, argv: string[]): ParsedArgs {
+  const marked: string[] = [];
+  let value = false; // this one is the value of the option before it
+  let rest = false; // after "--" nothing is an option
+  for (const x of argv) {
+    marked.push(!value && !rest && isText(x) ? `${MARK}${x}` : `${x}`);
+    rest = rest || (!value && x === "--");
+    value = !value && !rest && wantsValue(p, x);
+  }
+  const a = p.parse(marked);
+  for (let i = 0; i < a.positionals.length; i++) {
+    if (a.positionals[i].startsWith(MARK)) {
+      a.positionals[i] = a.positionals[i].slice(MARK.length);
+    }
+  }
+  return a;
+}

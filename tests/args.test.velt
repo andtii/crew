@@ -1,0 +1,32 @@
+import { ArgParser } from "velt/cli";
+import { parseTexts } from "../src/args";
+
+function parser(): ArgParser {
+  return new ArgParser("crew", "").option("as", {}).option("why", {}).flag("force", {});
+}
+
+function texts(argv: string[]): string {
+  const a = parseTexts(parser(), argv);
+  return `${a.positionals.join("|")} as=${a.get("as") ?? ""} why=${a.get("why") ?? ""} force=${a.flag("force")}`;
+}
+
+export function test_texts_that_start_with_a_dash() {
+  assertEq(texts(["memory", "append", "x/crew", "- a line", "--as", "me"]), "memory|append|x/crew|- a line as=me why= force=false");
+  assertEq(texts(["note", "--- heading", "--force is needed", "-x\ny", "--force"]), "note|--- heading|--force is needed|-x\ny as= why= force=true");
+  // An option's value may start with one as well, also right after another.
+  assertEq(texts(["done", "--why", "- it works", "- text", "--why=- b"]), "done|- text as= why=- b force=false");
+  assertEq(texts(["done", "--why", "- it works", "--force", "- text"]), "done|- text as= why=- it works force=true");
+  assertEq(texts(["done", "--as", "--", "- a", "--", "- b", "--force"]), "done|- a|- b|--force as=-- why= force=false");
+}
+
+export function test_mistyped_options_are_still_said() {
+  for (const bad of [["note", "--forse"], ["note", "-x"], ["note", "--forse=a b"], ["note", "--as"]]) {
+    let why = "";
+    try {
+      parseTexts(parser(), bad);
+    } catch (e) {
+      why = e.message;
+    }
+    assert(why.includes("option") || why.includes("Option"), bad.join(" "));
+  }
+}
