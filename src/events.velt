@@ -78,3 +78,17 @@ function firstLine(s: string): string {
 export function crewText(lines: string[]): string {
   return `[crew] ${lines.length === 1 ? lines[0] : `\n${lines.join("\n")}`}`;
 }
+
+// Claude Code shows about the first 500 characters of a line from a Monitor and drops the rest.
+const SHOWN = 400;
+
+/// eventLine for `crew watch`: a long one says, before the place where it is cut, how to read it.
+export function watchLine(e: Event): string {
+  const line = eventLine(e);
+  if (line.length <= SHOWN) {
+    return line;
+  }
+  const hint = `(${line.length} characters; if this is cut, all of it: crew message ${e.seq})`;
+  const at = line.indexOf(": ");
+  return at > 0 && at < 80 ? `${line.slice(0, at)} ${hint}${line.slice(at)}` : `${hint} ${line}`;
+}

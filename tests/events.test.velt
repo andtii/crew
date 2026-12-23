@@ -1,0 +1,16 @@
+import { Event } from "../src/store";
+import { eventLine, watchLine } from "../src/events";
+
+function msg(text: string): Event {
+  return { seq: 812, at: 0, kind: "msg", from: "ann", to: "bob", task: 0, text };
+}
+
+export function test_long_messages_say_how_to_read_them() {
+  assertEq(watchLine(msg("short: yes")), "MSG from ann: short: yes");
+  const long = `start ${"x".repeat(600)} end`;
+  const line = watchLine(msg(long));
+  assert(line.startsWith("MSG from ann (") && line.indexOf("crew message 812") < 100, line);
+  assert(line.endsWith(long));
+  // In full it is as it was.
+  assertEq(eventLine(msg(long)), `MSG from ann: ${long}`);
+}
