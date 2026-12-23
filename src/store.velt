@@ -230,6 +230,7 @@ export type Runner = {
   lastSeen: i64;
   version?: string; // the crew it runs (missing: older than updates from the dashboard)
   trees?: bool; // it can clone and make worktrees (worktrees.velt)
+  moves?: bool; // it can take a session's conversation to another subscription (switch.velt)
   tidies?: bool; // it can look at and remove them (cleanup.velt)
   looked?: i64; // when it last looked for the projects' repositories (missing: an older crew)
   build?: string; // its versions/<name> ("" = the installed binary)
@@ -265,6 +266,7 @@ export type Command = {
   images?: ImageIn[]; // pasted into the message (say, or a start that resumes)
   tags?: string[]; // a start: the tags the session joins with
   system?: string; // a start: what goes into its system prompt (its memories)
+  from?: string; // a start that resumes: the profile its conversation is in, when it is another
   allow?: string[]; // a start: what auto mode lets it do (routine.velt)
   work?: RepoWork; // a start: make its folder first (`dir` is ""); a clone: the repository
   job?: TreeJob; // tree-check, tree-remove: the worktree
@@ -358,6 +360,16 @@ export type Session = {
   repo?: string; // the repository it was started in (owner/name), when it was one by name
   work?: RepoWork; // until it has its folder: what the runner makes one from
   tree?: TreeInfo; // the folder it got
+  // Moving to another subscription (switch.velt): to which, while its process ends; what it was told
+  // meanwhile; the one its conversation is still in until it runs again; when it last moved; the one
+  // asked for (or "any"), for when its turn ends; that a limit stopped it; that nobody had room.
+  moving?: string;
+  movingText?: string;
+  movedFrom?: string;
+  movedAt?: i64;
+  wantProfile?: string;
+  hitLimit?: bool;
+  noRoomTold?: bool;
 };
 
 // A handoff: who passed what to whom, with the notes (crew handoffs).
@@ -450,6 +462,9 @@ export type UsagePolicy = {
   owner?: bool;
   // The only profiles crew picks (--profile any, handovers) and starts sessions on; [] = all.
   profiles?: string[];
+  // From how many percent of a shared window crew moves its sessions to another subscription
+  // (switch.velt); missing = 98.
+  at?: i64;
 };
 
 // stats.velt: a machine in one sample (cpu and mem 0..1, -1 unknown).

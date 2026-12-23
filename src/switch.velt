@@ -1,0 +1,151 @@
+// Moving sessions to another subscription before theirs runs out, and going on when it did.
+//
+// At the policy's percentage of a shared window (98 unless crew usage policy --at says otherwise)
+// every Claude Code session crew started on that profile moves to another one on its machine: when
+// its turn ends its process stops, the runner copies its conversation to the other profile's
+// directory and resumes it there (fleet.velt: moveSession). Name, tasks, sessions and role stay.
+//
+// One that a limit stopped moves the same way and carries on. With nowhere to go it waits, and
+// carries on by itself once its limit has reset.
+
+import { Store, Session, Runner, CrewError, UsageWindow, OPERATOR, COORDINATOR } from "./store";
+import { ended, runner, infoOf, usedOf, profileRows, ProfileRow, load, allowedProfile, ownerManagesUsage, switchAt, movable, moveSession, session, say, stop, coordinatorOf, NEARLY_FULL } from "./fleet";
+import { scopedFamily } from "./models";
+
+const RUNNER_LIVE_MS: i64 = 90000;
+// A session that just moved stays a while, whatever the numbers say (unless a limit stops it).
+const STAY_MS: i64 = 1800000;
+
+// The fullest window every model shares: a model's own week moves the session to another model.
+function shared(usage: UsageWindow[], now: i64): f64 {
+  return usedOf(usage.filter((w) => scopedFamily(w.window) === ""), now);
+}
+
+// The subscription a session goes to: ready, on its machine, another account, allowed, below the
+// percentage itself; of those the one with the most left. null = none.
+function roomFor(st: Store, s: Session, now: i64): ProfileRow | null {
+  const all = profileRows(st, now);
+  const mine = all.find((p) => p.runner === s.runner && p.name === (s.profile ?? ""));
+  const account = mine != null ? mine.account : "";
+  const top = Math.min((switchAt(st) as f64) / 100.0, 0.98);
+  const fits = all.filter((p) => p.runner === s.runner && p.name !== (s.profile ?? "") && p.engine !== "codex" && p.state === "ready" && (p.account === "" || p.account !== account) && shared(p.usage, now) < top && allowedProfile(st, p.name, s.project ?? ""));
+  const roomy = fits.filter((p) => shared(p.usage, now) < NEARLY_FULL);
+  const from = roomy.length > 0 ? roomy : fits;
+  let best: ProfileRow | null = null;
+  for (const p of from) {
+    if (best == null || load(p, all) < load(best, all)) {
+      best = p;
+    }
+  }
+  return best;
+}
+
+function percent(x: f64): string {
+  return `${Math.round(x * 100.0)}%`;
+}
+
+// One session: what was done with it ("" = nothing).
+function switchOne(st: Store, s: Session, now: i64): string {
+  const hit = s.hitLimit ?? false;
+  const want = s.wantProfile ?? "";
+  // Between turns only; one that a limit ended counts too.
+  if (!(s.status === "idle" || (hit && ended(s) && s.status !== "lost")) || s.claudeId === "" || (s.moving ?? "") !== "") {
+    return "";
+  }
+  const r = runner(st, s.runner);
+  if (r == null || now - r.lastSeen >= RUNNER_LIVE_MS) {
+    return "";
+  }
+  if (want !== "") {
+    const to = want === "any" ? (roomFor(st, s, now)?.name ?? "") : want.clone();
+    s.wantProfile = undefined;
+    if (to === "") {
+      return "";
+    }
+    moveSession(st, s, to, "asked for", now);
+    return `${s.id} to ${to}`;
+  }
+  if (ownerManagesUsage(st) || st.noAutoHandoff) {
+    return "";
+  }
+  const pi = infoOf(r, s.profile ?? "");
+  if (pi == null) {
+    return "";
+  }
+  const used = shared(pi.usage ?? [], now);
+  const limited = pi.limitedUntil > now;
+  if (hit && !limited && used < 1.0) {
+    s.hitLimit = undefined;
+    say(st, OPERATOR, s.id, "[crew] The usage limit that stopped you is over. Carry on where you were.", now);
+    return `${s.id} carries on`;
+  }
+  const full = limited || used * 100.0 >= (switchAt(st) as f64);
+  if (!full || (!hit && (s.movedAt ?? 0) > 0 && now - (s.movedAt ?? 0) < STAY_MS)) {
+    return "";
+  }
+  if (!movable(st, s)) {
+    return "";
+  }
+  const to = roomFor(st, s, now);
+  const how = limited ? `${s.profile ?? ""} is at its limit` : `${s.profile ?? ""} is at ${percent(used)}`;
+  if (to == null) {
+    if (!(s.noRoomTold ?? false)) {
+      s.noRoomTold = true;
+      const lead = coordinatorOf(st, s.project ?? "")?.agent ?? COORDINATOR;
+      st.emit(now, "usage.low", s.runner.clone(), lead, 0, `${s.id} (${s.agent}) can't move: ${how} and no other subscription on ${s.runner} has room. It works on until the limit and carries on by itself when it resets.`);
+    }
+    return "";
+  }
+  s.noRoomTold = undefined;
+  const name = to.name.clone();
+  moveSession(st, s, name, how, now);
+  return `${s.id} to ${name}`;
+}
+
+// Every 30 s, and when a turn ends. How many it did something with.
+export function switchDue(st: Store, now: i64, only: string = ""): i64 {
+  const ids = st.sessions.filter((s) => only === "" || s.id === only).map((s) => s.id.clone());
+  let n: i64 = 0;
+  for (const id of ids) {
+    try {
+      if (switchOne(st, session(st, id), now) !== "") {
+        n++;
+      }
+    } catch (e) {
+      // the next look tries again
+    }
+  }
+  return n;
+}
+
+// `crew switch <session> [--profile <name>|any]`: now if it is idle, else when its turn ends.
+export function askSwitch(st: Store, who: string, id: string, profile: string, now: i64): Session {
+  const s = session(st, id);
+  if (!st.manages(who) && who !== s.by && who !== s.agent && !(st.isLead(who) && st.projectOf(who) === (s.project ?? ""))) {
+    throw new CrewError(403, `only the operator, its coordinator, whoever started ${s.id} or the session itself moves it`);
+  }
+  if (ended(s) && !(s.hitLimit ?? false)) {
+    throw new CrewError(409, `${s.id} is ${s.status}`);
+  }
+  const r = runner(st, s.runner);
+  if (r == null || !(r.moves ?? false)) {
+    throw new CrewError(409, `the runner ${s.runner} can't move sessions yet: update it (crew update runners)`);
+  }
+  if (!movable(st, s)) {
+    throw new CrewError(409, `${s.id} can't move: that takes a Claude Code session that has begun, and another Claude subscription on ${s.runner} it may use`);
+  }
+  const to = profile === "" ? "any" : profile;
+  if (to === "any") {
+    if (roomFor(st, s, now) == null) {
+      throw new CrewError(409, `no other subscription on ${s.runner} has room (crew profiles)`);
+    }
+  } else {
+    const p = profileRows(st, now).find((x) => x.runner === s.runner && x.name === to);
+    if (p == null || p.engine === "codex" || p.name === (s.profile ?? "") || p.state !== "ready" || !allowedProfile(st, to, s.project ?? "")) {
+      throw new CrewError(409, `${s.id} can't move to ${to} (${p == null ? `${s.runner} has no such profile` : p.name === (s.profile ?? "") ? "it runs there" : p.state !== "ready" ? p.state : "not one it may use"})`);
+    }
+  }
+  s.wantProfile = to.clone();
+  switchDue(st, now, id);
+  return s;
+}

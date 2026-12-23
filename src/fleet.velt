@@ -181,6 +181,9 @@ function queue(st: Store, s: Session, kind: string, text: string, resume: string
     resume, profile: s.profile ?? "", agent: s.agent, by: s.by, images, tags,
     system: kind === "start" ? startText(st, s) : "",
   });
+  if (kind === "start" && resume !== "" && (s.movedFrom ?? "") !== "") {
+    st.commands[st.commands.length - 1].from = ownCopy(s.movedFrom ?? "");
+  }
   if (kind === "start" && s.work != null) {
     st.commands[st.commands.length - 1].work = s.work.clone();
   }
@@ -362,7 +365,12 @@ export function runnerJoin(st: Store, name: string, host: string, os: string, ro
   r.profileInfo = merged;
   r.lastSeen = now;
   const lost: Session[] = [];
+  const moved: string[] = [];
   for (const s of st.sessions) {
+    if (s.runner === name && s.status === "stopping" && (s.moving ?? "") !== "" && !live.includes(s.id)) {
+      moved.push(s.id.clone());
+      continue;
+    }
     if (s.runner === name && !ended(s) && s.status !== "queued" && !live.includes(s.id)) {
       s.status = "lost";
       s.exit = "the runner restarted";
@@ -376,6 +384,9 @@ export function runnerJoin(st: Store, name: string, host: string, os: string, ro
     st.emit(now, "session.exited", agent, by, 0, `${s.id} lost: the runner restarted${s.claudeId !== "" ? ` (crew say ${s.id} ... resumes it)` : ""}`);
   }
   st.setCommands(st.commands.filter((c) => c.runner !== name || c.kind === "start" || c.kind === "preview" || c.kind === "preview-close" || live.includes(c.session)));
+  for (const id of moved) {
+    finishMove(st, session(st, id), now);
+  }
   // A start that was handed out but whose "started" never arrived (the hub went down between):
   // running on the runner means working; not there, and no start waiting, means start it again.
   const restart: i64[] = [];
@@ -690,12 +701,18 @@ export function allowedProfile(st: Store, name: string, project: string = ""): b
 
 // `crew usage policy [--owner on|off] [--profiles a,b|all]`: who may change it is the operator,
 // the coordinator, or a maintainer.
-export function setUsagePolicy(st: Store, who: string, owner: string, profiles: string, now: i64): UsagePolicy {
+export function setUsagePolicy(st: Store, who: string, owner: string, profiles: string, now: i64, at: i64 = -1): UsagePolicy {
   const a = st.agent(who);
   if (who !== OPERATOR && !st.isLead(who) && !(a != null && a.tags.includes("maintainer"))) {
     throw new CrewError(403, "only the operator, the coordinator or a maintainer sets the usage policy");
   }
-  const p: UsagePolicy = { owner: st.s.usagePolicy?.owner ?? false, profiles: st.s.usagePolicy?.profiles ?? [] };
+  const p: UsagePolicy = { owner: st.s.usagePolicy?.owner ?? false, profiles: st.s.usagePolicy?.profiles ?? [], at: st.s.usagePolicy?.at };
+  if (at >= 0) {
+    if (at < 50 || at > 100) {
+      throw new CrewError(400, `--at is a percentage from 50 to 100 (got ${at})`);
+    }
+    p.at = at;
+  }
   if (owner === "on" || owner === "off") {
     p.owner = owner === "on";
   } else if (owner !== "") {
@@ -704,7 +721,7 @@ export function setUsagePolicy(st: Store, who: string, owner: string, profiles: 
   if (profiles !== "") {
     p.profiles = profiles === "all" ? [] : profiles.split(",").map((x) => x.trim()).filter((x) => x !== "");
   }
-  const changed = owner !== "" || profiles !== "";
+  const changed = owner !== "" || profiles !== "" || at >= 0;
   st.s.usagePolicy = p;
   if (changed) {
     st.emit(now, "profile", who, COORDINATOR, 0, `usage policy (set by ${who}): ${policyText(p)}`);
@@ -714,7 +731,7 @@ export function setUsagePolicy(st: Store, who: string, owner: string, profiles: 
 
 export function policyText(p: UsagePolicy): string {
   const only = p.profiles ?? [];
-  return `${(p.owner ?? false) ? "the owner manages usage (no wind-down or handover for usage; USAGE LOW to the coordinator only)" : "crew hands over when a profile runs low"}; ${only.length > 0 ? `only profiles ${only.join(", ")}` : "any profile"}`;
+  return `${(p.owner ?? false) ? "the owner manages usage (no wind-down or handover for usage; USAGE LOW to the coordinator only)" : `at ${p.at ?? 98}% crew moves its sessions to another subscription`}; ${only.length > 0 ? `only profiles ${only.join(", ")}` : "any profile"}`;
 }
 
 // Tells whoever runs on a profile that one of its windows is filling up: the sessions running
@@ -741,17 +758,95 @@ function alertUsage(st: Store, runnerName: string, host: string, profile: string
     return;
   }
   const text = `profile ${profile} on ${runnerName}: ${w.window} ${pct}% used${left}. Wind down and hand over before it runs out: commit and push, write notes, crew handoff --brief-file <notes> --profile any`;
+  // Crew moves its own sessions (switch.velt); who it can't move hands over.
+  const at = switchAt(st);
+  const easy = `profile ${profile} on ${runnerName}: ${w.window} ${pct}% used${left}. At ${at}% crew moves you to another subscription by itself, between two turns, with your whole conversation: carry on. Background jobs and monitors end then, so from now on don't end a turn while one runs that can't be started again.`;
   for (const t of targets) {
-    st.emit(now, "usage.low", runnerName, t, 0, text);
+    const own = st.sessions.find((x) => x.agent === t && !ended(x));
+    st.emit(now, "usage.low", runnerName, t, 0, own != null && movable(st, own) ? easy : text);
   }
-  // At 95% the sessions crew started on it are asked to wind down, once each.
+  tellLeads(st, runnerName, profile, `${w.window} ${pct}% used${left}`, targets, now);
+  // At 95% the sessions crew started on it and can't move are asked to wind down, once each.
   if (w.utilization >= 0.95 && !st.noAutoHandoff) {
-    const due = st.sessions.filter((s) => s.runner === runnerName && (s.profile ?? "") === profile && !ended(s) && (s.relievedAt ?? 0) === 0 && s.status !== "queued");
+    const due = st.sessions.filter((s) => s.runner === runnerName && (s.profile ?? "") === profile && !ended(s) && (s.relievedAt ?? 0) === 0 && s.status !== "queued" && !movable(st, s));
     for (const s of due) {
       say(st, OPERATOR, s.id, windDownText(`profile ${profile} is at ${pct}% of its ${w.window} window`, "", cleanFor(st, s)), now);
       s.relievedAt = now;
     }
   }
+}
+
+// From how many percent crew moves its sessions (crew usage policy --at).
+export function switchAt(st: Store): i64 {
+  return st.s.usagePolicy?.at ?? 98;
+}
+
+// Whether crew can move a session to another subscription with its conversation: Claude Code's,
+// under a runner that knows how, where there is another one it may use. Whether that has room is
+// seen when the time comes.
+export function movable(st: Store, s: Session): bool {
+  const r = runner(st, s.runner);
+  if (r == null || !(r.moves ?? false) || engineOfSession(s) === "codex" || s.claudeId === "" || st.noAutoHandoff) {
+    return false;
+  }
+  const mine = infoOf(r, s.profile ?? "")?.account ?? "";
+  return (r.profileInfo ?? []).some((p) => p.name !== (s.profile ?? "") && engineOfInfo(p) !== "codex" && p.loggedIn && (p.account === "" || p.account !== mine) && allowedProfile(st, p.name, s.project ?? ""));
+}
+
+// The coordinators of the projects that work on a subscription that fills up, when they don't run
+// on it themselves: which of their sessions are on it, and the cloud ones, which stay on it.
+function tellLeads(st: Store, runnerName: string, profile: string, how: string, told: string[], now: i64): void {
+  const ids: string[] = st.projects().map((p) => p.id.clone());
+  ids.push("");
+  for (const id of ids) {
+    const lead = coordinatorOf(st, id)?.agent ?? "";
+    if (lead === "") {
+      continue;
+    }
+    const mine = st.sessions.filter((s) => (s.project ?? "") === id && s.runner === runnerName && (s.profile ?? "") === profile && !ended(s) && s.agent !== lead).map((s) => s.id);
+    const cloud = (st.s.cloudStarts ?? []).filter((c) => (c.project ?? "") === id && c.runner === runnerName && c.profile === profile && c.status === "joined").map((c) => c.id);
+    if (cloud.length === 0 && (mine.length === 0 || told.includes(lead))) {
+      continue;
+    }
+    const a = mine.length > 0 ? ` Your sessions on it: ${mine.join(", ")}; crew tells them.` : "";
+    const b = cloud.length > 0 ? ` Your cloud sessions on it, which can't be moved to another account: ${cloud.join(", ")}. Have them push what they have, and when they stop, start their work again with crew spawn --cloud --profile any.` : "";
+    st.emit(now, "usage.low", runnerName, lead, 0, `profile ${profile} on ${runnerName}: ${how}.${a}${b}`);
+  }
+}
+
+// Takes a session to another subscription on its machine: its process ends and starts again there,
+// with the same name, tasks and conversation (the runner brings that along). Only between turns.
+export function moveSession(st: Store, s: Session, to: string, why: string, now: i64): void {
+  addLine(s, now, "system", `moves from ${s.profile ?? ""} to ${to}: ${why}`);
+  st.emit(now, "session.model", s.agent.clone(), s.by.clone(), 0, `${s.id} moves from ${s.profile ?? ""} to ${to}: ${why}`);
+  s.moving = ownCopy(to);
+  s.movingText = "";
+  s.wantProfile = undefined;
+  s.updated = now;
+  if (ended(s)) {
+    finishMove(st, s, now);
+    return;
+  }
+  queue(st, s, "stop", "", "");
+  s.status = "stopping";
+}
+
+function finishMove(st: Store, s: Session, now: i64): void {
+  const to = ownCopy(s.moving ?? "");
+  const from = ownCopy(s.profile ?? "");
+  const said = ownCopy(s.movingText ?? "");
+  const next = said !== "" ? said : (s.hitLimit ?? false) ? "The limit stopped you in the middle of your work: carry on where you were." : "Carry on with what was next. If you were waiting for something, wait on.";
+  s.moving = undefined;
+  s.movingText = undefined;
+  s.hitLimit = undefined;
+  s.movedFrom = from;
+  s.movedAt = now;
+  s.profile = to;
+  s.status = "queued";
+  s.exit = "";
+  s.relievedAt = 0;
+  s.updated = now;
+  queue(st, s, "start", `[crew] Crew moved you from subscription ${s.movedFrom ?? ""} to ${s.profile ?? ""}, because the first was running out or somebody asked for it. You are the same session, with your conversation, name and tasks. Your background jobs and monitors ended, crew watch included: start crew watch with the Monitor tool again, and anything else you still need.\n\n${next}`, s.claudeId);
 }
 
 // The profile `who` runs on: its session's, or an interactive session's (its machine and
@@ -802,14 +897,15 @@ export function probeUsage(st: Store, on: string | null, now: i64): i64 {
   return n;
 }
 
-function infoOf(r: Runner, name: string): ProfileInfo | null {
+export function infoOf(r: Runner, name: string): ProfileInfo | null {
   return (r.profileInfo ?? []).find((p) => p.name === name) ?? null;
 }
 
 function runningOn(st: Store, r: string, profile: string): i64 {
   let n: i64 = 0;
   for (const s of st.sessions) {
-    if (s.runner === r && (s.profile ?? "") === profile && !ended(s)) {
+    const on = (s.moving ?? "") !== "" ? (s.moving ?? "") : (s.profile ?? "");
+    if (s.runner === r && on === profile && !ended(s)) {
       n++;
     }
   }
@@ -852,9 +948,9 @@ function untilText(ms: i64): string {
 // A profile from here on is running low (the first USAGE LOW): a handover leaves it.
 const LOW_USAGE: f64 = 0.8;
 // A profile from here on is picked by --profile any only when nothing else is ready.
-const NEARLY_FULL: f64 = 0.9;
+export const NEARLY_FULL: f64 = 0.9;
 
-function load(p: ProfileRow, rows: ProfileRow[]): f64 {
+export function load(p: ProfileRow, rows: ProfileRow[]): f64 {
   let running = p.running;
   if (p.account !== "") {
     running = 0;
@@ -936,7 +1032,7 @@ function pickRunner(st: Store, on: string | null, os: string | null, now: i64, p
 export function coordinatorOf(st: Store, project: string = ""): Session | null {
   let out: Session | null = null;
   for (const x of st.sessions) {
-    if ((x.role ?? "") === "coordinator" && (x.project ?? "") === project && !ended(x) && x.status !== "stopping") {
+    if ((x.role ?? "") === "coordinator" && (x.project ?? "") === project && !ended(x) && (x.status !== "stopping" || (x.moving ?? "") !== "")) {
       out = x;
     }
   }
@@ -1221,6 +1317,15 @@ export function say(st: Store, who: string, id: string, text: string, now: i64, 
     throw new CrewError(400, bad);
   }
   s.woke = false; // somebody waits for its reply
+  if ((s.moving ?? "") !== "" && s.status === "stopping") {
+    if (images.length > 0) {
+      throw new CrewError(409, `${s.id} is moving to another subscription: send the image again in a few seconds`);
+    }
+    const had = s.movingText ?? "";
+    s.movingText = `${had}${had !== "" ? "\n\n" : ""}${text}`;
+    addLine(s, now, "user", `${who === s.by ? "" : `(${who}) `}${text}`);
+    return s;
+  }
   if (ended(s)) {
     if (s.claudeId === "") {
       throw new CrewError(409, `${s.id} is ${s.status} and never started; spawn a new one`);
@@ -1274,6 +1379,9 @@ export function stop(st: Store, who: string, id: string, now: i64): Session {
   const s = session(st, id);
   mayControl(st, s, who);
   workStopped(st, s.id, who, now);
+  s.moving = undefined;
+  s.wantProfile = undefined;
+  s.hitLimit = undefined;
   if (ended(s)) {
     return s;
   }
@@ -1296,6 +1404,9 @@ export function kill(st: Store, who: string, id: string, now: i64): Session {
   const s = session(st, id);
   mayControl(st, s, who);
   workStopped(st, s.id, who, now);
+  s.moving = undefined;
+  s.wantProfile = undefined;
+  s.hitLimit = undefined;
   if (ended(s)) {
     return s;
   }
@@ -1435,7 +1546,7 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
   const role = me != null ? (me.title.startsWith("continues ") ? me.title : `continues ${me.id}: ${me.title}`) : `continues ${who}`;
   const header = `[crew handoff] You continue the work of ${who}${me != null ? ` (${me.id})` : ""}, which handed over${auto !== "" ? ` (${auto})` : " because its subscription is running low"}. ${by} started that work and hears from you now; end each turn with a short report for them. ` +
     `What you inherit (crew tasks, crew sessions, crew log <id>):\n${lines.length > 0 ? lines.join("\n") : "- no tasks or sessions"}\n\n` +
-    `${elsewhere}First: ${watchHint(engine)}; then read the notes below and check the branch and working tree before you change anything. When your own profile runs low (USAGE LOW on your watch, or crew usage), wind down and hand over the same way. The notes:\n\n`;
+    `${elsewhere}First: ${watchHint(engine)}; then read the notes below and check the branch and working tree before you change anything. When your own profile runs low, a USAGE LOW line on your watch says whether crew moves you by itself or you hand over the same way. The notes:\n\n`;
   // The coordinator before it couldn't clean the memories (at its limit, gone) or didn't: this one does.
   const clean = me != null && uncleaned(st, me, now) ? cleanText(st, me.project ?? "") : "";
   const tail = clean !== "" ? `\n\n[crew] The coordinator before you left the memories as they were. Once you know where things stand: ${clean}` : "";
@@ -1571,9 +1682,10 @@ export function report(st: Store, runnerName: string, id: string, lines: LineIn[
       }
     }
     // The subscription behind this profile is spent: the spawner can start the work again on another.
+    s.hitLimit = true;
     const agent = s.agent.clone();
     const by = s.by.clone();
-    st.emit(now, "session.limit", agent, by, 0, `${s.id} on profile ${(s.profile ?? "") !== "" ? (s.profile ?? "") : "default"}: ${limit} (crew spawn ... --profile <another>; crew runners lists them)`);
+    st.emit(now, "session.limit", agent, by, 0, `${s.id} on profile ${(s.profile ?? "") !== "" ? (s.profile ?? "") : "default"}: ${limit} (${!ownerManagesUsage(st) && movable(st, s) ? "crew moves it to another subscription, or continues it when the limit resets" : "crew spawn ... --profile <another>; crew runners lists them"})`);
   }
   if (claudeId !== "") {
     s.claudeId = claudeId;
@@ -1614,6 +1726,16 @@ export function report(st: Store, runnerName: string, id: string, lines: LineIn[
   }
   s.updated = now;
   const before = s.status;
+  if (before === "stopping" && (s.moving ?? "") !== "") {
+    if (endedStatus(status)) {
+      finishMove(st, s, now);
+    }
+    return s;
+  }
+  // It runs, so its conversation is in the profile it reports.
+  if (before === "queued" && (status === "working" || status === "idle")) {
+    s.movedFrom = undefined;
+  }
   // A session asked to stop ends however its process exits.
   let st2 = status;
   if (before === "stopping" && endedStatus(status)) {
@@ -1676,7 +1798,7 @@ export function summary(s: Session): Session {
     id: s.id, runner: s.runner, os: s.os, dir: s.dir, by: s.by, title: s.title, mode: s.mode,
     model: s.model, profile: s.profile, agent: s.agent, status: s.status, claudeId: s.claudeId, cost: s.cost,
     turns: s.turns, steps: s.steps ?? 0, context: s.context ?? 0, tokensOut: s.tokensOut ?? 0, tokensSpent: s.tokensSpent ?? 0, runModel: s.runModel ?? "", wantModel: s.wantModel ?? "", exit: s.exit, created: s.created, updated: s.updated, lines: [], nextLine: s.nextLine,
-    continues: s.continues ?? "", relievedAt: s.relievedAt ?? 0, role: s.role ?? "", tags: s.tags ?? [], effort: s.effort ?? "", project: s.project ?? "", engine: s.engine ?? "", repo: s.repo ?? "", tree: s.tree,
+    continues: s.continues ?? "", relievedAt: s.relievedAt ?? 0, role: s.role ?? "", tags: s.tags ?? [], effort: s.effort ?? "", project: s.project ?? "", engine: s.engine ?? "", repo: s.repo ?? "", tree: s.tree, moving: s.moving ?? "",
   };
 }
 

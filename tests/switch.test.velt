@@ -1,0 +1,183 @@
+import { emptyState, Store, Session, OPERATOR, ProfileInfo } from "../src/store";
+import { runnerJoin, runner, spawnSession, takeCommands, report, applyUsage, say, stop, setUsagePolicy, coordinatorOf, runnerSeen, session } from "../src/fleet";
+import { switchDue, askSwitch } from "../src/switch";
+import { bringConversation } from "../src/conversation";
+import { keepCoordinator } from "../src/keeper";
+import { mkdirSync, writeFileSync, readFileSync, existsSync } from "velt/fs";
+import { tmpdir } from "velt/os";
+
+const MIN: i64 = 60000;
+const DAY: i64 = 86400000;
+
+function refused(f: () => void throws Error): string {
+  try {
+    f();
+  } catch (e) {
+    return e.message;
+  }
+  return "";
+}
+
+function info(name: string, account: string = ""): ProfileInfo {
+  return { name, note: "", account: account !== "" ? account : name, loggedIn: true, limitedUntil: 0, limit: "" };
+}
+
+function used(st: Store, profile: string, u: f64, now: i64, window: string = "seven_day", status: string = "allowed"): void {
+  applyUsage(st, "pc", profile, [{ window, utilization: u, resetsAt: 5 * DAY, status }], now);
+}
+
+function hub(moves: bool = true): Store {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "pc", "win32", ["C:/Dev"], true, [], 0, [], [info("a"), info("b"), info("a2", "a")]);
+  const r = runner(st, "pc");
+  if (r != null) {
+    r.moves = moves;
+  }
+  return st;
+}
+
+function begun(st: Store, role: string = ""): Session {
+  const s = spawnSession(st, OPERATOR, "pc", null, "", "work", "", "", "", 1, "a", true, role, [], "", role !== "");
+  takeCommands(st, "pc");
+  report(st, "pc", s.id, [], "working", "cid", -1.0, "", "C:/Dev", 1, "a");
+  return s;
+}
+
+export function test_a_session_moves_when_its_turn_ends() {
+  const st = hub();
+  const s = begun(st, "coordinator");
+  used(st, "a", 0.97, 2);
+  const low = st.eventsFor(s.agent, 0).filter((e) => e.kind === "usage.low");
+  assert(low[0].text.includes("At 98% crew moves you"));
+  assertEq(session(st, s.id).relievedAt ?? 0, 0);
+  used(st, "a", 0.98, 3);
+  assertEq(switchDue(st, 3), 0); // in its turn
+  report(st, "pc", s.id, [], "idle", "", -1.0, "", "", 4);
+  assertEq(switchDue(st, 4, s.id), 1);
+  assertEq(takeCommands(st, "pc").map((c) => c.kind).join(","), "stop");
+  // On its way it is still the coordinator, and what it is told isn't lost.
+  assertEq(coordinatorOf(st)?.id ?? "", s.id);
+  assertEq(keepCoordinator(st, 4), "");
+  say(st, OPERATOR, s.id, "look at #12", 5);
+  assertEq(takeCommands(st, "pc").length, 0);
+  report(st, "pc", s.id, [], "exited", "", -1.0, "exit code 0", "", 6);
+  const c = takeCommands(st, "pc")[0];
+  assertEq(`${c.kind} ${c.profile ?? ""} ${c.from ?? ""} ${c.resume} ${c.agent}`, `start b a cid ${s.agent}`);
+  assert(c.text.includes("look at #12") && c.text.includes("crew watch"));
+  assert(!st.s.events.some((e) => e.kind === "session.exited"));
+  report(st, "pc", s.id, [], "working", "cid", -1.0, "", "", 7, "b");
+  const now = session(st, s.id);
+  assertEq(`${now.status} ${now.profile ?? ""} ${now.movedFrom ?? "-"}`, "working b -");
+}
+
+export function test_where_it_may_go() {
+  // Not to the same account under another name, nor to one as full.
+  const st = hub();
+  const s = begun(st);
+  used(st, "a", 0.99, 2);
+  used(st, "b", 0.985, 2);
+  report(st, "pc", s.id, [], "idle", "", -1.0, "", "", 3);
+  assertEq(switchDue(st, 3), 0);
+  switchDue(st, 4);
+  assertEq(st.s.events.filter((e) => e.kind === "usage.low" && e.text.includes("can't move")).length, 1);
+  // A model's own week isn't a reason, and the policy's percentage and switch are.
+  const st2 = hub();
+  const s2 = begun(st2);
+  report(st2, "pc", s2.id, [], "idle", "", -1.0, "", "", 2);
+  used(st2, "a", 1.0, 3, "seven_day_fable");
+  assertEq(switchDue(st2, 3), 0);
+  used(st2, "a", 0.9, 3);
+  assertEq(switchDue(st2, 3), 0);
+  assert(refused(() => { setUsagePolicy(st2, OPERATOR, "", "", 3, 20); }).includes("50 to 100"));
+  setUsagePolicy(st2, OPERATOR, "on", "", 3, 90);
+  assertEq(switchDue(st2, 3), 0);
+  setUsagePolicy(st2, OPERATOR, "off", "", 3);
+  assertEq(switchDue(st2, 3), 1);
+}
+
+export function test_a_limit_moves_it_or_it_waits_for_the_reset() {
+  const st = hub();
+  const s = begun(st);
+  report(st, "pc", s.id, [{ kind: "limit", text: "limit reached" }], "idle", "", -1.0, "", "", 2, "", 2 * DAY, [{ window: "seven_day", utilization: 1.0, resetsAt: 2 * DAY, status: "rejected" }]);
+  assertEq(switchDue(st, 2), 1);
+  takeCommands(st, "pc");
+  report(st, "pc", s.id, [], "exited", "", -1.0, "", "", 3);
+  assert(takeCommands(st, "pc")[0].text.includes("carry on where you were"));
+  // Nowhere to go: it carries on once the limit is over, once.
+  const st2 = hub();
+  const s2 = begun(st2);
+  used(st2, "b", 1.0, 2, "seven_day", "rejected");
+  report(st2, "pc", s2.id, [{ kind: "limit", text: "limit reached" }], "idle", "", -1.0, "", "", 2, "", 2 * DAY, [{ window: "seven_day", utilization: 1.0, resetsAt: 2 * DAY, status: "rejected" }]);
+  assertEq(switchDue(st2, 3), 0);
+  runnerSeen(st2, "pc", 2 * DAY + MIN);
+  assertEq(switchDue(st2, 2 * DAY + MIN), 1);
+  const c = takeCommands(st2, "pc")[0];
+  assert(c.kind === "say" && c.text.includes("limit that stopped you is over"));
+  assertEq(switchDue(st2, 2 * DAY + 2 * MIN), 0);
+}
+
+export function test_a_runner_that_cannot_asks_to_hand_over() {
+  const st = hub(false);
+  const s = begun(st);
+  used(st, "a", 0.96, 2);
+  assert(st.eventsFor(s.agent, 0).some((e) => e.kind === "usage.low" && e.text.includes("Wind down")));
+  assert((session(st, s.id).relievedAt ?? 0) > 0);
+  assert(refused(() => { askSwitch(st, OPERATOR, s.id, "b", 3); }).includes("update it"));
+}
+
+export function test_asked_for_and_stopped() {
+  const st = hub();
+  const s = begun(st);
+  assert(refused(() => { askSwitch(st, OPERATOR, s.id, "a", 2); }).includes("it runs there"));
+  assert(refused(() => { askSwitch(st, "stranger", s.id, "b", 2); }).includes("only the operator"));
+  assertEq(askSwitch(st, OPERATOR, s.id, "b", 2).moving ?? "", ""); // in its turn
+  report(st, "pc", s.id, [], "idle", "", -1.0, "", "", 3);
+  assertEq(switchDue(st, 3, s.id), 1);
+  // Stopped on the way: it stays stopped.
+  stop(st, OPERATOR, s.id, 4);
+  takeCommands(st, "pc");
+  report(st, "pc", s.id, [], "exited", "", -1.0, "", "", 5);
+  assertEq(`${session(st, s.id).status} ${takeCommands(st, "pc").length}`, "exited 0");
+}
+
+// The runner restarted while a session moved, or before the start arrived: it moves all the same.
+export function test_a_restart_on_the_way() {
+  const st = hub();
+  const s = begun(st);
+  report(st, "pc", s.id, [], "idle", "", -1.0, "", "", 2);
+  askSwitch(st, OPERATOR, s.id, "b", 2);
+  takeCommands(st, "pc");
+  runnerJoin(st, "pc", "pc", "win32", ["C:/Dev"], true, [], 3, [], [info("a"), info("b")]);
+  assertEq(takeCommands(st, "pc").map((c) => `${c.kind} ${c.profile ?? ""} ${c.from ?? ""}`).join(","), "start b a");
+  runnerJoin(st, "pc", "pc", "win32", ["C:/Dev"], true, [], 4, [], [info("a"), info("b")]);
+  assertEq(takeCommands(st, "pc").map((c) => `${c.kind} ${c.profile ?? ""} ${c.from ?? ""}`).join(","), "start b a");
+}
+
+export function test_coordinators_hear_of_their_cloud_sessions() {
+  const st = hub();
+  const c = spawnSession(st, OPERATOR, "pc", null, "", "lead", "", "", "", 1, "b", true, "coordinator", [], "", true);
+  report(st, "pc", c.id, [], "working", "cc", -1.0, "", "C:/Dev", 1, "b");
+  const w = begun(st);
+  st.s.cloudStarts = [{ id: "c1", by: c.agent, runner: "pc", profile: "a", model: "", repo: "x/y", task: 0, title: "t", status: "joined", at: 1, updated: 1, session: "", agent: "cloud-1", error: "" }];
+  used(st, "a", 0.91, 2);
+  const e = st.eventsFor(c.agent, 0).filter((x) => x.kind === "usage.low");
+  assert(e.length === 1 && e[0].text.includes(`Your sessions on it: ${w.id}`) && e[0].text.includes("can't be moved to another account: c1"));
+}
+
+export function test_a_conversation_comes_along() {
+  const top = `${tmpdir()}/crew-switch-test-${Date.now()}`;
+  const id = "302f0a78-bdf9-422c-a9d2-8b2e4b732834";
+  mkdirSync(`${top}/a/projects/-x/${id}/subagents`, { recursive: true });
+  writeFileSync(`${top}/a/projects/-x/${id}.jsonl`, "one\ntwo\n");
+  writeFileSync(`${top}/a/projects/-x/${id}/subagents/s.jsonl`, "sub");
+  assertEq(bringConversation(`${top}/a`, `${top}/b`, id), "");
+  assertEq(readFileSync(`${top}/b/projects/-x/${id}.jsonl`), "one\ntwo\n");
+  assert(existsSync(`${top}/b/projects/-x/${id}/subagents/s.jsonl`));
+  // Back again: the longer one wins, whichever way it is asked.
+  writeFileSync(`${top}/b/projects/-x/${id}.jsonl`, "one\ntwo\nthree\n");
+  assertEq(bringConversation(`${top}/a`, `${top}/b`, id), "");
+  assertEq(bringConversation(`${top}/b`, `${top}/a`, id), "");
+  assertEq(readFileSync(`${top}/a/projects/-x/${id}.jsonl`), "one\ntwo\nthree\n");
+  assert(bringConversation(`${top}/a`, `${top}/c`, "00000000-0000").includes("wasn't found"));
+  assert(bringConversation(`${top}/a`, `${top}/c`, "../../x").includes("not a session id"));
+}

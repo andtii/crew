@@ -15,6 +15,7 @@ import { Profile, ProfileFile, readProfileFile, findProfiles, pickDefault, profi
 import { say } from "./log";
 import { LineIn } from "./fleet";
 import { writeRules } from "./routine";
+import { bringConversation, configDir } from "./conversation";
 import { claudeArgs, writeSystemPrompt, userFrame, interruptFrame, modelFrame, parseFrame, byStatus, splitLines, resolveClaude, resolveExe, installed, usageArgs, usageRequestFrame, parseUsageAnswer, UsageAnswer, ImageIn } from "./claude";
 import { initFrames, threadFrame, turnFrame, steerFrame, interruptFrame as codexInterrupt, accountFrames, loginFrame, modelsFrame, parseModels, parseCodex, CodexTrack, CodexFrame, CODEX_GUIDE } from "./codex";
 import { engineOf } from "./profiles";
@@ -559,12 +560,13 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, no
   }
   const asked = c.profile ?? "";
   const profileName = asked !== "" ? asked : now.dflt;
-  const profile = profileFor(now.profiles, profileName);
-  if (profile == null) {
+  const offered = profileFor(now.profiles, profileName);
+  if (offered == null) {
     const why = `no profile ${profileName} on this runner (${now.profiles.map((p) => p.name).join(", ")})`;
     await report(o.name, c.session, [{ kind: "error", text: why }], "failed", "", -1.0, why, dir);
     return;
   }
+  let profile = offered;
   if (profile.dir !== "" && !existsSync(profile.dir)) {
     const why = `profile ${profile.name}: no directory ${profile.dir}`;
     await report(o.name, c.session, [{ kind: "error", text: why }], "failed", "", -1.0, why, dir);
@@ -578,6 +580,18 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, no
     const why = `profile ${profile.name} on ${o.name} is a Claude Code login, not Codex's`;
     await report(o.name, c.session, [{ kind: "error", text: why }], "failed", "", -1.0, why, dir);
     return;
+  }
+  // Moved from another subscription: its conversation comes along, or it stays where that is.
+  const from = c.from ?? "";
+  if (from !== "" && from !== profile.name && c.resume !== "") {
+    const old = profileFor(now.profiles, from);
+    const why = old == null ? `no profile ${from} here any more` : bringConversation(configDir(old.dir), configDir(profile.dir), c.resume);
+    if (why !== "") {
+      await report(o.name, c.session, [{ kind: "error", text: `it can't move to ${profile.name}: ${why}. It stays on ${from}` }], "", "", -1.0, "", dir);
+      if (old != null) {
+        profile = old;
+      }
+    }
   }
   const exe = resolveClaude(o.claude);
   const args: string[] = [];
@@ -1648,7 +1662,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
             live.push(id);
           }
         }
-        await call({ op: "runner-join", as: o.name, host: hostname(), os: platform(), roots: o.roots, bypass: o.bypass, ids: live, profileInfo: now.info, version: VERSION, build: versionDirOf(o.self), supervised: supervised("runner"), previews: heldIds(previews), trees: true, tidies: true });
+        await call({ op: "runner-join", as: o.name, host: hostname(), os: platform(), roots: o.roots, bypass: o.bypass, ids: live, profileInfo: now.info, version: VERSION, build: versionDirOf(o.self), supervised: supervised("runner"), previews: heldIds(previews), trees: true, tidies: true, moves: true });
         joined = true;
         offered = key;
         tell(o.log, `crew runner ${o.name}: on the hub at ${hub}`);
