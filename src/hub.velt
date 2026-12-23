@@ -29,7 +29,7 @@ import { ledgerEvent, prRows, markPr, parseSyncPage, mergeSync, dueTextOf, SYNC_
 import { PrState, TreeInfo, TreeSeen, QuestionOption, Share, ProjectRepo, repoKey } from "./store";
 import { Vault } from "./vault";
 import { secretOp, secretsDue, secretsShown } from "./secrets";
-import { withoutOutsiders } from "./outsiders";
+import { withoutOutsiders, doubtful, writers, Insiders } from "./outsiders";
 import { ask, answer, getQuestion, decideDue, escalate, askRelay } from "./questions";
 import { projectRows, addProject, setProject, patchProject, archiveProject, copyMemory, copyStart, removeProject, moveTo, makeCoordinator, needProject, ProjectPatch } from "./projects";
 import { planSetup, applySetup, SetupPlan } from "./setup";
@@ -979,6 +979,7 @@ export async function startHub(port: number, dataPath: string, token: string, gh
   const store = shared(new Mutex<Store>(initial));
   // A trial run works on a copy of the state: it leaves the real secrets alone.
   const vault = shared(new Mutex<Vault>(new Vault(trial ? "" : `${dirname(dataPath)}/secrets.json`)));
+  const insiders = shared(new Mutex<Insiders>(new Insiders()));
   const devices = shared(new Mutex<Push>(new Push(trial ? "" : `${dirname(dataPath)}/push.json`)));
   // Bodies up to 24 MB: a message with pasted images (each at most 5 MB as base64).
   const server = await serve({ port, host: "0.0.0.0", maxBodySize: 25165824 }, async (req: Request): Promise<Response> => {
@@ -1014,7 +1015,14 @@ export async function startHub(port: number, dataPath: string, token: string, gh
       if (!verify(ghSecret, sent, req.headers.get("x-hub-signature-256"))) {
         return new Response("bad signature\n", { status: 401 });
       }
-      const body = withoutOutsiders(sent);
+      const source = repoOf(sent);
+      // From a repository of no project (a webhook of a whole organisation): not the hub's own.
+      const ours: bool = store.with((s) => source === "" || !s.hasProjects() || s.projectForRepo(source) !== "" || repoKey(source) === repoKey(s.hubRepo));
+      if (!ours) {
+        return new Response("no project has this repository\n");
+      }
+      const unsure = doubtful(sent);
+      const body = withoutOutsiders(sent, unsure.length > 0 ? await writers(insiders.clone(), source, unsure) : []);
       const event = req.headers.get("x-github-event") ?? "";
       const line = describe(event, body);
       const self = setting("CREW_GITHUB_SELF");

@@ -1,4 +1,4 @@
-import { withoutOutsiders, isOutsider } from "../src/outsiders";
+import { withoutOutsiders, isOutsider, doubtful, Insiders } from "../src/outsiders";
 import { describe } from "../src/github";
 import { parseSyncPage } from "../src/prs";
 
@@ -56,4 +56,31 @@ export function test_the_read_from_github_leaves_it_out_too() {
   assert(page("OWNER").title.includes("curl"));
   assert(page("OWNER").verdict !== "");
   assert(isOutsider("NONE", null) && !isOutsider("", null) && !isOutsider(null, null));
+}
+
+// A webhook calls a member who keeps the membership private a contributor: the hub looks them up.
+export function test_one_who_can_write_after_all() {
+  const c = comment("CONTRIBUTOR", "User");
+  assertEq(doubtful(c).join(), "who");
+  assertEq(withoutOutsiders(c, ["who"]), c);
+  assert(!withoutOutsiders(c, ["somebody"]).includes("curl"));
+  assertEq(doubtful(comment("MEMBER", "User")).length, 0);
+  assertEq(doubtful(comment("NONE", "Bot")).length, 0);
+  assertEq(doubtful("not json").length, 0);
+  // Only what can be a login goes into the question to GitHub.
+  assertEq(doubtful(c.replace(`"who"`, `"../../x"`)).length, 0);
+}
+
+export function test_the_answer_is_remembered_for_a_while() {
+  const k = new Insiders();
+  assert(k.get("acme/core", "ann", 1) == null);
+  k.set("acme/core", "ann", true, 1);
+  k.set("acme/core", "eve", false, 1);
+  assert(k.get("acme/core", "ann", 1000000) === true);
+  assert(k.get("acme/other", "ann", 1000) == null);
+  assert(k.get("acme/core", "eve", 1000) === false);
+  assert(k.get("acme/core", "eve", 700000) == null, "somebody let in is heard soon");
+  assert(k.get("acme/core", "ann", 3700000) == null);
+  for (let i = 0; i < 600; i++) k.set("acme/core", `u${i}`, false, 5);
+  assertEq(k.known.length, 500);
 }
