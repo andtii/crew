@@ -99,6 +99,8 @@ mv -f "$BIN/crew.new" "$BIN/crew"
 chmod 600 "$HOME/.crew/env"
 curl -fsSL $CURL_CA "$HUB/install/crew.md" -o "$HOME/.claude/commands/crew.md" 2>/dev/null || true
 "$BIN/crew" install-hooks
+# What the operator lets sessions do without asking (each project's settings), for auto mode.
+"$BIN/crew" routine --file "$HOME/.claude/settings.json" >/dev/null 2>&1 || true
 # The owner's standing instructions (crew memory owner) as this machine's user CLAUDE.md, which Claude
 # Code reads as the user's own: e.g. that the coordinator's decisions count as the owner's.
 OWNER=$("$BIN/crew" memory owner 2>/dev/null | sed 1d)

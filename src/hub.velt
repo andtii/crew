@@ -15,6 +15,7 @@ import { say } from "./log";
 import { goFirst } from "./machine";
 import { runTunnel } from "./tunnel";
 import { openPreview, closePreview, getPreview, previewReport, previewsJoined, previewRows } from "./preview";
+import { routineRules } from "./routine";
 import { cloudScript, extraCa } from "./cloud";
 import { platform, arch } from "velt/os";
 import { evaluate, worthPushing, push, ack, noteOf, Notice } from "./alerts";
@@ -269,6 +270,9 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       const of = scopeOf(st, r);
       return ok(st.s.tasks.filter((t) => (all || t.status === "open" || t.status === "claimed") && (of === "" || (t.project ?? "") === of)).map((t) => taskRow(st, t)));
     }
+    // What auto mode lets sessions do: a cloud container writes it to its settings.
+    case "routine":
+      return ok(routineRules(st, r.project ?? ""));
     case "projects":
       return ok(projectRows(st));
     case "project-add": {

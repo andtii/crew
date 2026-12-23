@@ -6,7 +6,8 @@
 // on the way; the next ones take over what works in their folders or repository, and
 // `crew project move` the rest.
 
-import { Store, Project, ProjectRepo, RepoPlace, Layout, CrewError, Session, CoordinatorSetup, Share, Memory, repoKey, repoName, fleetWide } from "./store";
+import { Store, Project, ProjectRepo, RepoPlace, Layout, CrewError, Session, CoordinatorSetup, Share, Memory, repoKey, repoName, fleetWide, OPERATOR } from "./store";
+import { routineOn } from "./routine";
 import { ended, setupOf, saveSetup, coordinatorOf, getMemory, modes, stop } from "./fleet";
 import { plainModel } from "./models";
 import { reposOf, checkRepos, checkFollow, checkPlaces, checkLayout, layoutOf, pickRepo, withOwner } from "./repos";
@@ -35,6 +36,7 @@ export type ProjectRow = {
   model: string; // "" = the crew's default
   mode: string;
   cloudRepo: string;
+  routine: bool; // its sessions push, open pull requests and claim tasks without asking
   archived: i64;
 };
 
@@ -62,6 +64,7 @@ export type ProjectPatch = {
   model?: string;
   mode?: string;
   cloudRepo?: string;
+  routine?: bool; // the operator only (routine.velt)
   setup?: CoordinatorSetup; // how its coordinator starts next time
 };
 
@@ -87,7 +90,7 @@ export function projectRows(st: Store): ProjectRow[] {
       tasks: st.s.tasks.filter((t) => (t.project ?? "") === p.id && (t.status === "open" || t.status === "claimed")).length as i64,
       memories: (st.s.memories ?? []).filter((m) => (m.project ?? "") === p.id).length as i64,
       color: p.color ?? "", follow: (p.follow ?? "") !== "" ? (p.follow ?? "") : "on", shares: p.shares ?? [], profiles: p.profiles ?? [],
-      model: p.model ?? "", mode: p.mode ?? "", cloudRepo: p.cloudRepo ?? "", archived: p.archived ?? 0,
+      model: p.model ?? "", mode: p.mode ?? "", cloudRepo: p.cloudRepo ?? "", routine: routineOn(p), archived: p.archived ?? 0,
     };
   });
 }
@@ -339,6 +342,11 @@ export function patchProject(st: Store, who: string, id: string, x: ProjectPatch
       throw new CrewError(400, `a share is <machine>=<sessions>, 0 to 200 (got '${s.runner}=${s.max}')`);
     }
   }
+  // What sessions may do is not for a session to change, whoever's it is.
+  const routine = x.routine ?? routineOn(p);
+  if (routine !== routineOn(p) && who !== OPERATOR) {
+    throw new CrewError(403, "only the operator changes what sessions may do without asking (the project's settings on the dashboard)");
+  }
   if ((x.name ?? "").trim() !== "") {
     p.name = (x.name ?? "").trim();
   }
@@ -378,6 +386,9 @@ export function patchProject(st: Store, who: string, id: string, x: ProjectPatch
   }
   if (x.cloudRepo != null) {
     p.cloudRepo = (x.cloudRepo ?? "").trim();
+  }
+  if (routine !== routineOn(p)) {
+    p.routine = routine ? "on" : "";
   }
   if (x.setup != null) {
     p.coordinator = x.setup;

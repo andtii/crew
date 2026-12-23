@@ -39,6 +39,7 @@ export type ProjectRow = {
     profiles: string[]; // subscriptions its sessions may use ([] = all of them)
     model: string; mode: string; // for its new sessions ('' = the crew's)
     cloudRepo: string; // what its cloud sessions work on ('' = its repository)
+    routine?: boolean; // its sessions push, open pull requests and claim tasks without asking
     archived: number;
 };
 export type Follow = 'on' | 'quiet' | 'off';
@@ -60,7 +61,7 @@ export type Projects = { row: ProjectRow; todos: Todo[] }[];
 // What the settings page saves; what is missing stays as it is.
 export type ProjectPatch = {
     name?: string; repo?: string; repos?: ProjectRepo[]; places?: RepoPlace[]; layout?: Layout; dirs?: string[]; between?: string; color?: string; follow?: string; shares?: Share[];
-    profiles?: string[]; model?: string; mode?: string; cloudRepo?: string; setup?: CoordinatorSetup;
+    profiles?: string[]; model?: string; mode?: string; cloudRepo?: string; routine?: boolean; setup?: CoordinatorSetup;
 };
 
 // How the hub would sort what it has into projects (src/setup.velt), to edit and send back.

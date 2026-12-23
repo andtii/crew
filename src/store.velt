@@ -46,6 +46,9 @@ export type Project = {
   cloudRepo?: string; // where its cloud sessions work, when it isn't `repo`
   archived?: i64; // since when; 0 = it isn't
   grants?: Grant[]; // sessions a person allowed beyond its share, not started yet
+  // "on": its sessions push their own branches, open pull requests and claim tasks without asking
+  // (routine.velt). Only the operator changes it.
+  routine?: string;
 };
 
 // One more repository of a project. follow: its pull requests, as Project.follow ("on" | "quiet" |
@@ -262,6 +265,7 @@ export type Command = {
   images?: ImageIn[]; // pasted into the message (say, or a start that resumes)
   tags?: string[]; // a start: the tags the session joins with
   system?: string; // a start: what goes into its system prompt (its memories)
+  allow?: string[]; // a start: what auto mode lets it do (routine.velt)
   work?: RepoWork; // a start: make its folder first (`dir` is ""); a clone: the repository
   job?: TreeJob; // tree-check, tree-remove: the worktree
 };
