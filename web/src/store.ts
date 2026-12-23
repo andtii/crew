@@ -4,6 +4,7 @@
 import { signal, computed } from 'sigx';
 import { MODEL_CHOICES, EFFORT_CHOICES, CODEX_EFFORT_CHOICES, codexModel, sessionEngine, profileEngine, type Engine, type ModelInfo, modelLabel,
     rpc,
+    cloudAsSession,
     OPERATOR,
     ended,
     type Agent,
@@ -862,8 +863,9 @@ export const other = signal({ id: 0, text: '', busy: 0 });
 export function tellable(q: Question): Session[] {
     if (q.relay || q.share || q.tidy) return [];
     const said = [q.question, ...q.options.flatMap((o) => [o.label, o.description])].join(' ');
-    const named = new Set(said.match(/\bs\d+\b/g) ?? []);
-    return st.sessions.filter((s) => !ended(s) && (s.project ?? '') === (q.project ?? '') && s.agent !== q.from && (q.forWhom?.includes(s.agent) || named.has(s.id)));
+    const named = new Set(said.match(/\b(?:s\d+|c\d+|cloud-\w+)\b/g) ?? []);
+    const clouds = st.cloudStarts.filter((c) => c.status === 'joined' && c.agent).map(cloudAsSession);
+    return [...st.sessions, ...clouds].filter((s) => !ended(s) && (s.project ?? '') === (q.project ?? '') && s.agent !== q.from && (q.forWhom?.includes(s.agent) || named.has(s.id) || named.has(s.agent)));
 }
 
 const tells = signal({ on: {} as Record<string, boolean> });

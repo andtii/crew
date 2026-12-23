@@ -84,7 +84,9 @@ pwsh -File install.ps1 -Tags windows,maintainer,github [-Hub <hub-host>:4747] [-
   `WATCH REPLACED`, so no event arrives twice. Watch lines end with their time in UTC.
 - A session crew started that sits idle doesn't read its watch until it gets a turn: an answer to
   its question (`crew answer`, or decided when nobody answered) or a message sent to it by name
-  gives it one, as `crew say` does. Broadcasts don't.
+  gives it one, as `crew say` does. Broadcasts don't. Your own answer always comes as a turn, also
+  to a busy session and to a cloud session crew started: what a session hears on its watch is an
+  event, which its safety check doesn't take for your word.
 - A session's safety check rightly refuses "the operator said yes" from another agent. So your
   answer can go to it from you: `crew ask "May it run the release?" "Yes" "No" --for s12` asks you,
   and the hub gives s12 your answer as a turn of its own. On the dashboard, a question that names
