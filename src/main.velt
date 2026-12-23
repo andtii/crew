@@ -1,7 +1,7 @@
 // crew: task delegation between Claude sessions on a local network.
 import { sessionUrl } from "./cloudstart";
 import { ArgParser, ParsedArgs } from "velt/cli";
-import { parseTexts } from "./args";
+import { parseTexts, helpFor } from "./args";
 import { args, exit } from "velt/process";
 import { platform, hostname } from "velt/os";
 import { readFileSync, existsSync } from "velt/fs";
@@ -1119,6 +1119,11 @@ async function run(argv: string[]): Promise<void> {
   }
   const a = parseTexts(parser(), argv);
   const cmd = a.positionals.length > 0 ? a.positionals[0] : "help";
+  // Asking about a command never runs it: `crew hub --help` started a hub.
+  if (a.flag("help")) {
+    console.log(helpFor(USAGE, cmd));
+    return;
+  }
   const asFlag = a.get("as");
   // Only commands that take part register the session; looking (who, tasks, show, wait) doesn't.
   if (["status", "post", "claim", "note", "done", "fail", "unclaim", "cancel", "assign", "send", "inbox", "watch", "spawn", "say", "interrupt", "stop", "kill", "handoff", "relieve", "project"].includes(cmd)) {

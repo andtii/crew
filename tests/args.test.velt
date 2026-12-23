@@ -1,5 +1,5 @@
 import { ArgParser } from "velt/cli";
-import { parseTexts } from "../src/args";
+import { parseTexts, helpFor } from "../src/args";
 
 function parser(): ArgParser {
   return new ArgParser("crew", "").option("as", {}).option("why", {}).flag("force", {});
@@ -29,4 +29,11 @@ export function test_mistyped_options_are_still_said() {
     }
     assert(why.includes("option") || why.includes("Option"), bad.join(" "));
   }
+}
+
+export function test_help_about_one_command() {
+  const usage = "crew: x\nTasks:\n  crew task a     one\n                  more\n  crew tasks      all\n\nHub:\n  crew hub\n  crew hub stop   ends it\nand so on\n";
+  assertEq(helpFor(usage, "task"), "  crew task a     one\n                  more\n\n(crew help: all of it)");
+  assertEq(helpFor(usage, "hub"), "  crew hub\n  crew hub stop   ends it\n\n(crew help: all of it)");
+  assertEq(helpFor(usage, "nope"), usage);
 }
