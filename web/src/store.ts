@@ -858,10 +858,26 @@ export const openQuestions = computed(() => st.questions.filter((q) => q.status 
 export const withLead = computed(() => st.questions.filter((q) => q.status === 'open' && !!q.to && inProject(q)));
 export const other = signal({ id: 0, text: '', busy: 0 });
 
+/** Sessions an answer can go to as your own word: those it was asked for, and those it names. */
+export function tellable(q: Question): Session[] {
+    if (q.relay || q.share || q.tidy) return [];
+    const said = [q.question, ...q.options.flatMap((o) => [o.label, o.description])].join(' ');
+    const named = new Set(said.match(/\bs\d+\b/g) ?? []);
+    return st.sessions.filter((s) => !ended(s) && (s.project ?? '') === (q.project ?? '') && s.agent !== q.from && (q.forWhom?.includes(s.agent) || named.has(s.id)));
+}
+
+const tells = signal({ on: {} as Record<string, boolean> });
+/** Ticked from the start only where it was asked for: a session that is merely named is yours to tick. */
+export const tellOn = (q: Question, agent: string) => tells.on[`${q.id} ${agent}`] ?? q.forWhom?.includes(agent) ?? false;
+export const setTell = (q: Question, agent: string, on: boolean) => (tells.on = { ...tells.on, [`${q.id} ${agent}`]: on });
+
 export async function answerQuestion(id: number, choice: number, text = '') {
     if (other.busy) return;
     other.busy = id;
-    if (await act('answer', { id, choice, text })) {
+    const q = st.questions.find((x) => x.id === id);
+    const to = q ? tellable(q) : [];
+    const ids = q && to.length > 0 ? { ids: to.filter((s) => tellOn(q, s.agent)).map((s) => s.agent) } : {};
+    if (await act('answer', { id, choice, text, ...ids })) {
         if (other.id === id) {
             other.id = 0;
             other.text = '';

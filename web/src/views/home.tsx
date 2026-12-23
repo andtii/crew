@@ -2,7 +2,7 @@
 
 import { signal } from 'sigx';
 import type { CrewEvent, Question } from '../api';
-import { st, ui, now, go, openProjects, ackAlert, ackAll, other, answerQuestion, newProject, moveWho, activeAlerts, projectName, type View } from '../store';
+import { st, ui, now, go, openProjects, ackAlert, ackAll, other, answerQuestion, tellable, tellOn, setTell, newProject, moveWho, activeAlerts, projectName, type View } from '../store';
 import { needs, needsOf, tileOf, SHARED, activity, short, audience, peopleOf, cloudsOf, prNote, leadOf, runningOn, isUp, fits, type Need } from '../derive';
 import { ago, dueSummary, gb } from '../util';
 import { Icon, Card, Chip, Header, Tile, To } from '../ui';
@@ -81,7 +81,10 @@ function NeedRow(n: Need, showProject: boolean) {
                         {timer(q) && <div class="warn sm">{timer(q)}</div>}
                         {q.escalatedBy && <div class="dim sm">{q.escalatedBy === 'crew' ? 'Its coordinator didn’t get to it.' : `Passed on by ${short(q.escalatedBy)}.`}</div>}
                     </>,
-                    open && Answers(q),
+                    <>
+                        {Tell(q)}
+                        {open && Answers(q)}
+                    </>,
                 )}
                 {side(
                     easy && !open ? (
@@ -157,6 +160,26 @@ function NeedRow(n: Need, showProject: boolean) {
                 </>,
             )}
         </div>
+    );
+}
+
+/** The sessions your answer can go to as well, straight from you. */
+function Tell(q: Question) {
+    const to = tellable(q);
+    if (to.length === 0) return null;
+    return (
+        <fieldset class="tell">
+            <legend class="sm muted">Your answer goes to {short(q.from)}. Say it yourself to:</legend>
+            {to.map((s) => (
+                <label key={s.id} class="tell-row">
+                    <input type="checkbox" checked={tellOn(q, s.agent)} onChange={(e: Event) => setTell(q, s.agent, (e.target as HTMLInputElement).checked)} />
+                    <span>
+                        <span class="strong">{s.id}</span> <span class="muted">{s.title}</span>
+                        {q.forWhom?.includes(s.agent) && <span class="dim sm"> needs your own word</span>}
+                    </span>
+                </label>
+            ))}
+        </fieldset>
     );
 }
 

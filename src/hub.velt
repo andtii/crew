@@ -451,11 +451,11 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       return ok(previewRows(st, now).filter((p) => of === "" || (p.project ?? "") === of));
     }
     case "ask":
-      return ok(ask(st, need(r.as, "name"), r.text ?? "", r.options ?? [], r.recommend ?? 0, r.decideAfter ?? 0, now, r.person ?? false));
+      return ok(ask(st, need(r.as, "name"), r.text ?? "", r.options ?? [], r.recommend ?? 0, r.decideAfter ?? 0, now, r.person ?? false, r.ids ?? []));
     case "escalate":
       return ok(escalate(st, need(r.as, "name"), r.id ?? 0, r.text ?? "", now));
     case "answer": {
-      const q = answer(st, need(r.as, "name"), r.id ?? 0, r.choice ?? 0, r.text ?? "", now);
+      const q = answer(st, need(r.as, "name"), r.id ?? 0, r.choice ?? 0, r.text ?? "", now, r.ids ?? null);
       tidyAnswered(st, q, now);
       return ok(q);
     }

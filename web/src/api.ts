@@ -334,6 +334,8 @@ export type Question = {
     project?: string;
     relay?: { from: string; project: string; text: string }; // may this message go to that project?
     share?: { project: string; runner: string }; // may it start one session more there?
+    tidy?: number[]; // remove these worktrees?
+    forWhom?: string[]; // sessions that need your own word: your answer goes to them too
 };
 
 // What an agent asked the secret store for: a value to type in, or to use one in a command.

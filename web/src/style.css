@@ -900,3 +900,10 @@ a.line:hover { background: var(--hover); text-decoration: none; }
 .notify-steps li + li { margin-top: 10px; }
 .notify .bad { color: var(--bad); overflow-wrap: anywhere; }
 .notify-dev { padding: 8px 0; }
+
+/* a question: which sessions hear the answer from you */
+.tell { border: 0; margin: 10px 0 4px; padding: 0; min-width: 0; }
+.tell legend { padding: 0; }
+.tell-row { display: flex; align-items: center; gap: 10px; min-height: var(--tap); cursor: pointer; }
+.tell-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.tell-row input { flex: 0 0 auto; width: 18px; height: 18px; }
