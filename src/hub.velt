@@ -25,7 +25,7 @@ import { exec } from "velt/process/child";
 import { noteTrees, lookAtTrees, askTidy, treeSeen, treeRemoved, tidyAnswered, removeTree, treeRows, lookAgain, headsToFind, headFound, findMerged, mergedIn, checkOwner, reposOfOwner, ownerRepos } from "./cleanup";
 import { repoInfo, wantedOn, foundOn, pickRepo, askClone, cloned } from "./repos";
 import { FoundRepo } from "./checkouts";
-import { ledgerEvent, prRows, markPr, parseSyncPage, mergeSync, dueTextOf, SYNC_QUERY, followed, followOf, toldLine, ledgersOf, ledgerFor, ledgerLabel, prRowsOf, ledgerRepo, ledgerProject, syncOf, saveSync, wantSync, dropUnfollowed } from "./prs";
+import { ledgerEvent, prRows, markPr, parseSyncPage, mergeSync, dueTextOf, SYNC_QUERY, followed, followOf, toldLine, ledgersOf, ledgerFor, ledgerLabel, prRowsOf, ledgerRepo, ledgerProject, syncOf, saveSync, syncSummary, readNote, wantSync, dropUnfollowed } from "./prs";
 import { PrState, TreeInfo, TreeSeen, QuestionOption, Share, ProjectRepo, repoKey } from "./store";
 import { Vault } from "./vault";
 import { secretOp, secretsDue, secretsShown } from "./secrets";
@@ -482,22 +482,9 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       }
       const leds = ledgersOf(st, of, r.repo ?? "");
       const off = of.repo === "" ? `${of.name} has no repository` : `${of.name} doesn't follow ${(r.repo ?? "") !== "" ? `${r.repo ?? ""}'s` : "its"} pull requests`;
-      // Read when all of them were: the one that waited longest.
-      let at: i64 = 0;
-      const notes: string[] = [];
-      for (let i = 0; i < leds.length; i++) {
-        const y = syncOf(st, leds[i]);
-        at = i === 0 || y.at < at ? y.at : at;
-        if (y.note !== "") {
-          const label = ledgerLabel(st, leds[i]);
-          // The same trouble everywhere (gh logged out) is said once.
-          if (!notes.some((x) => x === y.note || x.endsWith(`: ${y.note}`))) {
-            notes.push(label !== "" ? `${label}: ${y.note}` : y.note);
-          }
-        }
-      }
+      const read = syncSummary(st, leds, now);
       return ok({
-        prs: prRowsOf(st, r.due ?? false, leds), waiting: leds.filter((x) => syncOf(st, x).wanted).length, syncedAt: at, note: leds.length > 0 ? notes.join("; ") : off, repo: of.repo,
+        prs: prRowsOf(st, r.due ?? false, leds), waiting: leds.filter((x) => syncOf(st, x).wanted).length, syncedAt: read.at, note: leds.length > 0 ? read.note : off, repo: of.repo,
         labels: leds.map((x) => ({ repo: x !== "" ? x : st.hubRepo, label: ledgerLabel(st, x) })),
       });
     }
@@ -1445,7 +1432,7 @@ async function prLoop(store: shared<Mutex<Store>>, logPath: string): Promise<voi
     for (const line of due.split("\n").filter((x) => x.trim() !== "")) {
       const led = line.slice(0, line.indexOf(" "));
       const repo = line.slice(line.indexOf(" ") + 1);
-      const note = await syncPrs(store.clone(), repo, led);
+      const note = readNote(await syncPrs(store.clone(), repo, led));
       const n: i64 = store.with((s) => {
         const y = syncOf(s, fresh(led));
         y.wanted = false;

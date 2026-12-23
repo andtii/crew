@@ -2,7 +2,7 @@ import { emptyState, Store, OPERATOR, Project } from "../src/store";
 import { spawnSession, runnerJoin } from "../src/fleet";
 import { addProject, patchProject, archiveProject, projectRows } from "../src/projects";
 import { labelled, pickRepo, reposOf, prRef } from "../src/repos";
-import { followed, followOf, ledgerEvent, ledgersOf, ledgerFor, markPr, prRowsOf, dueTextOf, toldLine, dropUnfollowed } from "../src/prs";
+import { followed, followOf, ledgerEvent, ledgersOf, ledgerFor, markPr, prRowsOf, prRows, dueTextOf, toldLine, dropUnfollowed, syncOf, saveSync, syncSummary, readNote, NOT_THERE } from "../src/prs";
 import { todosFor } from "../src/todos";
 
 const HOUR: i64 = 3600000;
@@ -158,4 +158,47 @@ export function test_reading_a_reference() {
   assertEq(prRef("12").n, 12);
   assertEq(prRef("router").n, 0);
   assertEq(prRef("#1x").n, 0);
+}
+
+function read(st: Store, repo: string, at: i64, note: string) {
+  const y = syncOf(st, repo);
+  y.at = at;
+  y.note = note;
+  saveSync(st, y);
+}
+
+export function test_one_that_cant_be_read() {
+  const st = many();
+  const leds = ledgersOf(st, shop(st));
+  assert(leds.length === 3);
+  const gone = readNote("gh api graphql: gh: Could not resolve to a Repository with the name 'acme/router'.");
+  assertEq(gone, NOT_THERE);
+  assertEq(readNote("gh: not logged in"), "gh: not logged in");
+  for (const x of leds) {
+    read(st, x, 9 * HOUR, "");
+    ledgerEvent(st, "pull_request", opened(7, "x"), HOUR, "", x);
+  }
+  assertEq(prRowsOf(st, true, leds).length, 3);
+  // Deleted: it doesn't make the others look old, and its pull requests aren't listed or reminded of.
+  const router = leds.find((x) => x.endsWith("router")) ?? "";
+  read(st, router, 2 * HOUR, gone);
+  const s = syncSummary(st, leds, 10 * HOUR);
+  assertEq(s.at, 9 * HOUR);
+  assertEq(s.note, `router: ${NOT_THERE}`);
+  assertEq(prRowsOf(st, true, leds).length, 2);
+  assertEq(prRows(st, false).length, 2);
+  assert(!dueTextOf(st, 9 * HOUR, HOUR, leds).includes("router"));
+  // Another trouble: its pull requests stay, with the age of what is known.
+  read(st, router, 2 * HOUR, "HTTP 502");
+  assertEq(syncSummary(st, leds, 10 * HOUR).note, "router: HTTP 502, last read 8h ago");
+  assertEq(prRowsOf(st, true, leds).length, 3);
+  // Access is back.
+  read(st, router, 10 * HOUR, "");
+  assertEq(syncSummary(st, leds, 10 * HOUR).note, "");
+  // None can be read: how old all of it is, said once.
+  for (const x of leds) read(st, x, 3 * HOUR, "gh: not logged in");
+  const all = syncSummary(st, leds, 10 * HOUR);
+  assertEq(all.at, 3 * HOUR);
+  assertEq(all.note, "gh: not logged in");
+  assertEq(syncSummary(st, [], HOUR).at, 0);
 }
