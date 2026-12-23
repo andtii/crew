@@ -1,9 +1,10 @@
 // The sidebar: Home, each project with its pages, and what all of them share. On tablets and phones
 // the same choices are a bar on top (a project picker and its pages) and, on phones, tabs below.
 
-import { reposOf, st, ui, now, agents, openProjects, tasks, activeSessions, toggleNotify, repo, placeIn, navOpen, expandProject, type View } from './store';
+import { reposOf, st, ui, now, agents, openProjects, tasks, activeSessions, repo, placeIn, navOpen, expandProject, type View } from './store';
 import { tileOf, pulse, needs, needsOf, loose, peopleOf, cloudsOf, prNote, fleetFull, memoriesOf, NO_PROJECT, type Tile as TileInfo } from './derive';
 import { liveness } from './util';
+import { push, showPush } from './push';
 import { Icon, Tile, To } from './ui';
 
 export const Conn = () => (
@@ -130,8 +131,8 @@ export function Nav() {
                 </>,
             )}
             <div class="nav-foot">
-                <button class={`btn full ${st.notify ? 'on' : ''}`} onClick={toggleNotify} title="Browser notifications for new alerts">
-                    {Icon('bell', 16)} {st.notify ? 'Notifications on' : 'Notify me'}
+                <button class={`btn full ${push.on ? 'on' : ''}`} onClick={showPush} aria-expanded={push.open ? 'true' : 'false'} title="Notifications for new alerts on this device">
+                    {Icon('bell', 16)} {push.on ? 'Notifications on' : 'Notify me'}
                 </button>
                 {repo.value && (
                     <div>
@@ -182,7 +183,7 @@ export function TopBar() {
             <span class="grow" />
             {!st.connected && Conn()}
             {n > 0 && To({ view: 'home', class: 'need-you' }, `${n} need${n === 1 ? 's' : ''} you`)}
-            <button class={`icon-btn ${st.notify ? 'on' : ''}`} onClick={toggleNotify} aria-label={st.notify ? 'Turn notifications off' : 'Notify me of new alerts'}>
+            <button class={`icon-btn ${push.on ? 'on' : ''}`} onClick={showPush} aria-expanded={push.open ? 'true' : 'false'} aria-label={push.on ? 'Notifications are on' : 'Notify me of new alerts'}>
                 {Icon('bell', 18)}
             </button>
         </header>

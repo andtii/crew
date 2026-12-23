@@ -1,0 +1,310 @@
+// Notifications on the devices of the person running the crew (Web Push, RFC 8030): "Notify me" on
+// the dashboard. The browser gives an address at its maker's push service (Apple, Google, Mozilla,
+// Microsoft); the hub posts there and the device wakes the dashboard's service worker
+// (web/public/sw.js), also when the dashboard isn't open.
+//
+// What is posted is empty: the push service sees that the hub has something to say, never what. The
+// service worker then fetches the text from the hub, with a key of that device's own that opens
+// nothing else. The addresses, those keys and the hub's signing key are in a file of their own, not
+// in the state, its backups or the snapshot.
+
+import { p256PrivateKey, p256PublicKey, randomBytes, sha256Hex, timingSafeEqual } from "velt/crypto";
+import { base64UrlDecode, base64UrlEncode, hexEncode, utf8DecodeLossy, utf8Encode } from "velt/encoding";
+import { existsSync, readFileSync, renameSync } from "velt/fs";
+import { timeout } from "velt/task";
+import { writePrivate } from "./private";
+import { es256 } from "./es256";
+import { extraCa } from "./cloud";
+import { say } from "./log";
+
+/** One device. `hash`: of its key. `failed`: what its push service said last, "" = all well. */
+export type Device = { id: string; address: string; hash: string; label: string; at: i64; sentAt: i64; failed: string };
+
+export type PushFile = { version: i64; key: string; devices: Device[] };
+
+/** A device as the dashboard lists it: without its address, which is all it takes to reach it. */
+export type DeviceRow = { id: string; label: string; at: i64; sentAt: i64; failed: string };
+
+/** What a notification says. One with the same tag takes the other's place on the device. */
+export type Note = { title: string; body: string; tag: string };
+
+type Waiting = { id: string; notes: Note[]; fetched: bool };
+type Claims = { aud: string; exp: i64; sub: string };
+
+// More than anybody has; a full list drops the one that was registered longest ago.
+const MOST_DEVICES = 20;
+const MOST_NOTES = 10;
+const DAY: i64 = 86400000;
+
+function own(x: string): string {
+  return utf8DecodeLossy(utf8Encode(x));
+}
+
+/** The https host of an address, "" when it isn't a plain https one. */
+export function hostOf(address: string): string {
+  if (!address.startsWith("https://")) {
+    return "";
+  }
+  const rest = address.slice(8);
+  const end = rest.search(/[\/?#]/);
+  const host = (end < 0 ? rest : rest.slice(0, end)).toLowerCase();
+  return /^[a-z0-9.-]+$/.test(host) ? host : "";
+}
+
+/** Whether this is a browser maker's push service: the hub posts to nothing else. */
+export function pushService(address: string): bool {
+  const h = hostOf(address);
+  return h === "fcm.googleapis.com" || h === "updates.push.services.mozilla.com"
+    || h.endsWith(".push.apple.com") || h.endsWith(".notify.windows.com");
+}
+
+/** The signed header that tells the push service it is the same hub as before (VAPID, RFC 8292). */
+export function vapid(key: u8[], address: string, now: i64): string {
+  // `sub` is meant for reaching whoever runs the server. It names nobody; Apple wants one there.
+  const claims: Claims = { aud: `https://${hostOf(address)}`, exp: (now + DAY / 2) / 1000, sub: "https://example.com" };
+  const head = base64UrlEncode(utf8Encode(`{"typ":"JWT","alg":"ES256"}`));
+  const text = `${head}.${base64UrlEncode(utf8Encode(JSON.stringify(claims)))}`;
+  return `vapid t=${text}.${base64UrlEncode(es256(key, utf8Encode(text)))}, k=${base64UrlEncode(p256PublicKey(key))}`;
+}
+
+export class Push {
+  path: string;
+  f: PushFile;
+  waiting: Waiting[];
+  problem: string;
+
+  /** `path`: "" keeps it in memory only (a trial run of a new version, tests). */
+  constructor(path: string) {
+    this.path = path;
+    this.f = { version: 1, key: "", devices: [] };
+    this.waiting = [];
+    this.problem = "";
+    if (path !== "" && existsSync(path)) {
+      try {
+        const f: PushFile = JSON.parse(readFileSync(path));
+        this.f = f;
+      } catch (e) {
+        // Unreadable: devices register again when they open the dashboard. It is kept aside.
+        this.problem = `can't read the devices: ${e.message}`;
+        try {
+          renameSync(path, `${path}.broken`);
+        } catch (e2) {
+          // the next save replaces it
+        }
+      }
+    }
+  }
+
+  // Runs with the hub's lock held, so it doesn't throw: `problem` says what went wrong.
+  private save() {
+    if (this.path === "") {
+      return;
+    }
+    try {
+      writePrivate(`${this.path}.tmp`, JSON.stringify(this.f));
+      renameSync(`${this.path}.tmp`, this.path);
+      this.problem = "";
+    } catch (e) {
+      this.problem = `can't save the devices: ${e.message}`;
+    }
+  }
+
+  /** The public key a browser subscribes with; made at the first use. */
+  publicKey(): string {
+    if (this.f.key === "") {
+      this.f.key = base64UrlEncode(p256PrivateKey());
+      this.save();
+    }
+    try {
+      return base64UrlEncode(p256PublicKey(base64UrlDecode(this.f.key)));
+    } catch (e) {
+      this.problem = `the hub's key for notifications is damaged: ${e.message}`;
+      return "";
+    }
+  }
+
+  /** Registers a device, or gives one that is known a new key. */
+  add(address: string, label: string, now: i64): { id: string; key: string } {
+    const key = base64UrlEncode(randomBytes(32));
+    const hash = sha256Hex(key);
+    const name = own(label.slice(0, 60));
+    const was = this.f.devices.find((d) => d.address === address);
+    let id = "";
+    if (was != null) {
+      was.hash = hash;
+      was.label = name;
+      was.failed = "";
+      id = own(was.id);
+    } else {
+      id = hexEncode(randomBytes(6));
+      const d: Device = { id: own(id), address: own(address), hash, label: name, at: now, sentAt: 0, failed: "" };
+      this.f.devices.push(d);
+      if (this.f.devices.length > MOST_DEVICES) {
+        this.f.devices = this.f.devices.slice(this.f.devices.length - MOST_DEVICES);
+      }
+    }
+    this.save();
+    return { id, key };
+  }
+
+  remove(id: string): bool {
+    const left = this.f.devices.filter((d) => d.id !== id);
+    const found = left.length < this.f.devices.length;
+    if (found) {
+      this.f.devices = left;
+      this.waiting = this.waiting.filter((w) => w.id !== id);
+      this.save();
+    }
+    return found;
+  }
+
+  rows(): DeviceRow[] {
+    return this.f.devices.map((d) => {
+      const id = own(d.id);
+      const label = own(d.label);
+      const failed = own(d.failed);
+      return { id, label, at: d.at, sentAt: d.sentAt, failed };
+    });
+  }
+
+  /** Keeps `notes` for the devices ("" = each) to fetch. Returns where to post, and with what key. */
+  queue(notes: Note[], only: string): { key: string; to: { id: string; address: string }[] } {
+    const to: { id: string; address: string }[] = [];
+    for (const d of this.f.devices) {
+      if (only !== "" && d.id !== only) {
+        continue;
+      }
+      let w = this.waiting.find((x) => x.id === d.id);
+      if (w == null) {
+        w = { id: own(d.id), notes: [], fetched: false };
+        this.waiting.push(w);
+      }
+      const all: Note[] = w.fetched ? [] : w.notes;
+      for (const n of notes) {
+        const title = own(n.title);
+        const body = own(n.body);
+        const tag = own(n.tag);
+        all.push({ title, body, tag });
+      }
+      w.notes = all.length > MOST_NOTES ? all.slice(all.length - MOST_NOTES) : all;
+      w.fetched = false;
+      const id = own(d.id);
+      const address = own(d.address);
+      to.push({ id, address });
+    }
+    return { key: own(this.f.key), to };
+  }
+
+  /**
+   * What a device has to show, null for a key that isn't one's. Asked again it gets the same: a
+   * browser must show something each time it is woken, and with the same tag it replaces the first.
+   */
+  take(key: string): Note[] | null {
+    const hash = utf8Encode(sha256Hex(key));
+    const d = this.f.devices.find((x) => timingSafeEqual(utf8Encode(x.hash), hash));
+    if (d == null) {
+      return null;
+    }
+    const w = this.waiting.find((x) => x.id === d.id);
+    if (w == null) {
+      return [];
+    }
+    w.fetched = true;
+    return w.notes.map((n) => {
+      const title = own(n.title);
+      const body = own(n.body);
+      const tag = own(n.tag);
+      return { title, body, tag };
+    });
+  }
+
+  /** What the push service said. A device that is gone (404, 410) is forgotten. */
+  said(id: string, status: i64, problem: string, now: i64) {
+    if (status === 404 || status === 410) {
+      this.remove(id);
+      return;
+    }
+    const d = this.f.devices.find((x) => x.id === id);
+    if (d != null) {
+      if (problem === "") {
+        d.sentAt = now;
+      }
+      d.failed = own(problem);
+      this.save();
+    }
+  }
+}
+
+/** Notifies the devices (`only`: that one, "" = all). Returns what went wrong, one line each. */
+export async function notify(push: shared<Mutex<Push>>, notes: Note[], only: string, logPath: string): Promise<string[]> {
+  const q = push.with((p) => p.queue(notes, only));
+  const errors: string[] = [];
+  const ca = extraCa();
+  for (const d of q.to) {
+    let status: i64 = 0;
+    let problem = "";
+    try {
+      const headers: Record<string, string> = {
+        "authorization": vapid(base64UrlDecode(q.key), d.address, Date.now() as i64),
+        "ttl": "43200",
+        "urgency": "high",
+        // One waiting for a device that is off takes the place of the one before: it fetches all.
+        "topic": "crew",
+      };
+      const res = await timeout(fetch(d.address, { method: "POST", headers, body: "", ca }), 15000);
+      status = res.status as i64;
+      if (status < 200 || status >= 300) {
+        problem = `${hostOf(d.address)}: HTTP ${status} ${(await res.text()).slice(0, 200)}`.trim();
+      }
+    } catch (e) {
+      problem = `${hostOf(d.address)}: ${e.message}`;
+    }
+    push.with((p) => p.said(d.id, status, problem, Date.now() as i64));
+    if (problem !== "") {
+      say(logPath, `notification failed: ${problem}`);
+      errors.push(problem);
+    }
+  }
+  return errors;
+}
+
+type Said = { status: i64; body: string };
+
+/** The dashboard's requests: push-key, push-add, push-remove, push-list, push-test. */
+export async function pushOp(push: shared<Mutex<Push>>, op: string, id: string, address: string, label: string, logPath: string): Promise<Said> {
+  if (op === "push-key") {
+    const key = push.with((p) => p.publicKey());
+    const bad = push.with((p) => own(p.problem));
+    if (key === "" || bad !== "") {
+      return { status: 500, body: JSON.stringify({ error: bad }) };
+    }
+    return { status: 200, body: JSON.stringify({ key }) };
+  }
+  if (op === "push-list") {
+    const rows: DeviceRow[] = push.with((p) => p.rows());
+    return { status: 200, body: JSON.stringify(rows) };
+  }
+  if (op === "push-add") {
+    if (!pushService(address) || address.length > 2000) {
+      return { status: 400, body: `{"error":"that isn't the address of a push service crew knows (Apple, Google, Mozilla, Microsoft)"}` };
+    }
+    const d = push.with((p) => p.add(address, label, Date.now() as i64));
+    const bad = push.with((p) => own(p.problem));
+    if (bad !== "") {
+      return { status: 500, body: JSON.stringify({ error: bad }) };
+    }
+    return { status: 200, body: JSON.stringify(d) };
+  }
+  if (op === "push-remove") {
+    const removed = push.with((p) => p.remove(id));
+    return { status: 200, body: JSON.stringify({ removed }) };
+  }
+  if (op === "push-test") {
+    if (!push.with((p) => p.f.devices.some((d) => d.id === id))) {
+      return { status: 404, body: `{"error":"the hub doesn't know this device any more: turn notifications off and on"}` };
+    }
+    const errors = await notify(push, [{ title: "crew", body: "Notifications reach this device.", tag: "test" }], id, logPath);
+    return errors.length === 0 ? { status: 200, body: `{"sent":true}` } : { status: 502, body: JSON.stringify({ error: `the push service refused it: ${errors[0]}` }) };
+  }
+  return { status: 400, body: `{"error":"unknown op"}` };
+}

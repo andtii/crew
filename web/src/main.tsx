@@ -16,6 +16,7 @@ import { Settings } from './views/settings';
 import { Fleet } from './views/fleet';
 import { Setup } from './views/setup';
 import { NewProject } from './views/new';
+import { NotifyPanel, SignIn } from './views/notify';
 import './style.css';
 
 const AppView = component(({ onMounted, onUnmounted }) => {
@@ -56,7 +57,10 @@ const AppView = component(({ onMounted, onUnmounted }) => {
                             <button class="btn sm" onClick={() => archiveProject(ui.project, false)}>Bring it back</button>
                         </div>
                     )}
-                    {!st.loaded ? (
+                    {!st.signIn && NotifyPanel()}
+                    {st.signIn ? (
+                        SignIn()
+                    ) : !st.loaded ? (
                         <div class="muted">Reading the hub…</div>
                     ) : (
                         <>

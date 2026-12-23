@@ -450,6 +450,24 @@ function token(): string {
     }
 }
 
+/** Signs in with a sign-in link or the token itself; false when there is none in it. */
+export function signInWith(text: string): boolean {
+    const t = text.trim();
+    let key = t;
+    if (/^https?:\/\//.test(t)) {
+        try {
+            key = new URL(t).searchParams.get('token') ?? '';
+        } catch {
+            key = '';
+        }
+    }
+    if (key) localStorage.setItem(TOKEN_KEY, key);
+    return key !== '';
+}
+
+/** A link that signs another browser in. */
+export const signInLink = (at = location.origin) => `${at.replace(/\/+$/, '')}/${token() ? `?token=${encodeURIComponent(token())}` : ''}`;
+
 export class RpcError extends Error {
     constructor(public status: number, message: string) {
         super(message);

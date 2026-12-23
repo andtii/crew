@@ -17,7 +17,8 @@ import { runTunnel } from "./tunnel";
 import { openPreview, closePreview, getPreview, previewReport, previewsJoined, previewRows } from "./preview";
 import { cloudScript, extraCa } from "./cloud";
 import { platform, arch } from "velt/os";
-import { evaluate, worthPushing, push, ack, Notice } from "./alerts";
+import { evaluate, worthPushing, push, ack, noteOf, Notice } from "./alerts";
+import { Push, Note, pushOp, notify } from "./push";
 import { setting } from "./client";
 import { ImageIn } from "./claude";
 import { exec } from "velt/process/child";
@@ -991,6 +992,7 @@ export async function startHub(port: number, dataPath: string, token: string, gh
   const store = shared(new Mutex<Store>(initial));
   // A trial run works on a copy of the state: it leaves the real secrets alone.
   const vault = shared(new Mutex<Vault>(new Vault(trial ? "" : `${dirname(dataPath)}/secrets.json`)));
+  const devices = shared(new Mutex<Push>(new Push(trial ? "" : `${dirname(dataPath)}/push.json`)));
   // Bodies up to 24 MB: a message with pasted images (each at most 5 MB as base64).
   const server = await serve({ port, host: "0.0.0.0", maxBodySize: 25165824 }, async (req: Request): Promise<Response> => {
     const path = new URL(req.url).pathname;
@@ -1059,6 +1061,12 @@ export async function startHub(port: number, dataPath: string, token: string, gh
       });
       return new Response("ok\n");
     }
+    // A device that was woken asks what for, with its own key: its service worker has no token.
+    if (path === "/push/notes" && req.method === "POST") {
+      const key = await req.text();
+      const notes: Note[] | null = devices.with((d) => d.take(key));
+      return notes == null ? jsonResponse(`{"error":"unknown device"}`, 401) : jsonResponse(JSON.stringify(notes), 200);
+    }
     if (path !== "/rpc") {
       if (req.method === "GET" && webRoot !== "") {
         const file = await resolveUnder(webRoot, path === "/" ? "/index.html" : path);
@@ -1091,6 +1099,10 @@ export async function startHub(port: number, dataPath: string, token: string, gh
     }
     if (r.op.startsWith("secret-")) {
       const said = await secretOp(store.clone(), vault.clone(), r, req.headers.get("x-crew-vault") ?? "", overSafeLine(req));
+      return jsonResponse(said.body, said.status as number);
+    }
+    if (r.op.startsWith("push-")) {
+      const said = await pushOp(devices.clone(), r.op, r.session ?? "", r.url ?? "", r.title ?? "", logPath);
       return jsonResponse(said.body, said.status as number);
     }
     if (r.op === "project-remove") {
@@ -1296,7 +1308,7 @@ export async function startHub(port: number, dataPath: string, token: string, gh
     return server;
   }
   spawn(goFirstHub(logPath));
-  spawn(watchdog(store.clone(), logPath));
+  spawn(watchdog(store.clone(), devices.clone(), logPath));
   spawn(secretsDue(store.clone(), vault.clone()));
   spawn(prLoop(store.clone(), logPath));
   spawn(treeLoop(store.clone()));
@@ -1494,7 +1506,7 @@ async function prLoop(store: shared<Mutex<Store>>, logPath: string): Promise<voi
 // in CREW_ALERT_WEBHOOK (Slack, Discord, ntfy or any JSON endpoint; comma-separated), from
 // CREW_ALERT_MIN severity up (default warning), as one message per look. The dashboard and
 // `crew watch --as operator` get every alert as an event.
-async function watchdog(store: shared<Mutex<Store>>, logPath: string): Promise<void> {
+async function watchdog(store: shared<Mutex<Store>>, devices: shared<Mutex<Push>>, logPath: string): Promise<void> {
   await delay(20000); // runners report in first
   let tidiedAt: i64 = 0;
   const began = nowMs();
@@ -1557,6 +1569,9 @@ async function watchdog(store: shared<Mutex<Store>>, logPath: string): Promise<v
     const send = out.filter((n) => worthPushing(n, min));
     for (const n of out) {
       say(logPath, `alert ${n.kind}: [${n.alert.severity}] ${n.alert.title}`);
+    }
+    if (send.length > 0) {
+      spawn(notify(devices.clone(), send.map((n) => noteOf(n)), "", logPath));
     }
     if (send.length > 0 && urls.length > 0) {
       const errors = await push(urls, send, link);

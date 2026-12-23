@@ -580,7 +580,8 @@ For a hub, runner and coordinator that keep going while nobody is at the machine
    coordinator (the same conversation, all its context) once its runner is back, else starts a new
    one from the setup; one you stopped yourself stays stopped. At most 3 tries an hour, and a *No
    coordinator running* alert after 5 minutes without one.
-3. **Hear about problems.** Set `CREW_ALERT_WEBHOOK` (an ntfy topic for your phone, Slack, ...):
+3. **Hear about problems.** Press *Notify me* on the dashboard on your phone (see Alerts), or set
+   `CREW_ALERT_WEBHOOK` (an ntfy topic, Slack, ...):
    alerts reach you, including a coordinator down, a profile signed out or at its limit, and
    questions waiting for you. Sign a profile in again from anywhere with the dashboard's Sign in.
 4. **Outside crew** (Windows and the machine):
@@ -712,8 +713,8 @@ The hub looks at the crew every 30 seconds and tells you what needs a person, on
   A condition that clears and comes back within 30 minutes reopens quietly. `crew alerts ack <id>`
   silences one until it resolves or gets worse.
 - **Batched.** What one look finds goes out as one message.
-- **Where they go:** the dashboard's alert bar (with Ack) and, with "Notify me", browser
-  notifications; `crew alerts` (`--all` for resolved ones); `ALERT` lines on
+- **Where they go:** the dashboard's alert bar (with Ack) and, with "Notify me", notifications on
+  your devices (below); `crew alerts` (`--all` for resolved ones); `ALERT` lines on
   `crew watch --as operator`; and webhooks, set on the hub:
 
 ```sh
@@ -721,6 +722,15 @@ CREW_ALERT_WEBHOOK=https://ntfy.sh/<your-topic>,https://hooks.slack.com/services
 CREW_ALERT_MIN=warning      # info | warning (default) | critical
 crew alerts test            # a test message through them
 ```
+
+**On your phone, tablet or computer:** open the dashboard over https (`crew hub --tunnel`, or your
+own address) and press *Notify me* there; notifications then come when the dashboard isn't open too.
+Android and computers: any current browser. iPad and iPhone: only as a Home Screen app, which *Notify me*
+in Safari leads you through (copy the sign-in link, Share, Add to Home Screen, open it, paste the
+link, *Notify me*). They follow `CREW_ALERT_MIN` and go through the browser maker's push service
+(Apple, Google, Mozilla or Microsoft), which gets an empty message: the device fetches the text from
+the hub itself. The devices, and the key the hub signs with, are in `push.json` beside the hub's
+data; the panel lists them, and turns off one you lost.
 
 Slack and Discord webhooks get their own message format, ntfy (ntfy.sh or your own; good for
 phone push) gets a title, a priority by severity and a link to the dashboard, anything else a
