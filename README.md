@@ -396,6 +396,9 @@ sees in the repositories, folders and memories, and `--yes` makes them. The dash
   the dashboard) or `none`. The stricter of the two projects holds.
 - **Memories** are per project: `crew memory crew` is your own project's, `crew memory velt/crew`
   another's to read. Sessions write only their own project's; only you change the shared ones.
+  A coordinator that hands over is asked to clean them first: the hub names the pull requests and
+  tasks in them that are no longer open, and it takes out what is over; when it couldn't, its
+  successor does. `crew memory undo crew`, or the dashboard, brings the text before back.
   `crew memory copy velt/crew sigx` gives another project a copy to edit down; `crew project add
   sigx --from velt` starts one with all of them.
 - **GitHub**: webhook events go to the project whose repository they are about. The PR ledger

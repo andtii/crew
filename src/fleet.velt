@@ -4,6 +4,7 @@
 
 import { hasClone, workFor, treeName, reposText } from "./repos";
 import { treeText } from "./worktrees";
+import { rewrite, headless, cleanText, uncleaned } from "./memories";
 import { TreeInfo } from "./store";
 import { countCost, countTurn, countStarted, countHandoff } from "./stats";
 import { modelFor, modelOutUntil, familyOf, scopedFamily, modelLabel, plainModel, windowName, withSeen, newestId, plainId } from "./models";
@@ -742,7 +743,7 @@ function alertUsage(st: Store, runnerName: string, host: string, profile: string
   if (w.utilization >= 0.95 && !st.noAutoHandoff) {
     const due = st.sessions.filter((s) => s.runner === runnerName && (s.profile ?? "") === profile && !ended(s) && (s.relievedAt ?? 0) === 0 && s.status !== "queued");
     for (const s of due) {
-      say(st, OPERATOR, s.id, windDownText(`profile ${profile} is at ${pct}% of its ${w.window} window`), now);
+      say(st, OPERATOR, s.id, windDownText(`profile ${profile} is at ${pct}% of its ${w.window} window`, "", cleanFor(st, s)), now);
       s.relievedAt = now;
     }
   }
@@ -1309,15 +1310,19 @@ export function kill(st: Store, who: string, id: string, now: i64): Session {
 
 // What a session is told when it should wind down and hand over (relieve, or its profile at 95%).
 // `profile`: the one the relieve asked for ("" = any: the same machine, and the same profile
-// unless it is running low).
-export function windDownText(reason: string, profile: string = ""): string {
+// unless it is running low). `clean`: what a coordinator does with the memories first.
+export function windDownText(reason: string, profile: string = "", clean: string = ""): string {
   const p = profile !== "" ? profile : "any";
   return `[crew] Wind down and hand over now: ${reason}. At the next safe point:\n` +
     `1. Start nothing new. Finish the step you are in, or undo it, so the work builds.\n` +
     `2. Commit work in progress to your branch (say WIP in the message) and push it.\n` +
-    `3. Write handoff notes to a file, for a successor that knows nothing else: the goal; what is done (commits, PRs, task ids); what is left, in order; decisions made and why; open questions; how to verify; the exact branch, paths and commands.\n` +
-    `4. Run: crew handoff --brief-file <that file> --profile ${p}\n` +
+    `${clean !== "" ? `3. ${clean}\n` : ""}${clean !== "" ? 4 : 3}. Write handoff notes to a file, for a successor that knows nothing else: the goal; what is done (commits, PRs, task ids); what is left, in order; decisions made and why; open questions; how to verify; the exact branch, paths and commands.\n` +
+    `${clean !== "" ? 5 : 4}. Run: crew handoff --brief-file <that file> --profile ${p}\n` +
     `A fresh session${profile !== "" ? ` on profile ${profile}` : ""} continues from your notes; your tasks, the sessions you started and whoever started you move to it, and you stop.`;
+}
+
+function cleanFor(st: Store, s: Session): string {
+  return (s.role ?? "") === "coordinator" ? cleanText(st, s.project ?? "") : "";
 }
 
 // Notes for a session that can't write its own (at its limit, stuck, gone): its last words and
@@ -1426,11 +1431,14 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
   const header = `[crew handoff] You continue the work of ${who}${me != null ? ` (${me.id})` : ""}, which handed over${auto !== "" ? ` (${auto})` : " because its subscription is running low"}. ${by} started that work and hears from you now; end each turn with a short report for them. ` +
     `What you inherit (crew tasks, crew sessions, crew log <id>):\n${lines.length > 0 ? lines.join("\n") : "- no tasks or sessions"}\n\n` +
     `${elsewhere}First: ${watchHint(engine)}; then read the notes below and check the branch and working tree before you change anything. When your own profile runs low (USAGE LOW on your watch, or crew usage), wind down and hand over the same way. The notes:\n\n`;
+  // The coordinator before it couldn't clean the memories (at its limit, gone) or didn't: this one does.
+  const clean = me != null && uncleaned(st, me, now) ? cleanText(st, me.project ?? "") : "";
+  const tail = clean !== "" ? `\n\n[crew] The coordinator before you left the memories as they were. Once you know where things stand: ${clean}` : "";
   // The successor's folder: the one asked for, else the session's, if it looks like a path at
   // all (a damaged one would keep it from starting: the runner's first root instead), and only on
   // the same machine: another machine starts in its own first root.
   const inherited = dir !== "" ? dir : (me != null && !moved ? plausibleDir(me.dir) : "");
-  const next = spawnSession(st, by, target, os, inherited, `${header}${brief}`,
+  const next = spawnSession(st, by, target, os, inherited, `${header}${brief}${tail}`,
     mode !== "" ? mode : (me != null ? me.mode : ""), model !== "" ? model : (me != null && engineOfSession(me) === engine ? me.model : ""), role, now, profile,
     !keep, me != null ? (me.role ?? "") : "", me != null ? (me.tags ?? []) : [], me != null ? me.id : "", false, me != null && engineOfSession(me) === engine ? (me.effort ?? "") : "", st.projectOf(who), engine, true);
   next.continues = me != null ? me.id : who;
@@ -1500,7 +1508,7 @@ export function relieve(st: Store, who: string, id: string, reason: string, forc
   const stuck = s.status === "working" && now - s.updated > 20 * 60000;
   const why = reason !== "" ? reason : limited ? `profile ${s.profile ?? ""} hit its usage limit` : `asked by ${who}`;
   if (!force && !limited && !ended(s) && !stuck) {
-    say(st, OPERATOR, s.id, windDownText(why, asked === "any" ? "" : asked), now);
+    say(st, OPERATOR, s.id, windDownText(why, asked === "any" ? "" : asked, cleanFor(st, s)), now);
     s.relievedAt = now;
     return s;
   }
@@ -1921,7 +1929,7 @@ export function setMemory(st: Store, who: string, name: string, text: string, ap
   mayWrite(st, who, ref);
   const all = st.s.memories ?? [];
   let m = all.find((x) => x.name === n && (x.project ?? "") === ref.project) ?? null;
-  const next = append && m != null ? `${m.text.trimEnd()}\n${text.trim()}` : text.trim();
+  const next = append && m != null ? `${m.text.trimEnd()}\n${text.trim()}` : headless(text);
   if (next.length > MEMORY_MAX) {
     throw new CrewError(413, `memory ${n} would be ${next.length} characters; keep it under ${MEMORY_MAX} (edit it down: crew memory set ${n} --file ...)`);
   }
@@ -1936,9 +1944,13 @@ export function setMemory(st: Store, who: string, name: string, text: string, ap
     }
     all.push(m);
   } else {
-    m.text = next;
-    m.updated = now;
-    m.by = who;
+    if (append) {
+      m.text = next;
+      m.updated = now;
+      m.by = who;
+    } else {
+      rewrite(m, next, who, now);
+    }
   }
   st.s.memories = all;
   return m;
@@ -1973,12 +1985,12 @@ function projectText(st: Store, role: string, project: string, names: string[]):
     const at = shared ? n : `${pre}${n}`;
     if (m != null && m.text.trim() !== "") {
       const whom = n === "coordinator" ? "coordinator, across handovers" : "session crew starts";
-      const keep = shared ? `Every project shares it; only the operator changes it. Read it with \`crew memory ${n}\`.` : `Read it with \`crew memory ${at}\`; when you learn something the next ${n === "coordinator" ? "coordinator" : "session"} must know, or something here is out of date, change it with \`crew memory append ${at} "<line>"\` or \`crew memory set ${at} --file <f>\`.`;
+      const keep = shared ? `Every project shares it; only the operator changes it. Read it with \`crew memory ${n}\`.` : `Read it with \`crew memory ${at}\`; when you learn something the next ${n === "coordinator" ? "coordinator" : "session"} must know, add it with \`crew memory append ${at} "<line>"\`; when something here is out of date or over, change or remove its line with \`crew memory set ${at} --file <f>\` rather than add another. What is in flight (a pull request, a release under way) belongs in tasks and handoff notes, not here.`;
       parts.push(`## crew memory: ${at}\n(Kept on the crew hub for every ${whom}${p != null && !shared ? ` in ${p.name}` : ""}. ${keep})\n\n${m.text}`);
     }
   }
   if (role === "coordinator" && names.includes("coordinator") && getMemory(st, "coordinator", project) == null) {
-    parts.push(`## crew memory: ${pre}coordinator\n(Empty so far. It is kept on the crew hub for every coordinator after you, across handovers: write down what they must know (conventions, decisions, what is in flight) with \`crew memory append ${pre}coordinator "<line>"\`.)`);
+    parts.push(`## crew memory: ${pre}coordinator\n(Empty so far. It is kept on the crew hub for every coordinator after you, across handovers: write down what they must know (conventions, decisions, lessons; what is in flight goes in tasks and handoff notes) with \`crew memory append ${pre}coordinator "<line>"\`.)`);
   }
   return parts.join("\n\n");
 }

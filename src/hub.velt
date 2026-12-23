@@ -31,6 +31,7 @@ import { Vault } from "./vault";
 import { secretOp, secretsDue, secretsShown } from "./secrets";
 import { withoutOutsiders, doubtful, writers, Insiders } from "./outsiders";
 import { ask, answer, getQuestion, decideDue, escalate, askRelay } from "./questions";
+import { listed } from "./memories";
 import { projectRows, addProject, setProject, patchProject, archiveProject, copyMemory, copyStart, removeProject, moveTo, makeCoordinator, needProject, ProjectPatch } from "./projects";
 import { planSetup, applySetup, SetupPlan } from "./setup";
 import { todosFor, todoDone, remind } from "./todos";
@@ -360,7 +361,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
         cloudStarts: (st.s.cloudStarts ?? []).map((x) => cloudBrief2(x)),
         coordinatorTodos: coordinatorOf(st) != null ? todosFor(st, (coordinatorOf(st) as Session).agent, now) : [],
         projects: projectRows(st).map((p) => ({ row: p, todos: p.coordinator !== "" ? todosFor(st, p.coordinator, now) : [] })),
-        memories: st.s.memories ?? [],
+        memories: (st.s.memories ?? []).map((m) => listed(m)),
         contextLimit: st.contextLimit,
         questions: (st.s.questions ?? []).filter((q) => q.status === "open" || now - q.answeredAt < 86400000),
         secretAsks: secretsShown(st, now),
@@ -469,7 +470,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
     }
     case "memories": {
       const of = scopeOf(st, r);
-      return ok((st.s.memories ?? []).filter((m) => of === "" || (m.project ?? "") === of || (m.project ?? "") === ""));
+      return ok((st.s.memories ?? []).filter((m) => of === "" || (m.project ?? "") === of || (m.project ?? "") === "").map((m) => listed(m)));
     }
     case "memory-move":
       return ok(moveMemory(st, need(r.as, "name"), need(r.title, "memory name"), need(r.to, "new name"), now));

@@ -358,7 +358,7 @@ export type SecretState = { setUp: boolean; open: boolean; broken: string; since
 
 // A memory the hub keeps: "coordinator" goes to every coordinator, "crew" to every session, of its
 // project ('' = shared by all).
-export type Memory = { name: string; text: string; updated: number; by: string; project?: string };
+export type Memory = { name: string; text: string; updated: number; by: string; project?: string; was?: string; wasBy?: string; wasAt?: number };
 
 export const MODES = ['auto', 'acceptEdits', 'plan', 'default', 'dontAsk', 'bypassPermissions'];
 

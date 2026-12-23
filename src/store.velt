@@ -297,7 +297,18 @@ export type Question = {
 // A memory: a document the hub keeps for sessions to know across sessions, editable by them and
 // on the dashboard. "coordinator" goes to every coordinator, "crew" to every session crew starts,
 // each project's to its own; "owner" is shared by every project.
-export type Memory = { name: string; text: string; updated: i64; by: string; project?: string };
+export type Memory = {
+  name: string;
+  text: string;
+  updated: i64;
+  by: string;
+  project?: string;
+  // The text before its last rewrite, who rewrote it and when: the way back from a clean-up.
+  was?: string;
+  wasBy?: string;
+  wasAt?: i64;
+  rewrittenAt?: i64; // the last time it was replaced as a whole, not added to
+};
 
 // How the last coordinator was started, so the dashboard starts the next one the same way.
 export type CoordinatorSetup = { runner: string; dir: string; profile: string; prompt: string; tags: string[]; keep?: bool; model?: string; engine?: string };

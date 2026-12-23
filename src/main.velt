@@ -272,6 +272,7 @@ The coordinator and memory:
                                   into every coordinator's system prompt, "crew" into every session's
   crew memory set <name> <text>|--file f   replace it ("" removes it)
   crew memory append <name> <text>         add a line
+  crew memory undo <name>                  back to the text before its last rewrite
   crew memories                   the memories there are
 
 The PR ledger (the hub remembers each open PR's verdict and pushes; needs crew hub --repo):
@@ -1563,6 +1564,19 @@ async function run(argv: string[]): Promise<void> {
         }
         const m = JSON.parse<Memory>(await call({ op: "memory-copy", as: whoAmI(asFlag), from: a.positionals[2].slice(0, from), title: a.positionals[2].slice(from + 1), to: a.positionals[3] }));
         console.log(`${m.project ?? ""}/${m.name} is a copy of ${a.positionals[2]} now`);
+        return;
+      }
+      if (sub === "undo") {
+        if (a.positionals.length < 3) {
+          throw new UsageError("crew memory undo <name>");
+        }
+        const name = a.positionals[2];
+        const old = JSON.parse<Memory>(await call({ op: "memory", as: asFlag ?? "", title: name, viewer: viewer(asFlag) }));
+        if ((old.was ?? "") === "") {
+          throw new UsageError(`there is no text before this one kept for ${name}`);
+        }
+        const m = JSON.parse<Memory>(await call({ op: "memory-set", as: whoAmI(asFlag), title: name, text: old.was ?? "" }));
+        console.log(`memory ${name} is back as it was before ${stamp(old.wasAt ?? 0)}: ${m.text.split("\n").length} line(s), ${m.text.length} characters (undo again brings the other one back)`);
         return;
       }
       if (sub === "set" || sub === "append") {

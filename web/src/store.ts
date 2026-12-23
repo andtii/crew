@@ -996,7 +996,7 @@ export const memoryRefs = computed(() => {
     const rest = st.memories.filter((m) => !m.project || inProject(m)).map(memoryRef).filter((r) => !main.includes(r));
     return [...main, ...rest];
 });
-export const mem = signal({ editing: '', text: '', busy: false, name: '', copying: false });
+export const mem = signal({ editing: '', text: '', busy: false, name: '', copying: false, was: null as Memory | null });
 /** The page's "New memory" form. */
 export const NEW_MEMORY = '__new__';
 
@@ -1016,6 +1016,26 @@ export async function saveMemory(ev?: Event) {
     else if (await act('memory-set', { title, text: mem.text })) {
         mem.editing = '';
         ui.memory = title;
+        await refresh();
+    }
+    mem.busy = false;
+}
+
+/** The text before a memory's last rewrite, which the snapshot leaves out. */
+export async function showBefore(m: Memory) {
+    try {
+        mem.was = await rpc<Memory>('memory', { title: memoryRef(m) });
+        st.error = '';
+    } catch (e) {
+        st.error = (e as Error).message;
+    }
+}
+
+export async function bringBack(m: Memory) {
+    if (mem.busy || !mem.was?.was) return;
+    mem.busy = true;
+    if (await act('memory-set', { title: memoryRef(m), text: mem.was.was })) {
+        mem.was = null;
         await refresh();
     }
     mem.busy = false;
