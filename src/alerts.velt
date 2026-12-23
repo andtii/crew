@@ -7,7 +7,7 @@
 
 import { coordinatorDownFor } from "./keeper";
 import { Store, Alert, Session, Runner, OPERATOR } from "./store";
-import { ended, usedOf, roomOf } from "./fleet";
+import { ended, usedOf, roomOf, engineOfInfo } from "./fleet";
 import { extraCa } from "./cloud";
 
 type Cond = { key: string; severity: string; title: string; text: string; sustain: bool };
@@ -163,22 +163,32 @@ export function conditions(st: Store, now: i64): Cond[] {
       }
     }
   }
-  // Work going on and nowhere to start more: every profile limited, logged out, down or full.
+  // Work going on and no subscription to start more on, here or in the cloud. A cloud session and
+  // a handover need no room on a machine: full machines alone are only worth knowing.
   const working = st.sessions.filter((s) => !ended(s)).length;
-  let ready = 0;
   let any = 0;
+  let usable = 0;
+  let room = 0;
+  let cloud = 0;
   for (const r of st.runners) {
     for (const p of r.profileInfo ?? []) {
       any++;
-      if (now - r.lastSeen < 2 * MIN && p.loggedIn && p.limitedUntil <= now && roomOf(r, now) !== 0) {
-        ready++;
+      if (now - r.lastSeen < 2 * MIN && p.loggedIn && p.limitedUntil <= now) {
+        usable++;
+        room += roomOf(r, now) !== 0 ? 1 : 0;
+        cloud += engineOfInfo(p) !== "codex" ? 1 : 0;
       }
     }
   }
-  if (any > 0 && ready === 0 && working > 0) {
+  if (any > 0 && usable === 0 && working > 0) {
     out.push({
-      key: "capacity", severity: "critical", sustain: false, title: "no profile can take more work",
-      text: `every profile is at its limit, logged out, on a full machine or a runner that is down, and ${working} session(s) are running. A coordinator that must hand over can't.`,
+      key: "capacity", severity: "critical", sustain: false, title: "no subscription can take more work",
+      text: `each one is at its limit, logged out or on a runner that is down, and ${working} session(s) are running. Nothing new can start, in the cloud neither, and a coordinator that must hand over can't.`,
+    });
+  } else if (usable > 0 && room === 0 && working > 0) {
+    out.push({
+      key: "machines-full", severity: cloud > 0 ? "info" : "warning", sustain: true, title: "every machine is full",
+      text: `${working} session(s) run on them. ${cloud > 0 ? "The subscriptions have usage left: new work can start in the cloud (crew spawn --cloud), and handovers go on." : "Only Codex has usage left, which has no cloud sessions: new work waits for room. Handovers go on."}`,
     });
   }
   for (const s of st.sessions) {

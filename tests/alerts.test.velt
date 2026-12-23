@@ -135,3 +135,33 @@ export function test_runner_lost_after_update() {
   assert(c[0].title.startsWith("mac lost since the hub update to v0.3.4"));
   assert(c[0].text.includes("firewall"));
 }
+
+// Full machines aren't the end: cloud sessions and handovers need no room there. No subscription
+// left is.
+export function test_full_machines_and_no_subscription() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], false, [], 0, [], [info("work")]);
+  const s = spawnSession(st, "operator", "mac", null, "", "x", "", "", "", 0, "work");
+  report(st, "mac", s.id, [], "working", "cid", -1.0, "", "", 0, "work");
+  const full = machine(0, 32 * GB, 20 * GB, 1.0, 2);
+  full.room = 0;
+  st.runners[0].machine = full;
+  const seen = (now: i64): string => {
+    st.runners[0].lastSeen = now;
+    full.at = now;
+    st.runners[0].machine = full.clone();
+    evaluate(st, now);
+    evaluate(st, now + 1000); // a machine reading counts once it holds
+    return (st.s.alerts ?? []).filter((a) => a.resolvedAt === 0 && (a.key === "capacity" || a.key === "machines-full")).map((a) => `${a.key}:${a.severity}:${a.text.includes("in the cloud (")}`).join();
+  };
+  assertEq(seen(MIN), "machines-full:info:true");
+  // Only Codex left: no cloud sessions.
+  const codex = info("work");
+  codex.engine = "codex";
+  st.runners[0].profileInfo = [codex];
+  assertEq(seen(2 * MIN), "machines-full:warning:false");
+  const out = info("work");
+  out.limitedUntil = 99 * MIN;
+  st.runners[0].profileInfo = [out];
+  assertEq(seen(3 * MIN), "capacity:critical:false");
+}

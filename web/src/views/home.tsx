@@ -15,7 +15,7 @@ import { AskTitle, AskText, AskBody, AskButtons } from './secrets';
 // Where an alert is fixed, from its key (see src/alerts.velt).
 function alertTarget(key: string): { view: View; label: string; arg: string } | null {
     const [kind, rest = ''] = key.split(':');
-    if (['mem', 'disk', 'cpu', 'runner'].includes(kind)) return { view: 'fleet', label: 'See fleet', arg: 'machines' };
+    if (['mem', 'disk', 'cpu', 'runner', 'machines-full'].includes(kind)) return { view: 'fleet', label: 'See fleet', arg: 'machines' };
     if (['limit', 'usage', 'login', 'capacity'].includes(kind)) return { view: 'fleet', label: 'See fleet', arg: 'subs' };
     if (['update', 'update-lost'].includes(kind)) return { view: 'fleet', label: 'See updates', arg: 'updates' };
     if (['stuck', 'ended', 'waiting'].includes(kind)) return { view: 'sessions', label: 'Open', arg: rest };

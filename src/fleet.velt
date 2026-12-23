@@ -41,7 +41,7 @@ export function engineOfSession(s: Session): string {
   return (s.engine ?? "") === "codex" ? "codex" : "claude";
 }
 
-function engineOfInfo(p: ProfileInfo | null): string {
+export function engineOfInfo(p: ProfileInfo | null): string {
   return p != null && (p.engine ?? "") === "codex" ? "codex" : "claude";
 }
 
