@@ -120,7 +120,7 @@ must run under crew supervise, which install.ps1 / install.sh set up):
   crew restart hub                the supervisor starts the hub again, same version (~/.crew/env read anew)
   crew restart runner [name|all] [--force]
                                   the same for runners, once they run no sessions (--force: now,
-                                  stopping them; crew say resumes each)
+                                  stopping them; crew resumes them after)
   crew supervise hub|runner <its options>   what the service runs: starts, restarts and rolls back
   crew session-start [--engine codex]
                                   SessionStart: join as <host>-<id>, set CREW_AS, print the guide (Codex:
@@ -1917,7 +1917,7 @@ async function run(argv: string[]): Promise<void> {
       if (what === "runner" || what === "runners") {
         const on = a.positionals.length > 2 ? a.positionals[2] : "all";
         const r = JSON.parse<{ runners: string[]; version: string }>(await call({ op: "restart-runner", as: me, on, force: a.flag("force") }));
-        console.log(r.runners.length === 0 ? "no live runner under crew supervise to restart" : `asked ${r.runners.join(", ")} to restart${a.flag("force") ? " now (their sessions stop; crew say resumes each)" : " once each runs no sessions (--force: now)"}`);
+        console.log(r.runners.length === 0 ? "no live runner under crew supervise to restart" : `asked ${r.runners.join(", ")} to restart${a.flag("force") ? " now (their sessions stop, and crew resumes them after)" : " once each runs no sessions (--force: now)"}`);
         return;
       }
       throw new UsageError("crew restart hub | runner [name|all] [--force]");

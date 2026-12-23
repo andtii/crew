@@ -15,6 +15,7 @@ import { say } from "./log";
 import { goFirst } from "./machine";
 import { runTunnel } from "./tunnel";
 import { openPreview, closePreview, getPreview, previewReport, previewsJoined, previewRows } from "./preview";
+import { bringBack } from "./comeback";
 import { switchDue, askSwitch } from "./switch";
 import { routineRules } from "./routine";
 import { cloudScript, extraCa } from "./cloud";
@@ -1563,6 +1564,9 @@ async function watchdog(store: shared<Mutex<Store>>, devices: shared<Mutex<Push>
         s.dirty = true;
       }
       if (remind(s, nowMs()) > 0) {
+        s.dirty = true;
+      }
+      if (bringBack(s, nowMs()) > 0) {
         s.dirty = true;
       }
       if (keepCoordinator(s, nowMs()) !== "") {

@@ -1360,7 +1360,7 @@ export async function rollbackHub() {
 export async function updateRunners(on: string, force = false) {
     const to = st.hub?.dist ?? '';
     const who = on === 'all' ? 'every live runner not on it yet' : on;
-    const how = force ? 'now: sessions running there stop (crew say resumes them)' : 'once it runs no sessions';
+    const how = force ? 'now: sessions running there stop, and crew resumes them after' : 'once it runs no sessions';
     if (!confirm(`Update ${who} to ${to}, ${how}?\n\nEach goes back to its version by itself if ${to} fails there.`)) return;
     upd.busy = `runner:${on}`;
     try {

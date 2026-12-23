@@ -1,0 +1,73 @@
+// A runner that updates or restarts "now" (--force) ends the sessions it runs. Crew asked for that,
+// so crew brings them back: each is marked when the runner is asked (Session.comeBack), and resumed
+// with its conversation once the runner is up again and its new version has held. The coordinators
+// first. The hub does all of it, so it works with an older runner too.
+//
+// Not brought back: one that somebody stopped or resumed meanwhile, one that never began, a
+// coordinator whose project has another by then, and any after half an hour.
+
+import { Store, OPERATOR } from "./store";
+import { ended, runner, session, say, coordinatorOf } from "./fleet";
+
+const WITHIN_MS: i64 = 1800000;
+// The runner has settled: no word of a trial, or this long after it came up all the same.
+const SETTLED_MS: i64 = 15000;
+const TRIAL_MS: i64 = 300000;
+
+// The runner is about to stop its sessions.
+export function markStopped(st: Store, runnerName: string, now: i64): void {
+  for (const s of st.sessions) {
+    if (s.runner === runnerName && !ended(s) && (s.status !== "stopping" || (s.moving ?? "") !== "")) {
+      s.comeBack = now;
+      s.wasBusy = s.status === "working";
+    }
+  }
+}
+
+// Every 30 s. Returns how many it resumed.
+export function bringBack(st: Store, now: i64): i64 {
+  const due: string[] = [];
+  for (const lead of [true, false]) {
+    for (const s of st.sessions) {
+      const at = s.comeBack ?? 0;
+      if (at === 0 || ((s.role ?? "") === "coordinator") !== lead) {
+        continue;
+      }
+      if (now - at > WITHIN_MS) {
+        s.comeBack = undefined;
+        continue;
+      }
+      const r = runner(st, s.runner);
+      const up = r != null ? (r.joinedAt ?? 0) : 0;
+      if (r == null || !ended(s) || up < s.updated || now - up < SETTLED_MS || ((r.update ?? "").includes("on trial") && now - up < TRIAL_MS)) {
+        continue;
+      }
+      if (s.claudeId === "" || (lead && coordinatorOf(st, s.project ?? "") != null)) {
+        s.comeBack = undefined;
+        continue;
+      }
+      due.push(s.id.clone());
+    }
+  }
+  let n: i64 = 0;
+  for (const id of due) {
+    try {
+      const s = session(st, id);
+      const busy = s.wasBusy ?? false;
+      s.comeBack = undefined;
+      // Two coordinators of one project, both stopped: the second finds the first there.
+      if ((s.role ?? "") === "coordinator" && coordinatorOf(st, s.project ?? "") != null) {
+        continue;
+      }
+      s.exit = "its runner was updated or restarted";
+      say(st, OPERATOR, id, `[crew] ${busy ? "You were in the middle of your work: carry on where you were." : "Carry on with what was next. If you were waiting for something, wait on."}`, now);
+      n++;
+    } catch (e) {
+      // it can't be resumed: whoever started it hears that it ended
+    }
+  }
+  if (n > 0) {
+    st.emit(now, "update", "crew", "tag:maintainer", 0, `resumed ${n} session(s) that a runner's update or restart had stopped`);
+  }
+  return n;
+}

@@ -238,6 +238,7 @@ export type Runner = {
   previews?: bool; // it can open previews (preview.velt)
   update?: string; // how its update goes ("" = none asked)
   updateAt?: i64;
+  joinedAt?: i64; // when it last came up
 };
 
 // One line of a session's transcript, as the runner condensed it from Claude's stream-json.
@@ -370,6 +371,10 @@ export type Session = {
   wantProfile?: string;
   hitLimit?: bool;
   noRoomTold?: bool;
+  // Since when it waits to be resumed after its runner's update or restart (comeback.velt), and
+  // whether that cut a turn short.
+  comeBack?: i64;
+  wasBusy?: bool;
 };
 
 // A handoff: who passed what to whom, with the notes (crew handoffs).

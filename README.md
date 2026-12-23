@@ -695,6 +695,10 @@ crew restart runner [name|all] [--force]
                                   the same for runners, once they run no sessions (--force: now)
 ```
 
+`--force` stops the sessions there. Crew resumes them by itself, with their conversations and the
+coordinators first, once the runner is up and its new version has held; not the ones somebody
+stopped or resumed meanwhile.
+
 ### Two notices for the coordinator
 
 - **A stalled session.** One that is working but has said and done nothing for 45 minutes

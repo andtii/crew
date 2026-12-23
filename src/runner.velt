@@ -79,7 +79,7 @@ async function updateRunner(o: RunnerOptions, c: Command, hub: string, procs: Pr
         // gone already
       }
     }
-    await runnerSays(o, `restarting into ${to} (crew ${versionOf(said)}), on trial${kids.length > 0 ? `; ${kids.length} session(s) stopped (crew say resumes them)` : ""}`);
+    await runnerSays(o, `restarting into ${to} (crew ${versionOf(said)}), on trial${kids.length > 0 ? `; ${kids.length} session(s) stopped (crew resumes them)` : ""}`);
     exit(RESTART_CODE as i32);
   } catch (e) {
     await runnerSays(o, `failed to update to ${to}, nothing changed: ${e.message}`);
@@ -87,7 +87,7 @@ async function updateRunner(o: RunnerOptions, c: Command, hub: string, procs: Pr
 }
 
 // `crew restart runner`: the supervisor starts this runner again, same version. Its sessions
-// end first (with --force; else there are none): crew say resumes each.
+// end first (with --force; else there are none): the hub resumes them after (comeback.velt).
 async function restartRunner(o: RunnerOptions, procs: Procs): Promise<void> {
   if (!supervised("runner")) {
     await runnerSays(o, "can't restart: this runner doesn't run under crew supervise; install crew here again once (install.ps1 -RunRunner / install.sh --run-runner)");
@@ -107,7 +107,7 @@ async function restartRunner(o: RunnerOptions, procs: Procs): Promise<void> {
       // gone already
     }
   }
-  await runnerSays(o, `restarting${kids.length > 0 ? `; ${kids.length} session(s) stopped (crew say resumes them)` : ""}`);
+  await runnerSays(o, `restarting${kids.length > 0 ? `; ${kids.length} session(s) stopped (crew resumes them)` : ""}`);
   exit(RESTART_CODE as i32);
 }
 

@@ -42,7 +42,7 @@ export function RunnerUpdate(r: Runner) {
                     <button class="btn sm" disabled={!!upd.busy} onClick={() => updateRunners(r.name)} title="Once it runs no sessions">
                         Update to {h?.dist}
                     </button>
-                    <button class="btn sm" disabled={!!upd.busy} onClick={() => updateRunners(r.name, true)} title="Stops its sessions (crew say resumes them)">
+                    <button class="btn sm" disabled={!!upd.busy} onClick={() => updateRunners(r.name, true)} title="Stops its sessions; crew resumes them after">
                         Now
                     </button>
                 </span>
