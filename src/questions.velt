@@ -4,8 +4,8 @@
 // the asker said so, decided after a while with its recommendation. The answer reaches the asker as
 // an ANSWER line on its watch, which wakes a session that is waiting.
 
-import { Store, Question, QuestionOption, CrewError, OPERATOR, Relay } from "./store";
-import { coordinatorOf, ended } from "./fleet";
+import { Store, Question, QuestionOption, CrewError, OPERATOR, Relay, Session } from "./store";
+import { coordinatorOf, ended, say as sayTo } from "./fleet";
 
 // How long the first decider (a coordinator) has before a question goes to a person by itself.
 const LEAD_MS: i64 = 1800000;
@@ -69,7 +69,7 @@ export function firstDecider(st: Store, who: string, toPerson: bool): string {
   return "";
 }
 
-export function ask(st: Store, who: string, question: string, options: QuestionOption[], recommended: i64, decideAfterMs: i64, now: i64, toPerson: bool = false): Question {
+export function ask(st: Store, who: string, question: string, options: QuestionOption[], recommended: i64, decideAfterMs: i64, now: i64, toPerson: bool = false, forWhom: string[] = []): Question {
   if (question.trim() === "") {
     throw new CrewError(400, "what is the question?");
   }
@@ -82,6 +82,11 @@ export function ask(st: Store, who: string, question: string, options: QuestionO
   if (decideAfterMs > 0 && recommended === 0) {
     throw new CrewError(400, "deciding by itself needs a recommendation (--recommend n) to decide with");
   }
+  // Approving for a session is a person's to do: neither a coordinator nor time does it.
+  if (forWhom.length > 0 && decideAfterMs > 0) {
+    throw new CrewError(400, "--for asks for a person's own word, so it can't decide itself (leave --decide-after out)");
+  }
+  const whom = forWhom.map((x) => runningSession(st, x, st.projectOf(who)).agent.clone());
   const n = st.s.nextQuestion ?? 1;
   st.s.nextQuestion = n + 1;
   const q: Question = {
@@ -93,12 +98,15 @@ export function ask(st: Store, who: string, question: string, options: QuestionO
   if (of !== "") {
     q.project = of;
   }
+  if (whom.length > 0) {
+    q.forWhom = whom;
+  }
   const all = st.s.questions ?? [];
   all.push(q);
   // Keep the open ones and the last 50 answered.
   const answered = all.filter((x) => x.status !== "open");
   st.s.questions = answered.length > 50 ? all.filter((x) => x.status === "open" || answered.indexOf(x) >= answered.length - 50) : all;
-  const lead = firstDecider(st, who, toPerson);
+  const lead = firstDecider(st, who, toPerson || whom.length > 0);
   q.to = lead;
   if (lead !== "") {
     q.escalateAt = now + LEAD_MS;
@@ -129,8 +137,20 @@ export function getQuestion(st: Store, id: i64): Question {
   return q;
 }
 
-// An answer: an option's number (1-based), or free text (choice 0).
-export function answer(st: Store, who: string, id: i64, choice: i64, text: string, now: i64): Question {
+// A session that runs, by its id or its name, in this project.
+function runningSession(st: Store, name: string, project: string): Session {
+  const s = st.sessions.find((x) => (x.id === name || x.agent === name) && (x.project ?? "") === project);
+  if (s == null || ended(s)) {
+    throw new CrewError(404, `no session ${name} runs in ${st.projectName(project)}`);
+  }
+  return s;
+}
+
+// An answer: an option's number (1-based), or free text (choice 0). `tell`: sessions a person's
+// answer goes to as well, word for word and from the hub (null = the ones it was asked for). An
+// agent that passes on "the operator said yes" is only an agent saying so, and a session's own
+// safety check rightly refuses it; this is the operator's answer itself.
+export function answer(st: Store, who: string, id: i64, choice: i64, text: string, now: i64, tell: string[] | null = null): Question {
   const q = getQuestion(st, id);
   if (q.status !== "open") {
     throw new CrewError(409, `q${id} is already ${q.status}: ${q.answer}`);
@@ -156,12 +176,33 @@ export function answer(st: Store, who: string, id: i64, choice: i64, text: strin
   if (said === "") {
     throw new CrewError(400, "which option, or what answer?");
   }
+  if (tell != null && tell.length > 0 && who !== OPERATOR) {
+    throw new CrewError(403, "only the operator's answer goes to other sessions as the operator's");
+  }
+  const special = relay != null || share != null || q.tidy != null;
+  const told: string[] = [];
+  const missed: string[] = [];
+  // On one line, so that no question can look as if it held the answer.
+  const asked = q.question.split("\r").join(" ").split("\n").join(" ");
+  if (who === OPERATOR && !special) {
+    for (const name of tell ?? q.forWhom ?? []) {
+      const s = st.sessions.find((x) => (x.id === name || x.agent === name) && (x.project ?? "") === (q.project ?? ""));
+      if (s == null || ended(s)) {
+        missed.push(name.clone());
+      } else if (s.agent !== q.from) {
+        // A turn of its own, also when it is busy: what comes over its watch isn't a person's word.
+        sayTo(st, OPERATOR, s.id, `[crew] The operator answered this on the dashboard, for you too.\nq${id}, asked by ${q.from}: ${asked}\nThe operator's answer: ${said}`, now);
+        told.push(s.agent.clone());
+      }
+    }
+  }
   q.status = "answered";
   q.choice = choice;
   q.answer = said;
   q.answeredBy = who;
   q.answeredAt = now;
-  st.emit(now, "answer", who, q.from, 0, `q${id} (${q.question}): ${said}`);
+  const also = `${told.length > 0 ? ` (the hub gave this answer to ${told.join(", ")} itself: no need to pass it on)` : ""}${missed.length > 0 ? ` (not to ${missed.join(", ")}: it doesn't run)` : ""}`;
+  st.emit(now, "answer", who, q.from, 0, `q${id} (${q.question}): ${said}${also}`);
   if (relay != null && choice === 1) {
     st.deliver(relay, now);
   }

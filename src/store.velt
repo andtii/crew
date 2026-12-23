@@ -291,6 +291,7 @@ export type Question = {
   relay?: Relay; // "may this message go to the other project?": yes sends it
   share?: ShareAsk; // "may it start one session more there?": yes allows one
   tidy?: i64[]; // "remove these worktrees?": yes removes them (cleanup.velt)
+  forWhom?: string[]; // sessions (names) that need a person's own word: the answer goes to them too
 };
 
 // A memory: a document the hub keeps for sessions to know across sessions, editable by them and

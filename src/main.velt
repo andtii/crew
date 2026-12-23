@@ -230,12 +230,14 @@ Secrets (keys and passwords the operator gives you to use, which you never see):
   crew secret list                         the names in your project (all of it: crew secret help)
 
 Decisions (a session asks, a person answers, maybe much later):
-  crew ask "<question>" "<option>: <why>" ... [--recommend n] [--decide-after 8h] [--wait] [--person]
+  crew ask "<question>" "<option>: <why>" ... [--recommend n] [--decide-after 8h] [--wait] [--person] [--for <session>]
                                   goes first to the session that started you (your coordinator),
                                   which answers or passes it on; a coordinator's (or --person)
                                   goes to a person: held on the dashboard's picker until answered.
                                   --decide-after: the recommendation stands if nobody answers.
                                   The answer comes to your watch as ANSWER q<n>
+                                  --for s12,s14: sessions that need the operator's own yes (their
+                                  safety check refuses yours): the hub gives them the answer itself
   crew escalate <id> ["note"]     pass a question you got on to a person (after 30m it goes anyway)
 
 Loose ends (what you still have to follow up; the hub reminds you with REMIND lines):
@@ -390,6 +392,7 @@ function parser(): ArgParser {
     .flag("coordinator", {})
     .flag("cloud", {})
     .option("recommend", {})
+    .option("for", {})
     .option("decide-after", {})
     .flag("wait", {})
     .flag("person", {})
@@ -1475,7 +1478,7 @@ async function run(argv: string[]): Promise<void> {
       }
       const q = JSON.parse<Question>(await call({
         op: "ask", as: whoAmI(asFlag), text: a.positionals[1], options,
-        recommend: (parseInt(a.get("recommend") ?? "0", 10) || 0) as i64, decideAfter: ms, person: a.flag("person"),
+        recommend: (parseInt(a.get("recommend") ?? "0", 10) || 0) as i64, decideAfter: ms, person: a.flag("person"), ids: tagList(a.get("for")),
       }));
       const lead = q.to ?? "";
       console.log(`q${q.id} asked ${lead !== "" ? `${lead} (it decides first, or passes it to a person)` : "a person: held on the dashboard until someone answers"}${q.decideAt > 0 ? `; decided with your recommendation at ${stamp(q.decideAt)} if nobody does` : ""}. The answer comes to your watch as ANSWER q${q.id}; carry on meanwhile.`);
