@@ -4,7 +4,7 @@
 import { computed } from 'sigx';
 import { type SecretAsk, ended, OPERATOR, type Agent, type Alert, type CloudStart, type CrewEvent, type Memory, type PrRow, type Question, type Runner, type Session } from './api';
 import { st, now, projectOf, openProjects, prsOf, coordinatorOf, unackedAlerts, repoOf, repoLabel, liveRunners } from './store';
-import { about, liveness, usagePct } from './util';
+import { about, ago, liveness, usagePct } from './util';
 
 /** ok = green, warn = amber, bad = red, info = blue, off = grey. */
 export type Tone = 'ok' | 'warn' | 'bad' | 'info' | 'off';
@@ -116,9 +116,13 @@ export function syncFor(project: string): { at: number; note: string; on: boolea
     // The same trouble everywhere (gh logged out) is said once.
     const bad = xs.filter((x) => x.note);
     const same = bad.length > 1 && bad.every((x) => x.note === bad[0].note);
-    const note = same ? bad[0].note : bad.map((x) => { const l = repoLabel(x.repo, project); return l ? `${l}: ${x.note}` : x.note; }).join('; ');
-    // All of them were read since: the one that waited longest.
-    return { at: Math.min(...xs.map((x) => x.at)), note, on: true };
+    // One that can't be read says since when; it doesn't make the others look old.
+    const read = (x: { note: string }) => !x.note || x.note.startsWith('partial');
+    const good = xs.filter(read);
+    const old = (x: { note: string; at: number }) => (good.length > 0 && !read(x) && !x.note.startsWith('not on GitHub') && x.at > 0 ? `, last read ${ago(x.at, now.value)} ago` : '');
+    const note = same ? bad[0].note : bad.map((x) => { const l = repoLabel(x.repo, project); return `${l ? `${l}: ` : ''}${x.note}${old(x)}`; }).join('; ');
+    // All of the others were read since: the one that waited longest.
+    return { at: Math.min(...(good.length > 0 ? good : xs).map((x) => x.at)), note, on: true };
 }
 
 export function prNote(project: string): { due: number; open: number; note: string } {

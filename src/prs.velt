@@ -126,6 +126,36 @@ export function saveSync(st: Store, x: PrSync): void {
   st.s.prSyncs = all;
 }
 
+/** A repository GitHub doesn't know: deleted, or the hub's gh can't see it. */
+export const NOT_THERE = "not on GitHub, or the hub's gh can't see it: its pull requests aren't listed (if it is gone, take it out of the project)";
+
+/** What a failed read says about its repository. */
+export function readNote(error: string): string {
+  return error.includes("Could not resolve to a Repository") ? NOT_THERE : error;
+}
+
+// A read that came through, all of it or the first pages.
+function wasRead(note: string): bool {
+  return note === "" || note.startsWith("partial");
+}
+
+/** When several repositories were read (the one that waited longest), and what is wrong with any.
+ *  One that can't be read says so and since when; it doesn't make the others look old. */
+export function syncSummary(st: Store, leds: string[], now: i64): { at: i64; note: string } {
+  const all = leds.map((x) => syncOf(st, x));
+  const good = all.filter((y) => wasRead(y.note));
+  const at = (good.length > 0 ? good : all).map((y) => y.at).reduce((a, b) => (a < 0 || b < a ? b : a), -1 as i64);
+  const bad = all.filter((y) => y.note !== "");
+  // The same trouble everywhere (gh logged out) is said once.
+  const same = bad.length > 1 && bad.every((y) => y.note === bad[0].note);
+  const notes = (same ? bad.slice(0, 1) : bad).map((y) => {
+    const label = same ? "" : ledgerLabel(st, y.repo);
+    const old = !same && good.length > 0 && !wasRead(y.note) && y.note !== NOT_THERE && y.at > 0 ? `, last read ${ago(y.at, now)} ago` : "";
+    return `${label !== "" ? `${label}: ` : ""}${y.note}${old}`;
+  });
+  return { at: at < 0 ? 0 : at, note: notes.join("; ") };
+}
+
 // Asks for a read now.
 export function wantSync(st: Store, repo: string): void {
   const x = syncOf(st, repo);
@@ -241,7 +271,10 @@ export function rowOf(p: PrState): PrRow {
 // The ledger as rows; `dueOnly`: what needs action, oldest first; else by number, newest first.
 // `repo`: only that repository's ("" = the hub's own; null = all).
 export function prRows(st: Store, dueOnly: bool, repo: string | null = null): PrRow[] {
-  const rows = (st.s.prs ?? []).filter((p) => repo == null || (p.repo ?? "") === repo).map((p) => {
+  // Kept but not shown while GitHub doesn't know the repository: with access back, their marks and
+  // verdicts are there again.
+  const hidden = followed(st).filter((x) => syncOf(st, x).note === NOT_THERE);
+  const rows = (st.s.prs ?? []).filter((p) => (repo == null || (p.repo ?? "") === repo) && !hidden.includes(p.repo ?? "")).map((p) => {
     const r = rowOf(p);
     if (r.repo === "") {
       r.repo = st.hubRepo;
