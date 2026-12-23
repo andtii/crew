@@ -406,7 +406,7 @@ sees in the repositories, folders and memories, and `--yes` makes them. The dash
   ```
 
   `--repo` is the main one. Each of the others is followed `on` (the coordinator is reminded),
-  `quiet` (listed only, and read from GitHub less often) or `off`. Numbers repeat between
+  `quiet` (listed only) or `off`. Numbers repeat between
   repositories, so another one's are written with its name: `router#12` in statuses, tasks,
   messages, reminders and `crew pr mark router#12 "..."`; `#12` alone is the main one's. A
   repository belongs to one project only.

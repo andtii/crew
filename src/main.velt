@@ -522,7 +522,7 @@ function showTask(t: Task): void {
 }
 
 type RepoLabel = { repo: string; label: string };
-type PrList = { prs: PrRow[]; syncedAt: i64; note: string; repo: string; labels?: RepoLabel[] };
+type PrList = { prs: PrRow[]; waiting?: i64; syncedAt: i64; note: string; repo: string; labels?: RepoLabel[] };
 type TodoAck = { open: bool };
 type Removed = { removed: string[] };
 
@@ -1694,14 +1694,26 @@ async function run(argv: string[]): Promise<void> {
       const only = a.get("repo") ?? "";
       if (a.flag("sync")) {
         await call({ op: "prs-sync", as: asFlag ?? "", viewer: viewer(asFlag), project: a.get("in") ?? "", repo: only });
-        console.log("asked the hub to read the open PRs from GitHub (a few seconds)...");
+        console.log("asked the hub to read the open PRs from GitHub (a few seconds for each repository)...");
         const before = Date.now() as i64;
-        for (let i = 0; i < 30; i++) {
+        let left: i64 = 0;
+        // As long as it gets on: a project can have many repositories.
+        for (let quiet = 0; quiet < 90; quiet++) {
           await delay(1000);
           const r = JSON.parse<PrList>(await call({ op: "prs", as: asFlag ?? "", viewer: viewer(asFlag), project: a.get("in") ?? "", repo: only }));
-          if (r.syncedAt >= before || (r.note !== "" && i > 3)) {
+          const w = r.waiting;
+          // (A hub older than this doesn't say how many are left.)
+          if (w == null ? r.syncedAt >= before || quiet > 30 : w === 0) {
+            left = 0;
             break;
           }
+          if (w != null && w !== left) {
+            left = w;
+            quiet = 0;
+          }
+        }
+        if (left > 0) {
+          console.log(`${left} still to read: look again in a minute`);
         }
       }
       const r = JSON.parse<PrList>(await call({ op: "prs", as: asFlag ?? "", due: a.flag("due"), viewer: viewer(asFlag), project: a.get("in") ?? "", repo: only }));
