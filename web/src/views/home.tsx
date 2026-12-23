@@ -169,7 +169,7 @@ function Tell(q: Question) {
     if (to.length === 0) return null;
     return (
         <fieldset class="tell">
-            <legend class="sm muted">Your answer goes to {short(q.from)}. Say it yourself to:</legend>
+            <legend class="sm muted">Your answer goes to {short(q.from)}. Give it straight to these too:</legend>
             {to.map((s) => (
                 <label key={s.id} class="tell-row">
                     <input type="checkbox" checked={tellOn(q, s.agent)} onChange={(e: Event) => setTell(q, s.agent, (e.target as HTMLInputElement).checked)} />
