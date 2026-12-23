@@ -1,7 +1,7 @@
 // A project at a glance: its coordinator, what is going on, who is there, what they say. A hub
 // without projects shows the same about all of it, on Home.
 
-import { st, ui, now, go, act, refresh, co, openCoordinatorForm, startCoordinator, restartCoordinator, liveRunners, modelChoices, coordinatorOf, projectOf, said, prsOf, form, pmsg, sendToProject } from '../store';
+import { st, ui, now, go, act, refresh, co, openCoordinatorForm, startCoordinator, restartCoordinator, lastCoordinator, resumeCoordinator, liveRunners, modelChoices, coordinatorOf, projectOf, said, prsOf, form, pmsg, sendToProject } from '../store';
 import { tileOf, leadOf, peopleOf, cloudsOf, prNote, startMemories, memoryName, chars, short, audience } from '../derive';
 import { ago } from '../util';
 import { Icon, Card, Chip, Header, To } from '../ui';
@@ -16,6 +16,7 @@ function Lead(project: string) {
     const setup = project ? row?.setup ?? null : st.coordinatorSetup;
     const todos = project ? st.projects.find((p) => p.row.id === project)?.todos ?? [] : st.coordinatorTodos;
     const closed = !!row?.archived;
+    const last = c ? null : lastCoordinator(project);
     const right = c ? (
         <>
             <button class="btn" onClick={() => go('sessions', c.id)}>Open</button>
@@ -29,8 +30,13 @@ function Lead(project: string) {
                 {setup && (
                     <button class="btn" onClick={openCoordinatorForm}>Change how it starts</button>
                 )}
-                <button class="btn primary" disabled={co.busy} onClick={setup ? restartCoordinator : openCoordinatorForm} title={setup ? `On ${setup.runner}${setup.dir ? `, in ${setup.dir}` : ''}: ${setup.prompt}` : ''}>
-                    {co.busy ? 'Starting…' : setup ? 'Start it again' : 'Start a coordinator'}
+                {last && (
+                    <button class="btn primary" disabled={co.busy} onClick={() => resumeCoordinator(last)} title={`${last.agent} carries on with its whole conversation`}>
+                        Resume {last.id}
+                    </button>
+                )}
+                <button class={`btn ${last ? '' : 'primary'}`} disabled={co.busy} onClick={setup ? restartCoordinator : openCoordinatorForm} title={setup ? `On ${setup.runner}${setup.dir ? `, in ${setup.dir}` : ''}: ${setup.prompt}` : ''}>
+                    {co.busy ? 'Starting…' : setup ? 'Start a new one' : 'Start a coordinator'}
                 </button>
             </>
         )
@@ -53,6 +59,8 @@ function Lead(project: string) {
                     <div class="muted">
                         {c || lead.status !== 'none'
                             ? `${lead.text ? `${lead.text.replace(/[.\s]+$/, '')}. ` : ''}${c && setup ? (setup.keep ? 'Comes back by itself after a crash or a reboot. ' : 'Doesn’t come back by itself after a crash or a reboot. ') : ''}${todos.length === 0 ? 'No loose ends.' : ''}`
+                            : last
+                            ? `None runs. ${last.agent} stopped ${ago(last.updated, now.value)} ago and can carry on with its whole conversation; a new one starts from the memories only.`
                             : setup
                             ? `None runs. The last one ran on ${setup.runner}${setup.dir ? `, in ${setup.dir}` : ''}, and started with “${setup.prompt.length > 120 ? `${setup.prompt.slice(0, 119)}…` : setup.prompt}”.`
                             : `${peopleOf(project).length === 1 ? 'One session works here alone. ' : ''}Start a coordinator when there is work for several${name ? `; it would only lead ${name}` : ''}.`}

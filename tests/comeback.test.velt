@@ -1,0 +1,91 @@
+import { emptyState, Store, Session, OPERATOR, ProfileInfo } from "../src/store";
+import { runnerJoin, spawnSession, takeCommands, report, stop, say, session, coordinatorOf, runnerSeen } from "../src/fleet";
+import { queueRunnerUpdates, queueRunnerRestarts, runnerUpdateReport } from "../src/hubupdate";
+import { bringBack } from "../src/comeback";
+
+const SEC: i64 = 1000;
+
+function info(name: string): ProfileInfo {
+  return { name, note: "", account: name, loggedIn: true, limitedUntil: 0, limit: "" };
+}
+
+function up(st: Store, live: string[], now: i64): void {
+  runnerJoin(st, "pc", "pc", "win32", ["C:/Dev"], true, live, now, [], [info("a")]);
+  st.runners[0].supervised = true;
+}
+
+function hub(): Store {
+  const st = new Store(emptyState());
+  up(st, [], 0);
+  st.hubSelf.dist = "v9";
+  return st;
+}
+
+function begun(st: Store, id: string, status: string, role: string = ""): Session {
+  const s = spawnSession(st, OPERATOR, "pc", null, "", "work", "", "", "", 1, "a", true, role, [], "", role !== "");
+  report(st, "pc", s.id, [], "working", id, -1.0, "", "C:/Dev", 1, "a");
+  if (status === "idle") {
+    report(st, "pc", s.id, [], "idle", "", -1.0, "", "", 2);
+  }
+  takeCommands(st, "pc");
+  return s;
+}
+
+export function test_an_update_brings_its_sessions_back() {
+  const st = hub();
+  const busy = begun(st, "c1", "working");
+  const waits = begun(st, "c2", "idle");
+  const lead = begun(st, "c3", "idle", "coordinator");
+  queueRunnerUpdates(st, "pc", true, OPERATOR, 10 * SEC);
+  takeCommands(st, "pc");
+  assertEq(bringBack(st, 11 * SEC), 0); // they still run
+  // One's end is heard, the others' runner is gone before it says so.
+  report(st, "pc", busy.id, [], "failed", "", -1.0, "exit code 1", "", 12 * SEC);
+  runnerUpdateReport(st, "pc", "restarting into v9 (crew 9), on trial; 3 session(s) stopped", 12 * SEC);
+  assertEq(bringBack(st, 13 * SEC), 0); // not up yet
+  up(st, [], 20 * SEC);
+  assertEq(bringBack(st, 50 * SEC), 0); // on trial
+  runnerUpdateReport(st, "pc", "updated to v9 (crew 9) from v8", 80 * SEC);
+  assertEq(bringBack(st, 81 * SEC), 3);
+  const cs = takeCommands(st, "pc");
+  assertEq(cs.map((c) => `${c.kind} ${c.resume}`).join(","), "start c3,start c1,start c2");
+  assertEq(coordinatorOf(st)?.id ?? "", lead.id);
+  assert(cs[1].text.includes("in the middle of your work") && cs[2].text.includes("wait on"));
+  assertEq(session(st, waits.id).status, "queued");
+  assertEq(bringBack(st, 82 * SEC), 0);
+}
+
+export function test_not_what_somebody_dealt_with() {
+  const st = hub();
+  const stopped = begun(st, "c1", "idle");
+  const resumed = begun(st, "c2", "idle");
+  const old = begun(st, "c3", "idle", "coordinator");
+  const other = begun(st, "c4", "idle");
+  queueRunnerRestarts(st, "pc", true, OPERATOR, 10 * SEC);
+  stop(st, OPERATOR, stopped.id, 10 * SEC);
+  up(st, [], 20 * SEC);
+  say(st, OPERATOR, resumed.id, "go", 21 * SEC);
+  // A person started a new coordinator meanwhile.
+  begun(st, "c5", "working", "coordinator");
+  assertEq(bringBack(st, 40 * SEC), 1);
+  assertEq(session(st, other.id).status, "queued");
+  assertEq(session(st, old.id).status, "lost");
+  assert(session(st, stopped.id).status !== "queued");
+}
+
+export function test_only_a_forced_one_and_not_for_ever() {
+  const st = hub();
+  begun(st, "c1", "idle");
+  queueRunnerUpdates(st, "pc", false, OPERATOR, 10 * SEC);
+  up(st, [], 20 * SEC);
+  assertEq(bringBack(st, 60 * SEC), 0);
+  const st2 = hub();
+  const s = begun(st2, "c1", "idle");
+  queueRunnerUpdates(st2, "pc", true, OPERATOR, 10 * SEC);
+  up(st2, [s.id], 20 * SEC); // the update failed: it runs on
+  assertEq(bringBack(st2, 60 * SEC), 0);
+  assertEq(bringBack(st2, 2000 * SEC), 0);
+  up(st2, [], 2010 * SEC);
+  runnerSeen(st2, "pc", 2040 * SEC);
+  assertEq(bringBack(st2, 2040 * SEC), 0);
+}

@@ -854,6 +854,23 @@ export async function restartCoordinator() {
     await startCoordinator();
 }
 
+// The coordinator that ran last, when its conversation can go on: it has ended, and its machine is up.
+export function lastCoordinator(project: string): Session | null {
+    const all = st.sessions.filter((s) => s.role === 'coordinator' && (s.project ?? '') === project);
+    const s = all.sort((a, b) => b.created - a.created)[0];
+    return s && ended(s) && s.claudeId && liveRunners.value.some((r) => r.name === s.runner) ? s : null;
+}
+
+export async function resumeCoordinator(s: Session) {
+    if (co.busy) return;
+    co.busy = true;
+    if (await act('say', { session: s.id, text: 'Carry on as the coordinator: see what is in flight (crew sessions, crew tasks), and resume the sessions of yours that stopped with you.' })) {
+        await refresh();
+        go('sessions', s.id);
+    }
+    co.busy = false;
+}
+
 // ---------- decisions ----------
 
 // For you: open and not with a coordinator. With a coordinator: shown, but not yours yet.
@@ -1360,7 +1377,7 @@ export async function rollbackHub() {
 export async function updateRunners(on: string, force = false) {
     const to = st.hub?.dist ?? '';
     const who = on === 'all' ? 'every live runner not on it yet' : on;
-    const how = force ? 'now: sessions running there stop (crew say resumes them)' : 'once it runs no sessions';
+    const how = force ? 'now: sessions running there stop, and crew resumes them after' : 'once it runs no sessions';
     if (!confirm(`Update ${who} to ${to}, ${how}?\n\nEach goes back to its version by itself if ${to} fails there.`)) return;
     upd.busy = `runner:${on}`;
     try {

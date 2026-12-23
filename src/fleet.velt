@@ -364,6 +364,7 @@ export function runnerJoin(st: Store, name: string, host: string, os: string, ro
   r.profiles = names;
   r.profileInfo = merged;
   r.lastSeen = now;
+  r.joinedAt = now;
   const lost: Session[] = [];
   const moved: string[] = [];
   for (const s of st.sessions) {
@@ -1332,6 +1333,7 @@ export function say(st: Store, who: string, id: string, text: string, now: i64, 
     }
     const why = s.exit;
     s.relievedAt = 0;
+    s.comeBack = undefined;
     if (s.model === "" && crewModel(st, "", s.project ?? "", engineOfSession(s)) !== "") {
       s.model = crewModel(st, "", s.project ?? "", engineOfSession(s));
       addLine(s, now, "system", `resumes on ${modelLabel(s.model)}, the crew's default`);
@@ -1382,6 +1384,7 @@ export function stop(st: Store, who: string, id: string, now: i64): Session {
   s.moving = undefined;
   s.wantProfile = undefined;
   s.hitLimit = undefined;
+  s.comeBack = undefined;
   if (ended(s)) {
     return s;
   }
@@ -1407,6 +1410,7 @@ export function kill(st: Store, who: string, id: string, now: i64): Session {
   s.moving = undefined;
   s.wantProfile = undefined;
   s.hitLimit = undefined;
+  s.comeBack = undefined;
   if (ended(s)) {
     return s;
   }
