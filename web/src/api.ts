@@ -45,6 +45,12 @@ export type Follow = 'on' | 'quiet' | 'off';
 /** Where a repository is on a machine: said by a person, or as its runner found it (dir '' = not there). */
 export type RepoPlace = { repo: string; runner: string; dir: string };
 export type RepoAt = RepoPlace & { note: string; others: string[] };
+/** A worktree crew made for a session. */
+export type TreeRow = { id: number; session: string; project: string; repo: string; runner: string; dir: string; branch: string; pr: number; state: string; ready: boolean };
+
+/** A repository of a GitHub organisation or user; project: the one it is in already. */
+export type OwnerRepo = { repo: string; description: string; fork: boolean; archived: boolean; private: boolean; project: string };
+
 /** Where crew puts new clones and worktrees ('' = the usual); relative, with /, the same on every machine. */
 export type Layout = { folder: string; main: string; tree: string; branch: string };
 export type ProjectRepo = { repo: string; follow: Follow };
@@ -387,6 +393,7 @@ export type Snapshot = {
     prsSyncedAt?: number;
     prsSyncNote?: string;
     prSyncs?: PrSync[];
+    trees?: TreeRow[]; // the worktrees crew made
     repoAt?: RepoAt[]; // where the machines have the projects' repositories
     hub?: HubInfo;
 };

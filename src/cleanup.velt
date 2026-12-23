@@ -1,0 +1,357 @@
+// The worktrees crew made for sessions (worktrees.velt), after their work is merged. The hub keeps
+// a list of them, longer than it keeps the sessions. Once no session uses one, its machine looks
+// whether everything in it is committed, and the hub asks GitHub whether its last commit is the one
+// a pull request was merged with. Then a person is asked, once per project for all that are ready,
+// and only a yes removes them. The machine looks again right before it removes one: whatever
+// changed since keeps it. The remote branch is never touched.
+
+import { exec } from "velt/process/child";
+import { timeout } from "velt/task";
+import { Store, TreeRec, TreeJob, TreeSeen, Project, Question, CrewError, OPERATOR, repoKey } from "./store";
+import { ended } from "./fleet";
+import { joinPath, within } from "./checkouts";
+import { ask } from "./questions";
+import { repoLabel } from "./repos";
+
+const LOOK_AGAIN: i64 = 6 * 3600000;
+// A session that ended may be resumed: so long its folder is left alone.
+const REST_MERGED: i64 = 3600000;
+const REST_EMPTY: i64 = 86400000;
+const RUNNER_LIVE_MS: i64 = 90000;
+const REMOVE_MS: i64 = 1800000;
+
+function own(x: string): string {
+  return x.split("").join("");
+}
+
+function trees(st: Store): TreeRec[] {
+  return st.s.trees ?? [];
+}
+
+function inUse(st: Store, t: TreeRec): bool {
+  const dir = joinPath("/", t.dir);
+  return st.sessions.some((s) => s.runner === t.runner && !ended(s) && s.dir !== "" && within(joinPath("/", s.dir), [dir]));
+}
+
+/// Puts new worktrees on the list, and drops those of projects that are gone.
+export function noteTrees(st: Store, now: i64): bool {
+  let changed = false;
+  const list = trees(st);
+  for (const s of st.sessions) {
+    const t = s.tree;
+    if (t == null || t.branch === "" || t.dir === "" || list.some((x) => x.runner === s.runner && x.dir === t.dir)) {
+      continue;
+    }
+    // Removed already, and its session is still remembered.
+    if ((st.s.treesGone ?? []).includes(`${s.runner} ${t.dir}`)) {
+      continue;
+    }
+    const n = st.s.nextTree ?? 1;
+    st.s.nextTree = n + 1;
+    list.push({
+      id: n, session: own(s.id), project: own(s.project ?? ""), repo: own(repoKey(s.repo ?? "")), runner: own(s.runner), dir: own(t.dir), main: own(t.main),
+      branch: own(t.branch), usedAt: now, checkedAt: 0, head: "", own: -1, why: "", ignored: [], pr: 0, looked: "", state: "", at: 0, note: "",
+    });
+    changed = true;
+  }
+  const kept = list.filter((x) => x.project === "" || st.project(x.project) != null);
+  changed = changed || kept.length !== list.length;
+  if (changed) {
+    st.s.trees = kept;
+  }
+  return changed;
+}
+
+function jobOf(t: TreeRec): TreeJob {
+  return { id: t.id, repo: own(t.repo), dir: own(t.dir), main: own(t.main), head: own(t.head), merged: t.pr > 0 };
+}
+
+function command(st: Store, kind: string, t: TreeRec, by: string): void {
+  const n = st.s.nextCommand ?? 1;
+  st.s.nextCommand = n + 1;
+  st.commands.push({ n, runner: own(t.runner), session: "", kind: own(kind), text: "", dir: "", mode: "", model: "", resume: "", agent: "", by: own(by), job: jobOf(t) });
+}
+
+function canTidy(st: Store, name: string, now: i64): bool {
+  const r = st.runners.find((x) => x.name === name);
+  return r != null && now - r.lastSeen < RUNNER_LIVE_MS && (r.tidies ?? false);
+}
+
+/// Every minute: which are in use, and which their machines should look at.
+export function lookAtTrees(st: Store, now: i64): bool {
+  let changed = noteTrees(st, now);
+  for (const t of trees(st)) {
+    if (inUse(st, t)) {
+      // Once in ten minutes is enough to write down.
+      if (now - t.usedAt > 600000 || t.checkedAt > 0) {
+        t.usedAt = now;
+        t.checkedAt = 0;
+        t.pr = 0;
+        t.looked = "";
+        if (t.state !== "asked") {
+          t.state = "";
+        }
+        changed = true;
+      }
+      continue;
+    }
+    if (t.state === "removing" && now - t.at > REMOVE_MS) {
+      t.state = "";
+      t.note = "its machine didn't say how the removal went";
+      changed = true;
+    }
+    if (t.state === "" && now - t.usedAt >= REST_MERGED && (t.checkedAt === 0 || now - t.checkedAt >= LOOK_AGAIN) && canTidy(st, t.runner, now)) {
+      t.checkedAt = now;
+      command(st, "tree-check", t, "crew");
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function drop(st: Store, id: i64): void {
+  const t = trees(st).find((x) => x.id === id);
+  if (t != null) {
+    const gone = [...(st.s.treesGone ?? []), `${t.runner} ${t.dir}`];
+    st.s.treesGone = gone.slice(gone.length > 200 ? gone.length - 200 : 0);
+  }
+  st.s.trees = trees(st).filter((x) => x.id !== id);
+}
+
+/// What a machine found in one.
+export function treeSeen(st: Store, runner: string, id: i64, x: TreeSeen): void {
+  const t = trees(st).find((y) => y.id === id && y.runner === runner);
+  if (t == null || t.state === "removing") {
+    return;
+  }
+  if (x.gone) {
+    drop(st, id);
+    return;
+  }
+  if (t.head !== x.head) {
+    t.pr = 0;
+  }
+  t.head = own(x.head);
+  t.own = x.own;
+  t.why = own(x.why);
+  t.ignored = x.ignored.map((i) => own(i));
+  t.looked = x.why === "" ? "wanted" : "";
+}
+
+/// The commits to ask GitHub about, as "<id> <owner/name> <commit>".
+export function headsToFind(st: Store): string[] {
+  return trees(st).filter((t) => t.looked === "wanted" && t.head !== "" && t.repo !== "").slice(0, 20).map((t) => `${t.id} ${t.repo} ${t.head}`);
+}
+
+/// The merged pull request whose last commit is `head` (0 = none, -1 = GitHub couldn't be asked).
+export function headFound(st: Store, id: i64, head: string, pr: i64): void {
+  const t = trees(st).find((x) => x.id === id && x.head === head);
+  if (t != null && t.looked === "wanted") {
+    t.looked = pr < 0 ? "failed" : "done";
+    if (pr > 0) {
+      t.pr = pr;
+    }
+  }
+}
+
+export async function findMerged(repo: string, head: string): Promise<i64> {
+  try {
+    // A commit nobody pushed is a 422: no pull request has it.
+    const r = await timeout(exec("gh", ["api", `repos/${repo}/commits/${head}/pulls`, "--jq", `[.[] | select(.merged_at != null and .head.sha == "${head}") | .number][0] // 0`]), 30000);
+    if (r.ok) {
+      const n = parseInt(r.stdout.trim(), 10);
+      return isNaN(n) ? -1 : (n as i64);
+    }
+    return r.stderr.includes("HTTP 422") || r.stderr.includes("HTTP 404") ? 0 : -1;
+  } catch (e) {
+    return -1;
+  }
+}
+
+/// A pull request was merged: that repository's are looked at again soon.
+export function mergedIn(st: Store, repo: string): void {
+  const k = repoKey(repo);
+  for (const t of trees(st)) {
+    if (k !== "" && t.repo === k && t.state === "") {
+      t.checkedAt = 0;
+    }
+  }
+}
+
+function ready(t: TreeRec, now: i64): bool {
+  if (t.why !== "" || t.head === "" || t.looked !== "done") {
+    return false;
+  }
+  return t.pr > 0 ? now - t.usedAt >= REST_MERGED : t.own === 0 && now - t.usedAt >= REST_EMPTY;
+}
+
+function lineOf(p: Project, t: TreeRec): string {
+  const label = repoLabel(p, t.repo);
+  const what = t.pr > 0 ? `${label}#${t.pr} merged` : "nothing committed in it";
+  const lost = t.ignored.length > 0 ? `; also deletes ${t.ignored.slice(0, 5).join(", ")}${t.ignored.length > 5 ? ` and ${t.ignored.length - 5} more` : ""}, which git ignores` : "";
+  return `- ${t.dir} on ${t.runner} (${what}${lost})`;
+}
+
+/// Asks a person about the ones that are ready, one question per project at a time.
+export function askTidy(st: Store, now: i64): bool {
+  let changed = false;
+  for (const p of st.projects()) {
+    if ((p.archived ?? 0) > 0 || (st.s.questions ?? []).some((q) => q.status === "open" && q.tidy != null && (q.project ?? "") === p.id)) {
+      continue;
+    }
+    const list = trees(st).filter((t) => t.project === p.id && t.state === "" && ready(t, now) && !inUse(st, t)).slice(0, 20);
+    if (list.length === 0) {
+      continue;
+    }
+    const n = list.length;
+    const text = `Remove ${n === 1 ? "this worktree" : `these ${n} worktrees`} of ${p.name}? The work is merged or there is none, everything is committed, and no session uses ${n === 1 ? "it" : "them"}.\n${list.map((t) => lineOf(p, t)).join("\n")}`;
+    const q = ask(st, "crew", text, [
+      { label: "Remove", description: "The folder and its local branch; the branch on GitHub stays as it is" },
+      { label: "Keep", description: "They stay, and crew doesn't ask about them again" },
+    ], 1, 0, now, true);
+    q.project = own(p.id);
+    q.tidy = list.map((t) => t.id);
+    for (const t of list) {
+      t.state = "asked";
+      t.at = now;
+    }
+    changed = true;
+  }
+  return changed;
+}
+
+function startRemoving(st: Store, t: TreeRec, by: string, now: i64): string {
+  if (inUse(st, t)) {
+    t.state = "";
+    return "a session works in it again";
+  }
+  if (!canTidy(st, t.runner, now)) {
+    t.state = "";
+    t.note = `${t.runner} wasn't there to remove it`;
+    return own(t.note);
+  }
+  t.state = "removing";
+  t.at = now;
+  t.note = "";
+  command(st, "tree-remove", t, by);
+  return "";
+}
+
+/// After a person answered askTidy's question.
+export function tidyAnswered(st: Store, q: Question, now: i64): void {
+  for (const id of q.tidy ?? []) {
+    const t = trees(st).find((x) => x.id === id);
+    if (t == null || t.state !== "asked") {
+      continue;
+    }
+    if (q.choice === 1) {
+      startRemoving(st, t, q.answeredBy, now);
+    } else {
+      t.state = "kept";
+    }
+  }
+}
+
+/// A person removes one from the list, also one they kept.
+export function removeTree(st: Store, who: string, id: i64, now: i64): TreeRec {
+  if (!st.manages(who)) {
+    throw new CrewError(403, "a person removes worktrees: the operator, or a trusted session of their own");
+  }
+  const t = trees(st).find((x) => x.id === id);
+  if (t == null) {
+    throw new CrewError(404, `no worktree ${id} (crew repos worktrees lists them)`);
+  }
+  if (t.state === "removing") {
+    throw new CrewError(409, "it is being removed");
+  }
+  if (!ready(t, now)) {
+    throw new CrewError(409, `not yet: ${stateOf(st, t, now)}`);
+  }
+  const why = startRemoving(st, t, who, now);
+  if (why !== "") {
+    throw new CrewError(409, why);
+  }
+  return t;
+}
+
+/// How a removal went ("" = it is gone).
+export function treeRemoved(st: Store, runner: string, id: i64, error: string, now: i64): void {
+  const t = trees(st).find((x) => x.id === id && x.runner === runner);
+  if (t == null) {
+    return;
+  }
+  if (error === "") {
+    drop(st, id);
+    return;
+  }
+  // Not asked about again until it was looked at again.
+  t.state = "";
+  t.looked = "";
+  t.checkedAt = now;
+  t.note = own(error);
+  st.emit(now, "msg", "crew", OPERATOR, 0, `the worktree ${t.dir} on ${runner} stays: ${error}`, t.project);
+}
+
+/// Looks at all of a project's again now, also those a person kept.
+export function lookAgain(st: Store, project: string): i64 {
+  let n: i64 = 0;
+  for (const t of trees(st)) {
+    if (t.project === project && (t.state === "" || t.state === "kept")) {
+      t.state = "";
+      t.checkedAt = 0;
+      n++;
+    }
+  }
+  return n;
+}
+
+function stateOf(st: Store, t: TreeRec, now: i64): string {
+  if (inUse(st, t)) return "in use";
+  if (t.state === "removing") return "being removed";
+  if (t.state === "asked") return "waits for your answer";
+  if (t.state === "kept") return "kept, as you said";
+  if (t.note !== "") return own(t.note);
+  if (t.head === "" && t.why === "") return "not looked at yet";
+  if (t.why !== "") return own(t.why);
+  if (t.looked === "wanted" || t.looked === "failed") return "GitHub hasn't said yet whether it is merged";
+  if (t.pr === 0 && t.own > 0) return t.own === 1 ? "1 commit that isn't merged" : `${t.own} commits that aren't merged`;
+  return ready(t, now) ? "can go" : "its session ended a short while ago";
+}
+
+export type TreeRow = { id: i64; session: string; project: string; repo: string; runner: string; dir: string; branch: string; pr: i64; state: string; ready: bool };
+
+export function treeRows(st: Store, project: string, now: i64): TreeRow[] {
+  return trees(st).filter((t) => project === "" || t.project === project).map((t) => ({
+    id: t.id, session: own(t.session), project: own(t.project), repo: own(t.repo), runner: own(t.runner), dir: own(t.dir), branch: own(t.branch), pr: t.pr,
+    state: stateOf(st, t, now), ready: ready(t, now) && (t.state === "" || t.state === "kept") && !inUse(st, t),
+  }));
+}
+
+// ---- every repository of an account ----
+
+export type OwnerRepo = { repo: string; description: string; fork: bool; archived: bool; private: bool; project: string };
+type GhRepo = { nameWithOwner: string; description?: string | null; isFork?: bool; isArchived?: bool; isPrivate?: bool };
+
+export function checkOwner(x: string): string {
+  const o = x.trim();
+  if (o === "" || o.length > 39 || o.startsWith("-") || !o.toLowerCase().split("").every((c) => "abcdefghijklmnopqrstuvwxyz0123456789-_".includes(c))) {
+    throw new CrewError(400, `a GitHub organisation or user, like acme (got '${x}')`);
+  }
+  return own(o);
+}
+
+export async function reposOfOwner(owner: string): Promise<string> {
+  const r = await timeout(exec("gh", ["repo", "list", owner, "--limit", "500", "--json", "nameWithOwner,description,isFork,isArchived,isPrivate"]), 60000);
+  if (!r.ok) {
+    throw new Error(`gh repo list ${owner}: ${r.stderr.trim().split("\n")[0]}`);
+  }
+  return r.stdout;
+}
+
+/// gh's list, with the project each is in already.
+export function ownerRepos(st: Store, text: string): OwnerRepo[] {
+  return JSON.parse<GhRepo[]>(text).map((x) => ({
+    repo: own(x.nameWithOwner), description: own(x.description ?? ""), fork: x.isFork ?? false, archived: x.isArchived ?? false, private: x.isPrivate ?? false,
+    project: st.projectForRepo(x.nameWithOwner),
+  })).toSorted((a, b) => (a.repo.toLowerCase() < b.repo.toLowerCase() ? -1.0 : 1.0));
+}

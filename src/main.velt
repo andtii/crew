@@ -26,6 +26,7 @@ import { codexModel, codexEffortsText } from "./codex";
 import { trustCodexHooks } from "./codexsetup";
 import { Agent, Task, Event, seen } from "./store";
 import { prRef, RepoInfo } from "./repos";
+import { TreeRow, OwnerRepo } from "./cleanup";
 import { eventLine } from "./events";
 import { taskNumber } from "./links";
 import { secretCommand } from "./secretrun";
@@ -311,6 +312,14 @@ subscriptions are shared; a hub with none works as one):
   crew repos clone <r> --on <m>   clones one of them on a machine that hasn't it, in the project's folder
   crew repos [--look]             your project's repositories and the folder each machine has them in,
                                   found by their remotes' addresses; --look: look again now
+  crew repos worktrees [--look]   the worktrees crew made for sessions, and which can go. Once the work
+                                  in one is merged, everything is committed and no session uses it, crew
+                                  asks a person before it removes it. --look: look again now, also at
+                                  those you kept; --remove <n>: remove one that can go (a person)
+  crew repos add --owner <org>    every repository of a GitHub organisation or user into your project
+                                  (a person): without forks and archived ones, and those in a project
+                                  already. --list only shows them; --forks, --archived: those too;
+                                  --prs on|quiet|off: how to follow them (quiet)
   crew project move <session|agent|c<n>> <id>   with the sessions it started and their tasks
   crew project use <id>           this session, when it is in none yet
   crew project remove <id>        an empty one
@@ -398,6 +407,10 @@ function parser(): ArgParser {
     .option("drop-repos", {})
     .option("at", {})
     .flag("look", {})
+    .option("remove", {})
+    .flag("list", {})
+    .flag("forks", {})
+    .flag("archived", {})
     .flag("no-worktree", {})
     .option("folder", {})
     .option("clones", {})
@@ -1596,6 +1609,58 @@ async function run(argv: string[]): Promise<void> {
         }
         await call({ op: "repo-clone", as: whoAmI(asFlag), viewer: viewer(asFlag), repo: word, on, project: a.get("in") ?? "" });
         console.log(`asked ${on} to clone ${word}: a line on your watch says how it went (crew repos shows it too)`);
+        return;
+      }
+      if ((a.positionals[1] ?? "") === "worktrees") {
+        const of = a.get("in") ?? "";
+        const gone = a.get("remove") ?? "";
+        if (gone !== "") {
+          const n = parseInt(gone, 10);
+          if (isNaN(n)) {
+            throw new UsageError("crew repos worktrees --remove <its number>");
+          }
+          const r = JSON.parse<{ dir: string }>(await call({ op: "tree-remove", as: whoAmI(asFlag), id: n as i64 }));
+          console.log(`asked its machine to remove ${r.dir}, if nothing changed in it`);
+          return;
+        }
+        if (a.flag("look")) {
+          await call({ op: "trees-look", as: asFlag ?? "", viewer: viewer(asFlag), project: of });
+          console.log("the machines look again (a minute or two; one used in the last hour later): crew repos worktrees shows what they find");
+          return;
+        }
+        const rows = JSON.parse<TreeRow[]>(await call({ op: "trees", as: asFlag ?? "", viewer: viewer(asFlag), project: of }));
+        for (const t of rows) {
+          console.log(`${t.id}  ${t.dir} on ${t.runner}  ${t.session}  ${t.branch}${t.pr > 0 ? `  ${t.repo}#${t.pr} merged` : ""}  ${t.state}`);
+        }
+        if (rows.length === 0) console.log("crew has no worktrees in this project");
+        return;
+      }
+      if ((a.positionals[1] ?? "") === "add") {
+        const owner = a.get("owner") ?? a.positionals[2] ?? "";
+        if (owner === "") {
+          throw new UsageError("crew repos add --owner <organisation or user> [--list] [--forks] [--archived] [--prs on|quiet|off]");
+        }
+        const all = JSON.parse<OwnerRepo[]>(await call({ op: "owner-repos", as: whoAmI(asFlag), name: owner }));
+        const wanted = all.filter((x) => x.project === "" && (a.flag("forks") || !x.fork) && (a.flag("archived") || !x.archived));
+        for (const x of all) {
+          const no = x.project !== "" ? `in ${x.project} already` : x.fork && !a.flag("forks") ? "a fork" : x.archived && !a.flag("archived") ? "archived" : "";
+          console.log(`${no === "" ? "+" : " "} ${x.repo}${no !== "" ? `  (${no})` : ""}${x.private ? "  private" : ""}`);
+        }
+        if (a.flag("list") || wanted.length === 0) {
+          console.log(`${all.length} repositories, ${wanted.length} to add`);
+          return;
+        }
+        const follow = a.get("prs") ?? "quiet";
+        const patch: ProjectPatch = { addRepos: wanted.map((x) => ({ repo: `${x.repo}`, follow })) };
+        const me = whoAmI(asFlag);
+        const rows = JSON.parse<ProjectRow[]>(await call({ op: "projects", as: asFlag ?? "" }));
+        const into = a.get("in") ?? "";
+        const p = rows.find((x) => (into !== "" ? x.id === into : rows.length === 1));
+        if (p == null) {
+          throw new UsageError(`into which project? --in <id> (${rows.map((x) => x.id).join(", ")})`);
+        }
+        await call({ op: "project-set", as: me, project: p.id, patch });
+        console.log(`added ${wanted.length} to ${p.name}; the machines look for them now`);
         return;
       }
       if (a.flag("look")) {

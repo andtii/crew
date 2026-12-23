@@ -1,0 +1,253 @@
+import { execSync } from "velt/process/child";
+import { existsSync, mkdirSync, writeFileSync, removeSync, realpathSync } from "velt/fs";
+import { tmpdir, platform } from "velt/os";
+import { prepareWork, checkTree, removeWorktree } from "../src/worktrees";
+import { joinPath } from "../src/checkouts";
+import { emptyState, Store, Session, OPERATOR, RepoWork, TreeJob } from "../src/store";
+import { runnerJoin, spawnSession, takeCommands, report } from "../src/fleet";
+import { addProject } from "../src/projects";
+import { answer } from "../src/questions";
+import { lookAtTrees, treeSeen, headsToFind, headFound, askTidy, tidyAnswered, treeRows, treeRemoved, lookAgain, removeTree, mergedIn, checkOwner, ownerRepos } from "../src/cleanup";
+
+const MIN: i64 = 60000;
+const HOUR: i64 = 60 * MIN;
+
+function sh(dir: string, args: string[]): string {
+  const r = execSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com", ...args]);
+  assert(r.ok, `git ${args.join(" ")}: ${r.stderr}`);
+  return r.stdout.trim();
+}
+
+function refused(f: () => void throws Error): string {
+  try {
+    f();
+  } catch (e) {
+    return e.message;
+  }
+  return "";
+}
+
+// Real repositories: what is kept, and what goes.
+export async function test_only_what_is_safe_goes() {
+  const w = joinPath(joinPath("/", realpathSync(tmpdir())).replace("//?/", ""), `crew-tidy-${Date.now()}`);
+  try {
+    mkdirSync(`${w}/far/acme/router`, { recursive: true });
+    sh(`${w}/far/acme/router`, ["init", "-q", "-b", "trunk"]);
+    writeFileSync(`${w}/far/acme/router/a.txt`, "one");
+    writeFileSync(`${w}/far/acme/router/.gitignore`, ".env\nnode_modules\n");
+    sh(`${w}/far/acme/router`, ["add", "."]);
+    sh(`${w}/far/acme/router`, ["commit", "-qm", "one"]);
+    mkdirSync(`${w}/dev/router`, { recursive: true });
+    sh(w, ["clone", "-q", `${w}/far/acme/router`, `${w}/dev/router/main`]);
+    const work: RepoWork = { project: "shop", repo: "acme/router", main: `${w}/dev/router/main`, said: "", layout: { folder: "", main: "{repo}/main", tree: "{repo}/branches/{name}", branch: "crew/{name}" }, name: "s1", tree: true, under: [], like: [] };
+    const t = await prepareWork(work, [`${w}/dev`], w, platform());
+    const dir = joinPath("/", t.dir);
+    const job: TreeJob = { id: 1, repo: "acme/router", dir: t.dir, main: t.main, head: "", merged: false };
+    const roots = [`${w}/dev`];
+
+    // Nothing in it yet.
+    let x = await checkTree(job, roots);
+    assertEq(`${x.gone} ${x.own} ${x.why} ${x.ignored.length}`, "false 0  0");
+    // A new file: stays. What git ignores is named, what is made again isn't.
+    writeFileSync(`${dir}/new.txt`, "x");
+    writeFileSync(`${dir}/.env`, "x");
+    mkdirSync(`${dir}/node_modules`);
+    writeFileSync(`${dir}/node_modules/y`, "x");
+    assertEq((await checkTree(job, roots)).why, "1 file not committed");
+    sh(dir, ["add", "new.txt"]);
+    sh(dir, ["commit", "-qm", "new"]);
+    x = await checkTree(job, roots);
+    assertEq(`${x.own} ${x.why} ${x.ignored.join()}`, "1  .env");
+    job.head = `${x.head}`;
+    // Its commit isn't merged.
+    let why = "";
+    try { await removeWorktree(job, roots); } catch (e) { why = e.message; }
+    assert(why.includes("aren't merged"), why);
+    // Merged, but something was committed since the question.
+    job.merged = true;
+    writeFileSync(`${dir}/new.txt`, "y");
+    sh(dir, ["commit", "-qam", "more"]);
+    why = "";
+    try { await removeWorktree(job, roots); } catch (e) { why = e.message; }
+    assert(why.includes("new commits"), why);
+    job.head = sh(dir, ["rev-parse", "HEAD"]);
+    // Or changed without a commit.
+    writeFileSync(`${dir}/new.txt`, "z");
+    why = "";
+    try { await removeWorktree(job, roots); } catch (e) { why = e.message; }
+    assert(why.includes("not committed"), why);
+    sh(dir, ["checkout", "-q", "new.txt"]);
+    // Outside the runner's folders, and the clone itself: never.
+    assert((await checkTree(job, [`${w}/other`])).why !== "");
+    const clone: TreeJob = { id: 1, repo: "acme/router", dir: t.main, main: t.main, head: "", merged: true };
+    assert((await checkTree(clone, roots)).why.includes("isn't a worktree"));
+    const inside: TreeJob = { id: 1, repo: "acme/router", dir: `${dir}/node_modules`, main: t.main, head: "", merged: true };
+    assert((await checkTree(inside, roots)).why.includes("isn't a worktree"));
+    // Locked: git refuses.
+    sh(t.main, ["worktree", "lock", dir]);
+    why = "";
+    try { await removeWorktree(job, roots); } catch (e) { why = e.message; }
+    assert(why !== "" && existsSync(`${dir}/.env`), why);
+    sh(t.main, ["worktree", "unlock", dir]);
+    // Now it goes, with its branch; the clone and other branches stay.
+    sh(t.main, ["branch", "other", "crew/s1"]);
+    await removeWorktree(job, roots);
+    assert(!existsSync(dir));
+    assertEq(sh(t.main, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]).split("\n").map((l) => l.trim()).join(), "other,trunk");
+    assert(existsSync(`${joinPath("/", t.main)}/a.txt`));
+    assert((await checkTree(job, roots)).gone);
+  } finally {
+    removeSync(w, { recursive: true });
+  }
+}
+
+function shop(): Store {
+  const st = new Store(emptyState());
+  const r = runnerJoin(st, "mac", "mac", "darwin", ["/w"], true, [], 0, ["work"], []);
+  r.trees = true;
+  r.tidies = true;
+  addProject(st, OPERATOR, "shop", "Shop", "acme/core", [], "", 1, [{ repo: "router", follow: "on" }]);
+  return st;
+}
+
+function session(st: Store, id: string, dir: string): Session {
+  const s: Session = JSON.parse<Session>(`{"id":"${id}","agent":"mac-${id}","runner":"mac","os":"darwin","title":"t","dir":"${dir}","mode":"auto","model":"","status":"idle","claudeId":"x","by":"operator","created":0,"updated":0,"turns":0,"cost":0,"exit":"","nextLine":1,"lines":[],"project":"shop","repo":"acme/router","tree":{"dir":"${dir}","main":"/w/router/main","branch":"crew/${id}","base":"origin/main","cloned":false,"note":""}}`);
+  st.setSessions([...st.sessions, s]);
+  return s;
+}
+
+function kinds(st: Store): string {
+  return takeCommands(st, "mac").map((c) => `${c.kind}:${c.job?.id ?? 0}`).join(" ");
+}
+
+function up(st: Store, now: i64): void {
+  st.runners[0].lastSeen = now;
+}
+
+export function test_asks_first_and_once() {
+  const st = shop();
+  const s = session(st, "s1", "/w/router/branches/s1");
+  // In use: nobody looks.
+  let now: i64 = HOUR;
+  up(st, now);
+  lookAtTrees(st, now);
+  assertEq(kinds(st), "");
+  assertEq(treeRows(st, "shop", now)[0].state, "in use");
+  // Ended: after an hour.
+  s.status = "exited";
+  now += 30 * MIN;
+  up(st, now);
+  lookAtTrees(st, now);
+  assertEq(kinds(st), "");
+  now += 31 * MIN;
+  up(st, now);
+  lookAtTrees(st, now);
+  assertEq(kinds(st), "tree-check:1");
+  treeSeen(st, "mac", 1, { gone: false, head: "abc", own: 2, why: "", ignored: [".env"] });
+  assertEq(headsToFind(st).join(), "1 acme/router abc");
+  // Not merged: no question.
+  headFound(st, 1, "abc", 0);
+  assert(!askTidy(st, now));
+  assert(treeRows(st, "shop", now)[0].state.startsWith("2 commits"));
+  // A merge has it looked at again at once.
+  mergedIn(st, "Acme/Router");
+  lookAtTrees(st, now);
+  assertEq(kinds(st), "tree-check:1");
+  treeSeen(st, "mac", 1, { gone: false, head: "abc", own: 2, why: "", ignored: [".env"] });
+  headFound(st, 1, "abc", 14);
+  assert(askTidy(st, now));
+  assert(!askTidy(st, now));
+  const q = (st.s.questions ?? [])[0];
+  assert(q.question.includes("router#14") && q.question.includes(".env") && (q.to ?? "") === "" && q.project === "shop", q.question);
+  assertEq(kinds(st), "");
+  // Sessions don't answer it.
+  assert(refused(() => { answer(st, "mac-s1", q.id, 1, "", now); }) !== "");
+  const said164 = answer(st, OPERATOR, q.id, 1, "", now);
+  tidyAnswered(st, said164, now);
+  const c = takeCommands(st, "mac");
+  assertEq(`${c[0].kind} ${c[0].job?.head ?? ""} ${c[0].job?.merged ?? false}`, "tree-remove abc true");
+  treeRemoved(st, "mac", 1, "", now);
+  // Gone, also while its session is still remembered.
+  lookAtTrees(st, now + MIN);
+  assertEq(treeRows(st, "shop", now).length, 0);
+}
+
+export function test_kept_resumed_and_failed() {
+  const st = shop();
+  const a = session(st, "s1", "/w/router/branches/s1");
+  const b = session(st, "s2", "/w/router/branches/s2");
+  let now: i64 = HOUR;
+  up(st, now);
+  lookAtTrees(st, now);
+  a.status = "exited";
+  b.status = "exited";
+  now += 2 * HOUR;
+  up(st, now);
+  lookAtTrees(st, now);
+  assertEq(kinds(st), "tree-check:1 tree-check:2");
+  for (let id: i64 = 1; id <= 2; id++) {
+    treeSeen(st, "mac", id, { gone: false, head: `h${id}`, own: 1, why: "", ignored: [] });
+    headFound(st, id, `h${id}`, 7);
+  }
+  assert(askTidy(st, now));
+  // One of them is resumed before the answer: it stays.
+  b.status = "working";
+  const q = (st.s.questions ?? [])[0];
+  const said194 = answer(st, OPERATOR, q.id, 1, "", now);
+  tidyAnswered(st, said194, now);
+  assertEq(kinds(st), "tree-remove:1");
+  // The machine found something: said, and not asked again before it looked again.
+  treeRemoved(st, "mac", 1, "1 file not committed", now);
+  assert(!askTidy(st, now));
+  assertEq(treeRows(st, "shop", now)[0].state, "1 file not committed");
+  // Kept: no more questions, until a person wants it.
+  b.status = "exited";
+  now += 7 * HOUR;
+  up(st, now);
+  lookAtTrees(st, now);
+  kinds(st);
+  treeSeen(st, "mac", 1, { gone: false, head: "h1", own: 1, why: "", ignored: [] });
+  headFound(st, 1, "h1", 7);
+  assert(askTidy(st, now));
+  const q2 = (st.s.questions ?? [])[1];
+  const said210 = answer(st, OPERATOR, q2.id, 2, "", now);
+  tidyAnswered(st, said210, now);
+  assertEq(kinds(st), "");
+  assert(!askTidy(st, now));
+  const row = treeRows(st, "shop", now)[0];
+  assert(row.ready && row.state.startsWith("kept"), row.state);
+  assert(refused(() => { removeTree(st, "mac-s1", 1, now); }).includes("a person"));
+  removeTree(st, OPERATOR, 1, now);
+  assertEq(kinds(st), "tree-remove:1");
+  assert(lookAgain(st, "shop") === 1);
+}
+
+// Nothing committed in it: after a day. An older runner isn't asked at all.
+export function test_empty_ones_and_older_runners() {
+  const st = shop();
+  const s = session(st, "s1", "/w/router/branches/s1");
+  s.status = "exited";
+  lookAtTrees(st, 0);
+  let now: i64 = 2 * HOUR;
+  up(st, now);
+  st.runners[0].tidies = false;
+  lookAtTrees(st, now);
+  assertEq(kinds(st), "");
+  st.runners[0].tidies = true;
+  lookAtTrees(st, now);
+  assertEq(kinds(st), "tree-check:1");
+  treeSeen(st, "mac", 1, { gone: false, head: "h", own: 0, why: "", ignored: [] });
+  headFound(st, 1, "h", 0);
+  assert(!askTidy(st, now));
+  assert(askTidy(st, 25 * HOUR));
+}
+
+export function test_an_organisations_repositories() {
+  const st = shop();
+  const list = ownerRepos(st, `[{"nameWithOwner":"Acme/Router","description":null},{"nameWithOwner":"acme/docs","description":"Docs","isFork":true,"isPrivate":true}]`);
+  assertEq(list.map((x) => `${x.repo}|${x.project}|${x.fork}|${x.private}`).join(" "), "acme/docs||true|true Acme/Router|shop|false|false");
+  assertEq(checkOwner(" acme "), "acme");
+  for (const bad of ["", "-x", "a/b", "a b", "--limit"]) {
+    assert(refused(() => { checkOwner(bad); }) !== "", bad);
+  }
+}

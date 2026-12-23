@@ -71,6 +71,16 @@ export type RepoDir = { repo: string; dir: string };
 // What it got. main and branch are "" for the clone itself; note: what didn't go as it should.
 export type TreeInfo = { dir: string; main: string; branch: string; base: string; cloned: bool; note: string };
 
+// A worktree crew made, and what is known of it since (cleanup.velt). usedAt: when a session last
+// worked in it; head: its last commit; own: its commits the default branch hasn't; why: what in it
+// would be lost ("" = nothing); ignored: files git ignores that go with it; pr: the merged pull
+// request that ends with `head`; looked: whether GitHub was asked ("" | wanted | done | failed);
+// state: "" | asked | removing | kept, since `at`; note: how removing it went wrong.
+export type TreeRec = { id: i64; session: string; project: string; repo: string; runner: string; dir: string; main: string; branch: string; usedAt: i64; checkedAt: i64; head: string; own: i64; why: string; ignored: string[]; pr: i64; looked: string; state: string; at: i64; note: string };
+// One a runner looks at or removes; head and merged: what the person was asked about.
+export type TreeJob = { id: i64; repo: string; dir: string; main: string; head: string; merged: bool };
+export type TreeSeen = { gone: bool; head: string; own: i64; why: string; ignored: string[] };
+
 // Sessions a machine keeps for a project.
 export type Share = { runner: string; max: i64 };
 export type Grant = { runner: string; at: i64 };
@@ -217,6 +227,7 @@ export type Runner = {
   lastSeen: i64;
   version?: string; // the crew it runs (missing: older than updates from the dashboard)
   trees?: bool; // it can clone and make worktrees (worktrees.velt)
+  tidies?: bool; // it can look at and remove them (cleanup.velt)
   looked?: i64; // when it last looked for the projects' repositories (missing: an older crew)
   build?: string; // its versions/<name> ("" = the installed binary)
   supervised?: bool; // under crew supervise: it can update itself and roll back
@@ -252,6 +263,7 @@ export type Command = {
   tags?: string[]; // a start: the tags the session joins with
   system?: string; // a start: what goes into its system prompt (its memories)
   work?: RepoWork; // a start: make its folder first (`dir` is ""); a clone: the repository
+  job?: TreeJob; // tree-check, tree-remove: the worktree
 };
 
 export type TodoDone = { who: string; key: string; at: i64; why: string };
@@ -278,6 +290,7 @@ export type Question = {
   project?: string; // the asker's
   relay?: Relay; // "may this message go to the other project?": yes sends it
   share?: ShareAsk; // "may it start one session more there?": yes allows one
+  tidy?: i64[]; // "remove these worktrees?": yes removes them (cleanup.velt)
 };
 
 // A memory: a document the hub keeps for sessions to know across sessions, editable by them and
@@ -485,6 +498,9 @@ export type State = {
   prSyncs?: PrSync[]; // the other projects' repositories
   repoAt?: RepoAt[]; // where the machines have the projects' repositories
   repoLook?: i64; // when somebody last asked the machines to look again
+  trees?: TreeRec[]; // the worktrees crew made for sessions
+  nextTree?: i64;
+  treesGone?: string[]; // "<runner> <folder>" of the last ones removed
   // Since when crew comments carry the <!-- crew --> marker (the hub's first start with it):
   // older comments can't be told apart, so they count as answered.
   prsMarkerSince?: i64;

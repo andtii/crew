@@ -21,7 +21,7 @@ import { MODEL_CHOICES, EFFORT_CHOICES, CODEX_EFFORT_CHOICES, codexModel, sessio
     RpcError,
     type PrRow, type CoordinatorSetup, type Memory, type Question, type Todo, type CloudStart, type HubInfo , type Stats, type Projects, type ProjectRow, type PrSync,
     vaultToken, keepVaultToken, deviceKey, keepDeviceKey, type SecretAsk, type SecretInfo, type SecretState,
-    type SetupPlan, type SetupDone, type ProjectPatch, type ProjectRepo, type Layout, type RepoPlace, type RepoAt, type Follow } from './api';
+    type SetupPlan, type SetupDone, type ProjectPatch, type ProjectRepo, type Layout, type RepoPlace, type RepoAt, TreeRow, type Follow } from './api';
 import { refsIn } from './util';
 
 // A project's own pages, and the ones every project shares.
@@ -47,6 +47,7 @@ export const st = signal({
     prsSyncNote: '',
     prSyncs: [] as PrSync[],
     repoAt: [] as RepoAt[],
+    trees: [] as TreeRow[],
     loaded: false, // the first snapshot is in
     coordinatorSetup: null as CoordinatorSetup | null,
     cloudStarts: [] as CloudStart[],
@@ -477,6 +478,7 @@ export async function refresh() {
     st.projects = s.projects ?? [];
     st.prSyncs = s.prSyncs ?? [];
     st.repoAt = s.repoAt ?? [];
+    st.trees = s.trees ?? [];
     st.publicUrl = s.publicUrl ?? '';
     st.previews = s.previews ?? [];
     st.defaultModel = s.defaultModel ?? '';

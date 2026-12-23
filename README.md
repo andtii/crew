@@ -425,6 +425,16 @@ sees in the repositories, folders and memories, and `--yes` makes them. The dash
   the machine's main checkout. `crew repos clone router --on pc` only clones. A clone tries
   ssh where the project's other clones use it, then `gh` when it is signed in, then https with git's
   own credentials; it never asks for a password.
+- **Cleaning up**: once the work in a worktree crew made is merged (its last commit is the one a
+  pull request was merged with, or nothing was committed in it), everything is committed and no
+  session has used it for an hour (a day when it is empty), crew asks on the dashboard whether it
+  may go, one question per project. A yes removes the folder and its local branch, after the
+  machine has looked again that nothing changed; the branch on GitHub stays. Files that git
+  ignores, a `.env` say, are named in the question. `crew repos worktrees` lists them and why each
+  stays.
+- **A whole organisation**: "Add an organisation" in the project's settings lists what it has on
+  GitHub, to tick; `crew repos add --owner acme --in shop` adds all but forks, archived ones and
+  those in a project already (`--list` only shows them).
 - **Where new clones and worktrees go**: in the project's folder on that machine, as `{repo}/main`
   and `{repo}/branches/{name}` on branch `crew/{name}`. That folder is the one its clones are in
   already, else one of `--dirs` that is there, else a new one named after the project in the
