@@ -46,3 +46,21 @@ export function parseTexts(p: ArgParser, argv: string[]): ParsedArgs {
   }
   return a;
 }
+
+/** What `usage` says about one command: its entries, each with the lines that go on below it. All of
+ *  it for a command it has no entry for. */
+export function helpFor(usage: string, cmd: string): string {
+  const out: string[] = [];
+  let mine = false;
+  for (const line of usage.split("\n")) {
+    if (line.startsWith("  crew ")) {
+      mine = line === `  crew ${cmd}` || line.startsWith(`  crew ${cmd} `);
+    } else if (!line.startsWith("   ")) {
+      mine = false;
+    }
+    if (mine) {
+      out.push(line);
+    }
+  }
+  return out.length > 0 ? `${out.join("\n")}\n\n(crew help: all of it)` : usage;
+}
