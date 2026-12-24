@@ -1550,6 +1550,7 @@ export type CloudStart = {
   session: string; // the cloud session's id (cse_...)
   agent: string; // the crew name it joined as
   late?: bool; // its starter was told that it hasn't joined
+  note?: string; // what to know about it from the start (it will probably wait for a machine)
   error: string;
   project?: string;
   // Its chat, as its own Stop hook forwards it (crew can't read a cloud session from outside),

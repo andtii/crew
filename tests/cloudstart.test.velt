@@ -1,5 +1,5 @@
 import { emptyState, Store, OPERATOR, ProfileInfo, COORDINATOR, Command } from "../src/store";
-import { runnerJoin, runnerSeen, takeCommands, spawnCloud, cloudReport, cloudStarted, cloudLines, cloudSay, cloudStop, removeClouds, cloudAsSession, cloudOf, endSilentClouds, tellLateClouds, closedText } from "../src/fleet";
+import { runnerJoin, runnerSeen, takeCommands, spawnCloud, cloudReport, cloudStarted, cloudLines, cloudSay, cloudStop, removeClouds, cloudAsSession, cloudOf, endSilentClouds, tellLateClouds, cloudLoad, profileRows, closedText } from "../src/fleet";
 import { tidy, tidiedText } from "../src/housekeeping";
 import { transcriptLines } from "../src/claude";
 import { sentOk, neverLeft, cloudSayArgs } from "../src/runner";
@@ -314,4 +314,41 @@ export function test_a_start_that_does_not_join_is_told() {
   const old = spawnCloud(st, "mac-1", "before the update", 0, "opus", "claude2", REPO, 2 * MIN).id.clone();
   cloudReport(st, "pc", old, "started", "cse_old", "", 21 * MIN);
   assertEq(tellLateClouds(st, 30 * HOUR), 0);
+}
+
+// Cloud sessions that got no machine: counted per account, said when another is started there, and
+// over at once when stopped (nobody is there to finish).
+export function test_cloud_sessions_that_wait_for_a_machine() {
+  const st = new Store(emptyState());
+  const info = (name: string, account: string): ProfileInfo => ({ name, note: "", account, loggedIn: true, limitedUntil: 0, limit: "" });
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 0, [], [info("a", "one@x"), info("b", "two@x")]);
+  runnerJoin(st, "mac", "m", "darwin", ["/x"], true, [], 0, [], [info("a", "one@x")]);
+  st.join("mac-1", "Mac.lan", "darwin", ["mac", "trusted"], "/x", 0);
+  const start = (on: string, at: i64): string => {
+    const id = spawnCloud(st, "mac-1", "work", 0, "opus", "a", REPO, at, on).id.clone();
+    cloudReport(st, on, id, "started", `cse_${id}`, "", at);
+    return id;
+  };
+  const here = start("pc", 1 * MIN);
+  st.join("cloud-a", "vm", "linux", ["cloud"], "/x", 1 * MIN);
+  cloudStarted(st, "cloud-a", here, 1 * MIN);
+  const stuck = start("mac", 1 * MIN);
+  assertEq(`${cloudLoad(st, "pc", "a", 2 * MIN).here} ${cloudLoad(st, "pc", "a", 2 * MIN).waits}`, "1 0"); // it may be setting up
+  runnerSeen(st, "pc", 5 * MIN);
+  runnerSeen(st, "mac", 5 * MIN);
+  const rows = profileRows(st, 5 * MIN);
+  assertEq(rows.map((p) => `${p.runner}/${p.name} ${p.cloud} ${p.cloudWaits}`).join(", "), "pc/a 1 1, pc/b 0 0, mac/a 1 1");
+  const next = spawnCloud(st, "mac-1", "more", 0, "opus", "a", REPO, 5 * MIN, "pc");
+  assert((next.note ?? "").includes("1 earlier cloud session on a still waits for a machine (1 are"));
+  // "any" goes where none waits.
+  const any = spawnCloud(st, "mac-1", "more", 0, "opus", "any", REPO, 5 * MIN);
+  assertEq(`${any.profile} ${any.note ?? ""}`, "b ");
+  tellLateClouds(st, 17 * MIN);
+  const told = st.s.events.filter((e) => e.text.startsWith(`${stuck} has not joined`));
+  assert(told.length === 1 && told[0].text.includes("waits for a machine: 1 cloud session is on the crew on a and 1 waits"));
+  const over = cloudStop(st, "mac-1", stuck, 18 * MIN);
+  assertEq(`${over.status} ${over.error}`, "left stopped by mac-1 before it joined");
+  assertEq(cloudLoad(st, "pc", "a", 18 * MIN).waits, 0);
+  // It gets a machine after all: refused, so it ends.
+  assertEq(st.closedCloud("cloud-z", `https://claude.ai/code/session_${stuck}`)?.id ?? "", stuck);
 }
