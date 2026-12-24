@@ -237,6 +237,8 @@ export type ProfileRow = {
     limitedUntil: number;
     limit: string;
     running: number;
+    cloud?: number; // cloud sessions of its account on the crew
+    cloudWaits?: number; // and those that started but have no machine yet
     usage: UsageWindow[];
     usageAt: number;
     used: number;

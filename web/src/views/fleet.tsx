@@ -122,7 +122,7 @@ function MachineCard(r: Runner) {
                             <div key={p.name} class="mini-row">
                                 <span class="mono">{p.name}</span>
                                 <span class={`chip ${PSTATE[p.state]}`}>{p.state === 'limited' ? `limited ${ago(now.value, p.limitedUntil)}` : p.state}</span>
-                                <span class="dim sm">{p.running} running</span>
+                                <span class="dim sm">{p.running} running{cloudText(p)}</span>
                                 <span class="push">{worst >= 0 ? Meter('Most used', worst / 100) : <span class="dim sm">usage unknown</span>}</span>
                             </div>
                         );
@@ -443,6 +443,10 @@ function StatsView() {
     );
 }
 
+/** The account's cloud sessions; those that wait got no machine yet (Claude runs only so many at once). */
+const cloudText = (p: ProfileRow) =>
+    (p.cloud || p.cloudWaits ? `, ${p.cloud ?? 0} cloud` : '') + (p.cloudWaits ? ` (${p.cloudWaits} more wait for a machine)` : '');
+
 const PSTATE: Record<ProfileRow['state'], string> = { ready: 'st-working', limited: 'st-idle', 'logged out': 'st-failed', 'runner down': 'st-failed' };
 
 const Usage = (w: UsageWindow) => {
@@ -472,7 +476,7 @@ function ProfileBox(p: ProfileRow) {
             </div>
             <div class="dim sm row-gap wrap">
                 {p.account && <span>{p.account}</span>}
-                <span>{p.running} running</span>
+                <span>{p.running} running{cloudText(p)}</span>
                 {twins.length > 0 && (
                     <span class="row-gap tight" title="These profiles share one subscription's usage">
                         {Icon('link', 13)} same account as {twins.map((q) => q.name).join(', ')}

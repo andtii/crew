@@ -1243,7 +1243,7 @@ async function run(argv: string[]): Promise<void> {
         const state = p.state === "limited" ? `limited until ${hhmm(p.limitedUntil)}` : p.state === "logged out" ? `logged out (crew profile login ${p.runner}/${p.name})` : p.state;
         // A login that runs out within a week: sign it in again before it stops sessions.
         const soon = p.state !== "logged out" && p.loginExpires > 0 && p.loginExpires - now < 7 * 86400000 ? `  login expires ${hhmm(p.loginExpires)}` : "";
-        console.log(`${p.runner}/${p.name}${(p.engine ?? "") === "codex" ? " (Codex)" : ""}${p.plan !== "" ? ` [${p.plan}]` : ""}  ${state}  ${usageText(p, now)}  ${p.running} running  ${p.account !== "" ? p.account : "-"}${soon}${p.note !== "" ? `  ${p.note}` : ""}`);
+        console.log(`${p.runner}/${p.name}${(p.engine ?? "") === "codex" ? " (Codex)" : ""}${p.plan !== "" ? ` [${p.plan}]` : ""}  ${state}  ${usageText(p, now)}  ${p.running} running${(p.cloud ?? 0) + (p.cloudWaits ?? 0) > 0 ? `, ${p.cloud ?? 0} cloud` : ""}${(p.cloudWaits ?? 0) > 0 ? ` (${p.cloudWaits} more wait for a machine)` : ""}  ${p.account !== "" ? p.account : "-"}${soon}${p.note !== "" ? `  ${p.note}` : ""}`);
       }
       console.log("spawn on one: crew spawn ... --on <runner> --profile <name>, or --profile any (most usage left); --engine codex for a Codex one");
       return;
@@ -1285,6 +1285,9 @@ async function run(argv: string[]): Promise<void> {
           profile: a.get("profile") ?? "any", repo: a.get("repo") ?? "", on: a.get("on") ?? "", project: a.get("in") ?? "",
         }));
         console.log(`${cs.id} queued: ${cs.runner}/${cs.profile} starts a cloud session${cs.model !== "" ? ` on ${cs.model}` : ""} in ${cs.repo}; CLOUD lines on your watch say when it started and joined (crew cloud lists them)`);
+        if ((cs.note ?? "") !== "") {
+          console.log(`note: ${cs.note}`);
+        }
         return;
       }
       if (prompt.trim() === "" && a.getInt("task") == null && !a.flag("coordinator")) {
@@ -1318,7 +1321,8 @@ async function run(argv: string[]): Promise<void> {
       else if (!all && over === list.length) console.log("no cloud session runs");
       for (const c of list) {
         if (!all && (c.status === "left" || c.status === "failed")) continue;
-        console.log(`${c.id} ${c.status} ${c.runner}/${c.profile}${c.model !== "" ? ` ${c.model}` : ""}${c.agent !== "" ? ` as ${c.agent}` : ""}${c.session !== "" ? ` ${sessionUrl(c.session)}` : ""}: ${c.title}  (by ${c.by}, ${ago(c.updated)})${c.error !== "" ? `  [${c.error}]` : ""}`);
+        const waits = c.status === "started" && c.agent === "" && (Date.now() as i64) - c.updated >= 180000;
+        console.log(`${c.id} ${waits ? "waits for a machine" : c.status} ${c.runner}/${c.profile}${c.model !== "" ? ` ${c.model}` : ""}${c.agent !== "" ? ` as ${c.agent}` : ""}${c.session !== "" ? ` ${sessionUrl(c.session)}` : ""}: ${c.title}  (by ${c.by}, ${ago(c.updated)})${c.error !== "" ? `  [${c.error}]` : ""}`);
       }
       if (!all && over > 0) console.log(`${over} ended (crew cloud --all; crew remove <id> ... takes them off the hub)`);
       return;
