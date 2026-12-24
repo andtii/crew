@@ -346,8 +346,10 @@ export function test_cloud_sessions_that_wait_for_a_machine() {
   tellLateClouds(st, 17 * MIN);
   const told = st.s.events.filter((e) => e.text.startsWith(`${stuck} has not joined`));
   assert(told.length === 1 && told[0].text.includes("waits for a machine: 1 cloud session is on the crew on a and 1 waits"));
+  assert(told[0].text.includes("stays in it until it is archived"));
   const over = cloudStop(st, "mac-1", stuck, 18 * MIN);
-  assertEq(`${over.status} ${over.error}`, "left stopped by mac-1 before it joined");
+  assert(over.status === "left" && over.error.startsWith("stopped by mac-1 before it joined"));
+  assert(over.error.includes(`archive it at https://claude.ai/code/session_${stuck}`));
   assertEq(cloudLoad(st, "pc", "a", 18 * MIN).waits, 0);
   // It gets a machine after all: refused, so it ends.
   assertEq(st.closedCloud("cloud-z", `https://claude.ai/code/session_${stuck}`)?.id ?? "", stuck);
