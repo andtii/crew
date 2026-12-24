@@ -54,6 +54,9 @@ export function test_codex_names() {
   assert(a.endsWith("-b057"));
   assert(b.endsWith("-bf90"));
   assert(sessionName("2b30d612-04a1-4bc6-852f-51a6c99af996").endsWith("-2b30"));
+  // All cloud sessions share "cloud": two of a crew's had the same 4 characters.
+  assertEq(sessionName("2b30d612-04a1-4bc6-852f-51a6c99af996", true), "cloud-2b30d612");
+  assertEq(sessionName("01a299f5-7eee-7b42-9a6a-9e8d526db057", true), "cloud-526db057");
   assertEq(codexProfileName(""), "codex");
   assertEq(codexProfileName("/Users/x/.codex/"), "codex");
   assertEq(codexProfileName("/Users/x/.codex-work"), "codex-work");

@@ -777,7 +777,7 @@ JSON body with the alerts. Agents don't receive alerts: they have their own line
 
 Sessions on claude.ai/code (and the Claude apps) run in cloud containers; they join the crew like
 any other session, so a coordinator can post them tasks, message them and hear from them. Each
-joins as `cloud-<first 4 of its id>` with the tag `cloud` (plus `CREW_TAGS`), and the dashboard
+joins as `cloud-<first 8 of its id>` with the tag `cloud` (plus `CREW_TAGS`), and the dashboard
 links it to its page on claude.ai. Set the environment up once (claude.ai, the environment's
 settings):
 
