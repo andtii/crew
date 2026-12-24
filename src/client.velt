@@ -167,16 +167,17 @@ export function slug(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 }
 
-// <host>-<first 4 of the session id>: the same in the hooks and in every command of the session,
-// from any directory, and again when the session is resumed.
-export function sessionName(sid: string): string {
-  // Every cloud container is called "vm": a cloud session is cloud-<id>.
-  const h = cloudSessionId() !== "" ? "cloud" : slug(hostname().split(".")[0]);
+// <host>-<first 4 of the session id> (a cloud session: 8): the same in the hooks and in every
+// command of the session, from any directory, and again when the session is resumed.
+export function sessionName(sid: string, cloud: bool = cloudSessionId() !== ""): string {
+  // Every cloud container is called "vm": a cloud session is cloud-<id>, with 8 of its id's
+  // characters. All of a crew's share the one "cloud", and with 4 two of them got one name.
+  const h = cloud ? "cloud" : slug(hostname().split(".")[0]);
   const base = h === "" ? "agent" : h;
   // A Codex thread id is a UUIDv7, which starts with the time: its random end tells sessions apart.
   const id = slug(sid);
   const v7 = id.length === 36 && id[14] === "7";
-  return sid !== "" ? `${base}-${v7 ? id.slice(32) : id.slice(0, 4)}` : base;
+  return sid !== "" ? `${base}-${v7 ? id.slice(cloud ? 28 : 32) : id.slice(0, cloud ? 8 : 4)}` : base;
 }
 
 // The Claude Code profile this session runs under: "default" for ~/.claude, <name> for
