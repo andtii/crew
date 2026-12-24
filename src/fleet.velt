@@ -2629,11 +2629,12 @@ export function cloudStop(st: Store, who: string, id: string, now: i64): CloudSt
   }
   cloudSay(st, who, cs.id, `[crew] Stop now (asked by ${who}): finish or undo the step you are in, commit and push your work, post your result (crew done / crew note), then run \`crew leave\` and end your turn.`, now);
   if (cs.agent === "") {
-    // It never joined, so nobody is there to finish anything: over at once. Should it get a machine
-    // later, it reads the message above, and the crew refuses it.
+    // It never joined, so nobody is there to finish anything: over at once. Claude keeps it queued
+    // (crew can't archive it): should it get a machine later, it reads the message above, and the
+    // crew refuses it. Whoever stops it hears that.
     cs.status = "left";
     cs.updated = now;
-    cs.error = `stopped by ${who} before it joined`;
+    cs.error = `stopped by ${who} before it joined. Claude still has it in its queue, so it may take a machine later, for nothing: archive it at ${sessionUrl(cs.session)}`;
     st.closeCloud(cs, "", "it was stopped before it joined", now);
     return cs;
   }
@@ -2674,7 +2675,7 @@ export function tellLateClouds(st: Store, now: i64): i64 {
       const page = sessionUrl(cs.session);
       const id = cs.id;
       const load = cloudLoad(st, cs.runner, cs.profile, now);
-      const why = cs.session !== "" ? ` Most likely it waits for a machine: ${load.here} cloud session${load.here === 1 ? " is" : "s are"} on the crew on ${cs.profile} and ${load.waits} wait${load.waits === 1 ? "s" : ""}, and Claude runs only so many of a subscription at once. It joins by itself when one ends; or crew stop ${id} and start it with another --profile.` : ` If nothing happens, crew stop ${id} and start it again.`;
+      const why = cs.session !== "" ? ` Most likely it waits for a machine: ${load.here} cloud session${load.here === 1 ? " is" : "s are"} on the crew on ${cs.profile} and ${load.waits} wait${load.waits === 1 ? "s" : ""}, and Claude runs only so many of a subscription at once. It joins by itself when one ends. Starting it again only makes the queue longer: a stopped one stays in it until it is archived on its page. To use another subscription: crew stop ${id}, archive it, then start it with another --profile.` : ` If nothing happens, crew stop ${id} and start it again.`;
       said.push([cs.by.clone(), `${cs.task}`, ownCopy(cs.project ?? ""), `${id} has not joined the crew ${(now - cs.updated) / 60000} minutes after it ${cs.status === "started" ? "started" : "was handed to its runner"}${page !== "" ? ` (${page})` : ""}.${why}`]);
     }
   }
