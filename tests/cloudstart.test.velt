@@ -1,5 +1,5 @@
 import { emptyState, Store, OPERATOR, ProfileInfo, COORDINATOR, Command } from "../src/store";
-import { runnerJoin, runnerSeen, takeCommands, spawnCloud, cloudReport, cloudStarted, cloudLines, cloudSay, cloudStop, removeClouds, cloudAsSession, cloudOf, endSilentClouds, closedText } from "../src/fleet";
+import { runnerJoin, runnerSeen, takeCommands, spawnCloud, cloudReport, cloudStarted, cloudLines, cloudSay, cloudStop, removeClouds, cloudAsSession, cloudOf, endSilentClouds, tellLateClouds, closedText } from "../src/fleet";
 import { tidy, tidiedText } from "../src/housekeeping";
 import { transcriptLines } from "../src/claude";
 import { sentOk, neverLeft, cloudSayArgs } from "../src/runner";
@@ -290,4 +290,28 @@ export function test_old_cloud_records_go() {
   st.touch("cloud-new", 15 * DAY);
   assertEq(tidy(st, 15 * DAY, 14, 1).clouds ?? 0, 98);
   assertEq((st.s.cloudStarts ?? []).map((c) => c.status).join(","), "joined,joined");
+}
+
+// A start that doesn't join is told to its starter after 15 minutes, once; one that joined, waits
+// for its runner or is long over isn't.
+export function test_a_start_that_does_not_join_is_told() {
+  const st = setUp();
+  runnerSeen(st, "pc", 1 * MIN);
+  const late = spawnCloud(st, "mac-1", "never came", 0, "opus", "claude2", REPO, 1 * MIN).id.clone();
+  cloudReport(st, "pc", late, "started", "cse_never", "", 2 * MIN);
+  joined(st, "cloud-a", 2 * MIN);
+  spawnCloud(st, "mac-1", "waits", 0, "opus", "claude2", REPO, 2 * MIN);
+  assertEq(tellLateClouds(st, 16 * MIN), 0);
+  assertEq(tellLateClouds(st, 17 * MIN), 1);
+  const told = st.s.events[st.s.events.length - 1];
+  assertEq(`${told.kind} ${told.to ?? ""}`, "cloud mac-1");
+  assert(told.text.includes(`${late} has not joined the crew 15 minutes`) && told.text.includes("never") && told.text.includes(`crew stop ${late}`));
+  assertEq(tellLateClouds(st, 18 * MIN), 0);
+  // It may still come.
+  st.join("cloud-b", "vm", "linux", ["cloud"], "/x", 20 * MIN);
+  cloudStarted(st, "cloud-b", late, 20 * MIN);
+  assertEq(cloudOf(st, late)!.status, "joined");
+  const old = spawnCloud(st, "mac-1", "before the update", 0, "opus", "claude2", REPO, 2 * MIN).id.clone();
+  cloudReport(st, "pc", old, "started", "cse_old", "", 21 * MIN);
+  assertEq(tellLateClouds(st, 30 * HOUR), 0);
 }

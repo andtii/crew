@@ -2607,6 +2607,31 @@ export function cloudNote(st: Store, runnerName: string, id: string, text: strin
 
 const CLOUD_SILENT: i64 = 86400000;
 
+// How long a cloud session may take to join: its setup runs first (a few minutes).
+export const CLOUD_JOINS_MS: i64 = 900000;
+
+// Whoever started a cloud session that hasn't joined in that time hears it, once (crew#75): nobody
+// else would, and the work waits. It may still come, so it stays open. Every 30 s; returns how many.
+export function tellLateClouds(st: Store, now: i64): i64 {
+  const said: string[][] = [];
+  for (const cs of st.s.cloudStarts ?? []) {
+    if ((cs.status !== "started" && cs.status !== "starting") || (cs.late ?? false) || now - cs.updated < CLOUD_JOINS_MS) {
+      continue;
+    }
+    cs.late = true;
+    // Long over by the time a hub that knows this looks: endSilentClouds has its word.
+    if (now - cs.updated < CLOUD_SILENT) {
+      const page = sessionUrl(cs.session);
+      const id = cs.id;
+      said.push([cs.by.clone(), `${cs.task}`, ownCopy(cs.project ?? ""), `${id} has not joined the crew ${(now - cs.updated) / 60000} minutes after it ${cs.status === "started" ? "started" : "was handed to its runner"}${page !== "" ? `: look at ${page}` : ""}. If nothing happens there, crew stop ${id} and start it again`]);
+    }
+  }
+  for (const x of said) {
+    st.emit(now, "cloud", "crew", x[0], parseInt(x[1], 10) as i64, x[3], x[2]);
+  }
+  return said.length as i64;
+}
+
 // What a closed cloud session is told when it comes back: written for the session, which has to
 // stop by itself (nobody can stop it from outside).
 export function closedText(c: ClosedCloud): string {
