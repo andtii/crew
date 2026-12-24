@@ -28,8 +28,10 @@ import { findCheckouts, nativePath, placeOf } from "./checkouts";
 import { prepareWork, mainCheckout, treeText, checkTree, removeWorktree } from "./worktrees";
 import { RepoWork, TreeInfo, TreeJob, TreeSeen } from "./store";
 import { RepoWants } from "./repos";
-import { remember, forget, endLeftovers } from "./leftovers";
+import { remember, forget, endLeftovers, takeName } from "./leftovers";
 import { exit } from "velt/process";
+import { randomBytes } from "velt/crypto";
+import { hexEncode } from "velt/encoding";
 import { Holding, holding, heldIds, holdPreview, runPreview, endPreview, endOldPreviews, PREVIEW_HOURS } from "./preview";
 import { RESTART_CODE, HEALTHY_AFTER_MS, versionDirOf, supervised, onTrial, markGood, readRole, writeRole, fetchFromHub, stage, exeIn, versionOf, validName } from "./update";
 
@@ -1615,6 +1617,15 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
   const outq: Queues = shared(new Mutex<Map<string, string[]>>(new Map<string, string[]>()));
   const previews = holding();
   const prep: Making = shared(new Mutex<string[]>([]));
+  // Before anything of the runner before this one is ended: that one may still run.
+  const other = await takeName(o.name);
+  if (other >= 0) {
+    const m = `another runner of the name ${o.name} runs on this machine (pid ${other}): leaving it to that one (--name gives this one another)`;
+    tell(o.log, `crew runner ${o.name}: ${m}`);
+    exit(1);
+    return;
+  }
+  const run = hexEncode(randomBytes(8));
   await endOldPreviews(o.crewHome, o.name);
   let joined = false;
   let failures = 0;
@@ -1662,7 +1673,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
             live.push(id);
           }
         }
-        await call({ op: "runner-join", as: o.name, host: hostname(), os: platform(), roots: o.roots, bypass: o.bypass, ids: live, profileInfo: now.info, version: VERSION, build: versionDirOf(o.self), supervised: supervised("runner"), previews: heldIds(previews), trees: true, tidies: true, moves: true });
+        await call({ op: "runner-join", as: o.name, host: hostname(), os: platform(), roots: o.roots, bypass: o.bypass, ids: live, profileInfo: now.info, version: VERSION, build: versionDirOf(o.self), supervised: supervised("runner"), previews: heldIds(previews), trees: true, tidies: true, moves: true, run, alone: true });
         joined = true;
         offered = key;
         tell(o.log, `crew runner ${o.name}: on the hub at ${hub}`);
@@ -1676,7 +1687,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
           spawn(probe(o, p.name, now, auth.clone()));
         }
       }
-      const cmds = JSON.parse<Command[]>(await call({ op: "runner-poll", as: o.name, wait: 25 }));
+      const cmds = JSON.parse<Command[]>(await call({ op: "runner-poll", as: o.name, wait: 25, run }));
       if (failures > 0) {
         tell(o.log, `crew runner ${o.name}: hub back`);
       }
@@ -1729,7 +1740,7 @@ export async function runRunner(o: RunnerOptions): Promise<void> {
       // Join again once the hub is back: it may have restarted without us.
       joined = false;
       if (failures === 1) {
-        tell(o.log, `crew runner ${o.name}: hub unreachable (${e.message}); retrying`);
+        tell(o.log, `crew runner ${o.name}: ${e.message.includes("another runner") ? e.message : `hub unreachable (${e.message})`}; retrying`);
       }
       await delay(5000);
     }

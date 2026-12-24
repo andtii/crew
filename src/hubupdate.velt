@@ -153,6 +153,9 @@ export function runnerUpdateReport(st: Store, name: string, text: string, now: i
   if (r == null) return;
   r.update = text;
   r.updateAt = now;
+  if (text.startsWith("restarting")) {
+    r.run = ""; // it goes: the next one gets in at once, an older version too
+  }
   if (text.startsWith("updated") || text.startsWith("restart") || text.startsWith("failed") || text.startsWith("rolled back") || text.startsWith("can't")) {
     st.emit(now, "update", name, MAINTAINERS, 0, `runner ${name}: ${text}`);
   }

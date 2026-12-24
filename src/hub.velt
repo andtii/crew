@@ -10,7 +10,7 @@ import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe, repoOf } from "./github";
 import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow, ModelInfo, MachineStats, Session } from "./store";
-import { LineIn, switchAt, closedText, runner, forgetRunner, profileRows, applyUsage, setSessionEffort, setDefaultEffort, stallCheck, setDefaultModel, cloudOf, cloudAsSession, cloudBrief2, cloudSay, cloudStop, cloudLines, cloudNote, removeClouds, wakeIdle, clearLimit, setUsagePolicy, policyText, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, readMemory, setMemory, moveMemory, setupOf, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask, spawnCloud, cloudReport, cloudStarted } from "./fleet";
+import { LineIn, switchAt, closedText, runner, forgetRunner, profileRows, applyUsage, setSessionEffort, setDefaultEffort, stallCheck, setDefaultModel, cloudOf, cloudAsSession, cloudBrief2, cloudSay, cloudStop, cloudLines, cloudNote, removeClouds, wakeIdle, clearLimit, setUsagePolicy, policyText, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerMayJoin, runnerHolds, runnerPolls, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, readMemory, setMemory, moveMemory, setupOf, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask, spawnCloud, cloudReport, cloudStarted } from "./fleet";
 import { say } from "./log";
 import { goFirst } from "./machine";
 import { runTunnel } from "./tunnel";
@@ -117,6 +117,8 @@ export type Rpc = {
   viewer?: string;
   at?: i64; // usage-policy: from how many percent sessions move
   moves?: bool; // runner-join
+  run?: string; // runner-join, runner-poll: the runner process's own mark
+  alone?: bool; // runner-join: no other runner of its name runs on its machine
   tree?: TreeInfo; // session-out: the folder it got; spawn: `here` = the clone itself, no worktree
   here?: bool;
   trees?: bool; // runner-join: it can clone and make worktrees
@@ -571,6 +573,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       return ok({ ok: true });
     }
     case "runner-join": {
+      runnerMayJoin(st, need(r.as, "runner name"), r.host ?? "", r.run ?? "", r.alone ?? false, now);
       const rn = runnerJoin(st, need(r.as, "runner name"), r.host ?? "", r.os ?? "", r.roots ?? [], r.bypass ?? false, r.ids ?? [], now, r.profiles ?? [], r.profileInfo ?? []);
       // An older runner says nothing of its version: it stays unknown.
       if (r.version != null) {
@@ -581,6 +584,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
         rn.tidies = r.tidies ?? false;
         rn.moves = r.moves ?? false;
       }
+      runnerHolds(st, need(r.as, "runner name"), r.run ?? "", now);
       previewsJoined(st, need(r.as, "runner name"), r.previews ?? null, now);
       return ok(rn);
     }
@@ -1228,6 +1232,7 @@ export async function startHub(port: number, dataPath: string, token: string, gh
       const wait = r.wait ?? 0;
       const until = nowMs() + (wait > MAX_WAIT_S ? MAX_WAIT_S : wait) * 1000;
       const gone = req.signal;
+      const run = r.run ?? "";
       while (true) {
         // Taken and serialized inside the lock: only a fresh string leaves it. A command shares
         // strings with its session (its dir), and values that share heap strings with the locked
@@ -1235,6 +1240,9 @@ export async function startHub(port: number, dataPath: string, token: string, gh
         // strings and crashes, every time a session was sent something). A runner that went
         // away takes nothing: its commands wait for the next poll.
         const out: string = store.with((s) => {
+          if (!runnerPolls(s, me, run, nowMs())) {
+            return "!";
+          }
           runnerSeen(s, me, nowMs());
           if (gone.aborted) {
             return "";
@@ -1246,6 +1254,9 @@ export async function startHub(port: number, dataPath: string, token: string, gh
           s.dirty = true;
           return JSON.stringify(c);
         });
+        if (out === "!") {
+          return jsonResponse(JSON.stringify({ error: "another runner joined under this name: join again" }), 409);
+        }
         if (out !== "") {
           return jsonResponse(out, 200);
         }

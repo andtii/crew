@@ -57,13 +57,57 @@ export function forget(runner: string, session: string): void {
 }
 
 // Whether a process's command line is the session the file names: a Claude Code crew started
-// (stream-json both ways, crew's intro with its name in the system prompt). A pid the system has
-// given to something else since is left alone.
-export function isSession(commandLine: string, agent: string): bool {
+// (stream-json both ways, crew's intro in the session's prompt file, or with its name on the command
+// line, as older crews did). A pid the system has given to something else since is left alone.
+export function isSession(commandLine: string, agent: string, session: string = ""): bool {
   if (!commandLine.includes("--input-format") || !commandLine.includes("stream-json")) {
     return false;
   }
+  if (session !== "" && commandLine.replaceAll("\\", "/").includes(`/prompts/${session}.md`)) {
+    return true;
+  }
   return agent === "" || commandLine.includes(`crew name is ${agent}`);
+}
+
+// The runner that holds a name on this machine: ~/.crew/runner-sessions/<runner>.runner has its pid.
+function holderFile(runner: string): string {
+  return `${home()}/runner-sessions/${runner}.runner`;
+}
+
+// Whether a command line is a crew runner's (`crew runner ...`, not the supervisor's).
+export function isRunner(commandLine: string): bool {
+  return /crew(\.exe)?"?\s+runner(\s|$)/i.test(commandLine);
+}
+
+// This process's pid (Velt has no process.pid): the parent of a shell it starts; -1 = can't tell.
+async function ownPid(): Promise<i64> {
+  const r = platform() === "win32"
+    ? await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", "(Get-CimInstance Win32_Process -Filter \"ProcessId = $PID\").ParentProcessId"])
+    : await exec("sh", ["-c", "echo $PPID"]);
+  const n = parseInt(r.stdout.trim(), 10);
+  return !r.ok || isNaN(n) || n <= 0 ? -1 : (n as i64);
+}
+
+// Takes the name for this process, or returns the pid of the runner that has it and still runs
+// (-1: taken).
+export async function takeName(runner: string): Promise<i64> {
+  const f = holderFile(runner);
+  try {
+    const pid = await ownPid();
+    if (existsSync(f)) {
+      const other = parseInt(readFileSync(f).trim(), 10);
+      if (!isNaN(other) && other > 0 && (other as i64) !== pid && isRunner(await commandLineOf(other as i64))) {
+        return other as i64;
+      }
+    }
+    mkdirSync(`${home()}/runner-sessions`, { recursive: true });
+    if (pid > 0) {
+      writeFileSync(f, `${pid}\n`);
+    }
+  } catch (e) {
+    // can't tell: go on, the hub looks too
+  }
+  return -1;
 }
 
 // `ps -A -o pid=,ppid=`: every process under `root`, deepest first, `root` last.
@@ -149,7 +193,7 @@ export async function endLeftovers(runner: string, tell: (m: string) => void): P
       const l = parseSessionFile(session, readFileSync(f));
       if (l.pid > 0) {
         const cmd = await commandLineOf(l.pid);
-        if (cmd !== "" && isSession(cmd, l.agent)) {
+        if (cmd !== "" && isSession(cmd, l.agent, session)) {
           await endTree(l.pid);
           ended.push(session);
           tell(`ended ${session} (${l.agent}, pid ${l.pid}): a runner before this one left it running`);
