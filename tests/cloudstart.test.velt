@@ -302,6 +302,8 @@ export function test_a_start_that_does_not_join_is_told() {
   joined(st, "cloud-a", 2 * MIN);
   spawnCloud(st, "mac-1", "waits", 0, "opus", "claude2", REPO, 2 * MIN);
   assertEq(tellLateClouds(st, 16 * MIN), 0);
+  // Talking to it doesn't put that off.
+  cloudSay(st, "mac-1", late, "are you there?", 16 * MIN);
   assertEq(tellLateClouds(st, 17 * MIN), 1);
   const told = st.s.events[st.s.events.length - 1];
   assertEq(`${told.kind} ${told.to ?? ""}`, "cloud mac-1");
