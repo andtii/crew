@@ -2593,6 +2593,8 @@ export function cloudSay(st: Store, who: string, id: string, text: string, now: 
   }
   // Someone wants more of one that was done: it may come back, and is told how.
   let sent = ownCopy(text);
+  // One that hasn't joined is as late as before: its notice and the waiting count go by `updated`.
+  const waits = cs.agent === "" && cs.status !== "left";
   if (cs.status === "left") {
     st.openCloud(cs.id);
     cs.status = cs.agent !== "" ? "joined" : "started";
@@ -2604,7 +2606,9 @@ export function cloudSay(st: Store, who: string, id: string, text: string, now: 
   st.commands.push({ n: c, runner: cs.runner, session: cs.id, kind: "cloud-say", text: sent, dir: "", mode: "", model: "", resume: ownCopy(cs.session), profile: ownCopy(cs.profile), agent: "", by: ownCopy(who) });
   workResumed(st, cs.id, who, now);
   cloudLine(cs, now, "user", `${who === cs.by || who === OPERATOR ? "" : `(${who}) `}${text}`);
-  cs.updated = now;
+  if (!waits) {
+    cs.updated = now;
+  }
   return cs;
 }
 
