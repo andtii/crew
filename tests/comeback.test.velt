@@ -1,5 +1,5 @@
-import { emptyState, Store, Session, OPERATOR, ProfileInfo } from "../src/store";
-import { runnerJoin, spawnSession, takeCommands, report, stop, say, session, coordinatorOf, runnerSeen } from "../src/fleet";
+import { emptyState, Store, CrewError, Session, OPERATOR, ProfileInfo } from "../src/store";
+import { runnerJoin, runnerMayJoin, runnerHolds, runnerPolls, spawnSession, takeCommands, report, stop, say, session, coordinatorOf, runnerSeen } from "../src/fleet";
 import { queueRunnerUpdates, queueRunnerRestarts, runnerUpdateReport } from "../src/hubupdate";
 import { bringBack } from "../src/comeback";
 
@@ -88,4 +88,55 @@ export function test_only_a_forced_one_and_not_for_ever() {
   up(st2, [], 2010 * SEC);
   runnerSeen(st2, "pc", 2040 * SEC);
   assertEq(bringBack(st2, 2040 * SEC), 0);
+}
+
+function refused(st: Store, host: string, run: string, alone: bool, now: i64): bool {
+  try {
+    runnerMayJoin(st, "pc", host, run, alone, now);
+  } catch (e) {
+    assertEq(e.status, 409);
+    return true;
+  }
+  return false;
+}
+
+// A second runner under a name in use is kept out; a restart gets in at once.
+export function test_one_runner_holds_a_name() {
+  const st = hub();
+  // An older crew holds it: nobody can tell, as before.
+  assert(!refused(st, "pc", "b", false, SEC));
+  runnerHolds(st, "pc", "a", SEC);
+  assert(!refused(st, "pc", "a", false, 2 * SEC)); // itself, after the hub was away
+  assert(refused(st, "pc", "", false, 2 * SEC)); // an older crew's stray
+  assert(refused(st, "pc", "b", false, 2 * SEC));
+  assert(refused(st, "other", "b", true, 2 * SEC)); // alone on its machine, but that is another one
+  assert(!refused(st, "pc", "b", true, 2 * SEC)); // the one before it has ended
+  assert(runnerPolls(st, "pc", "a", 40 * SEC));
+  assert(refused(st, "pc", "", false, 80 * SEC));
+  assert(!refused(st, "pc", "", false, 86 * SEC)); // not heard for 45 s
+  // One that said it restarts makes room, also for an older version.
+  assert(runnerPolls(st, "pc", "a", 90 * SEC));
+  runnerUpdateReport(st, "pc", "restarting into v8", 91 * SEC);
+  assert(!refused(st, "pc", "", false, 92 * SEC));
+  // One whose name went to another has to join again.
+  runnerHolds(st, "pc", "b", 93 * SEC);
+  assert(!runnerPolls(st, "pc", "a", 94 * SEC));
+  assert(runnerPolls(st, "pc", "", 94 * SEC));
+}
+
+// A stray took the sessions for lost while they ran: their own runner joins again with them, and
+// a forced update after it brings them back.
+export function test_sessions_lost_to_a_stray_runner_count_again() {
+  const st = hub();
+  const busy = begun(st, "c1", "working");
+  const waits = begun(st, "c2", "idle");
+  up(st, [], 10 * SEC);
+  assertEq(`${session(st, busy.id).status} ${session(st, waits.id).status}`, "lost lost");
+  up(st, [busy.id, waits.id], 20 * SEC);
+  assertEq(`${session(st, busy.id).status} ${session(st, waits.id).status}`, "working idle");
+  assertEq(session(st, busy.id).exit, "");
+  queueRunnerUpdates(st, "pc", true, OPERATOR, 30 * SEC);
+  takeCommands(st, "pc");
+  up(st, [], 40 * SEC);
+  assertEq(bringBack(st, 60 * SEC), 2);
 }

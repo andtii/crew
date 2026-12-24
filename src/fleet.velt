@@ -324,6 +324,43 @@ function lastSaid(s: Session): string {
   return "(nothing said this turn yet)";
 }
 
+// How long a runner's process keeps its name without a word: longer than its poll (25 s) and what
+// it does between two polls.
+export const RUN_HOLDS_MS: i64 = 45000;
+
+// Before a runner registers: refuses a second process under a name another one holds, so it can't
+// take that one's sessions for lost and its commands away (a stray `crew runner` on the machine did).
+// `run`: the process's own mark ("" = an older crew). `alone`: it looked, and no other runner of
+// this name runs on its machine, so a restart gets in at once.
+export function runnerMayJoin(st: Store, name: string, host: string, run: string, alone: bool, now: i64): void {
+  const r = runner(st, name);
+  if (r == null || (r.run ?? "") === "" || r.run === run || now - (r.runAt ?? 0) >= RUN_HOLDS_MS || (alone && r.host === host)) {
+    return;
+  }
+  throw new CrewError(409, `another runner is on the hub as ${name} (on ${r.host}, heard ${(now - (r.runAt ?? 0)) / 1000} s ago): give this one another name (--name), or end that one first`);
+}
+
+export function runnerHolds(st: Store, name: string, run: string, now: i64): void {
+  const r = runner(st, name);
+  if (r != null) {
+    r.run = ownCopy(run);
+    r.runAt = now;
+  }
+}
+
+// A poll by the process `run`: whether it still holds the name. If not, it has to join again.
+export function runnerPolls(st: Store, name: string, run: string, now: i64): bool {
+  const r = runner(st, name);
+  if (r == null || run === "") {
+    return true; // an older crew
+  }
+  if ((r.run ?? "") !== run) {
+    return false;
+  }
+  r.runAt = now;
+  return true;
+}
+
 // A runner registers (again): `live` are the sessions it still holds. Sessions it held before
 // and doesn't now died with it (a restart); their commands are dropped.
 export function runnerJoin(st: Store, name: string, host: string, os: string, roots: string[], bypass: bool, live: string[], now: i64, profiles: string[] = [], info: ProfileInfo[] = []): Runner {
@@ -373,10 +410,16 @@ export function runnerJoin(st: Store, name: string, host: string, os: string, ro
       continue;
     }
     if (s.runner === name && !ended(s) && s.status !== "queued" && !live.includes(s.id)) {
+      s.lostFrom = s.status === "idle" ? "idle" : "working";
       s.status = "lost";
       s.exit = "the runner restarted";
       s.updated = now;
       lost.push(s);
+    } else if (s.runner === name && s.status === "lost" && live.includes(s.id)) {
+      // It ran all along: another runner had joined under this name.
+      s.status = s.lostFrom === "idle" ? "idle" : "working";
+      s.exit = "";
+      s.updated = now;
     }
   }
   for (const s of lost) {

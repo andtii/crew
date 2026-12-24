@@ -1,4 +1,4 @@
-import { parseSessionFile, sessionFileText, isSession, descendants } from "../src/leftovers";
+import { parseSessionFile, sessionFileText, isSession, isRunner, descendants } from "../src/leftovers";
 
 export function test_session_file_round_trip() {
   const l = parseSessionFile("s7", sessionFileText(4242, "windows-pc-01-s7"));
@@ -34,4 +34,22 @@ export function test_descendants() {
   assert(!d.includes(400));
   assert(!d.includes(1));
   assertEq(descendants("", 77).join(","), "77");
+}
+
+// Since the system prompt is in a file, the file names the session.
+export function test_is_session_by_its_prompt_file() {
+  const cmd = "/Users/a/.local/bin/claude -p --input-format stream-json --output-format stream-json --verbose --append-system-prompt-file /Users/a/.crew/prompts/s7.md --resume abc";
+  assert(isSession(cmd, "mac-s7", "s7"));
+  assert(!isSession(cmd, "mac-s70", "s70"));
+  assert(isSession(cmd.replaceAll("/Users/a/.crew/", "C:\\Users\\a\\.crew/"), "mac-s7", "s7"));
+  assert(!isSession("vim /Users/a/.crew/prompts/s7.md", "mac-s7", "s7"));
+}
+
+export function test_is_runner() {
+  assert(isRunner("/Users/a/.crew/versions/v0.10.1/crew runner --log /x/runner.log"));
+  assert(isRunner("crew runner"));
+  assert(isRunner("\"C:\\Users\\a\\.crew\\bin\\crew.exe\" runner --root C:\\Dev"));
+  assert(!isRunner("/Users/a/.crew/bin/crew-supervisor supervise runner --log /x/runner.log"));
+  assert(!isRunner("crew watch"));
+  assert(!isRunner("crew runners"));
 }

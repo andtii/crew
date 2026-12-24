@@ -239,6 +239,8 @@ export type Runner = {
   update?: string; // how its update goes ("" = none asked)
   updateAt?: i64;
   joinedAt?: i64; // when it last came up
+  run?: string; // the process that holds the name: its own mark, new at every start ("" = an older crew, or it said it restarts)
+  runAt?: i64; // when that process was last heard
 };
 
 // One line of a session's transcript, as the runner condensed it from Claude's stream-json.
@@ -375,6 +377,7 @@ export type Session = {
   // whether that cut a turn short.
   comeBack?: i64;
   wasBusy?: bool;
+  lostFrom?: string; // lost: what it was before, for when its runner turns out to hold it still
 };
 
 // A handoff: who passed what to whom, with the notes (crew handoffs).
