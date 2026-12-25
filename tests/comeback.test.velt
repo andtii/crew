@@ -73,6 +73,32 @@ export function test_not_what_somebody_dealt_with() {
   assert(session(st, stopped.id).status !== "queued");
 }
 
+// One that handed over and ran on beside the new coordinator comes back too, after it, and doesn't
+// take the role; also when crew had the coordinator back before it looks.
+export function test_a_former_coordinator_comes_back_beside_the_present_one() {
+  for (const early of [false, true]) {
+    const st = hub();
+    const former = begun(st, "c1", "idle", "coordinator");
+    report(st, "pc", former.id, [], "exited", "", -1.0, "stopped", "", 3);
+    const lead = begun(st, "c2", "working", "coordinator");
+    say(st, OPERATOR, former.id, "one more thing", 4);
+    report(st, "pc", former.id, [], "idle", "", -1.0, "", "", 5);
+    takeCommands(st, "pc");
+    assertEq(coordinatorOf(st)?.id ?? "", lead.id);
+    queueRunnerRestarts(st, "pc", true, OPERATOR, 10 * SEC);
+    takeCommands(st, "pc");
+    up(st, [], 20 * SEC);
+    if (early) {
+      say(st, OPERATOR, lead.id, "go", 21 * SEC);
+      takeCommands(st, "pc");
+    }
+    assertEq(bringBack(st, 40 * SEC), early ? 1 : 2);
+    assertEq(takeCommands(st, "pc").map((c) => c.resume).join(","), early ? "c1" : "c2,c1");
+    assertEq(session(st, former.id).status, "queued");
+    assertEq(coordinatorOf(st)?.id ?? "", lead.id);
+  }
+}
+
 export function test_only_a_forced_one_and_not_for_ever() {
   const st = hub();
   begun(st, "c1", "idle");

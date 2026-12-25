@@ -377,6 +377,7 @@ export type Session = {
   // whether that cut a turn short.
   comeBack?: i64;
   wasBusy?: bool;
+  beside?: bool; // a coordinator that ran beside its project's present one (after a handover)
   lostFrom?: string; // lost: what it was before, for when its runner turns out to hold it still
 };
 
