@@ -102,9 +102,12 @@ export async function test_failed_save_keeps_the_last_state() {
 
 // A slow save (a large state, a busy machine) is followed by a longer pause.
 export function test_save_pause_grows_with_the_save() {
-  assertEq(savePause(5), 500);
-  assertEq(savePause(300), 3000);
-  assertEq(savePause(60000), 10000);
+  assertEq(savePause(5, 1000), 500);
+  assertEq(savePause(300, 1000), 3000);
+  assertEq(savePause(60000, 1000), 10000);
+  // a large state on a fast disk
+  assertEq(savePause(150, 12000000), 5000);
+  assertEq(savePause(150, 90000000), 10000);
 }
 
 // A state that doesn't read back (damaged text) is never written over the good one.
