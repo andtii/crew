@@ -1371,6 +1371,11 @@ export class Store {
         if (theirs !== "" && (was || this.lead(theirs) === to)) {
           return this.cross(from, own, theirs, text, now);
         }
+        // One in no project that wrote to this project's coordinator gets its answer.
+        if (theirs === "" && (this.project(own)?.between ?? "coordinators") === "coordinators" && (this.isLead(from) || this.manages(from)) && this.wroteTo(to, own, now)) {
+          this.emit(now, "msg", from, to, 0, `[from the ${this.projectName(own)} project] ${text}`, "");
+          return null;
+        }
         throw new CrewError(403, `${to} works in ${this.projectName(theirs)}, you in ${this.projectName(own)}: messages stay in their project${theirs !== "" ? ` (${this.projectName(theirs)}'s coordinator takes them: crew send ${theirs}:coordinator "...")` : ""}`);
       }
       // A coordinator that has handed over or restarted: the message goes to whoever coordinates
@@ -1388,6 +1393,11 @@ export class Store {
       this.s.events[this.s.events.length - 1].quiet = true;
     }
     return null;
+  }
+
+  // Whether `name` wrote to `project`'s coordinator from outside in the last two days.
+  private wroteTo(name: string, project: string, now: i64): bool {
+    return this.s.events.some((e) => e.kind === "msg" && e.from === name && e.to === COORDINATOR && (e.project ?? "") === project && e.origin != null && now - e.at < 172800000);
   }
 
   // A message into another project: from a coordinator (or a person's own session) to the other

@@ -104,6 +104,22 @@ export function test_coordinators_write_to_each_other() {
   assert(refused(() => { st.send("pc-s1", "nope:coordinator", "hi", 13); }).includes("no project nope"));
 }
 
+// A person's own session, in no project, asks a coordinator something: it gets the answer.
+export function test_a_coordinator_answers_somebody_in_no_project() {
+  const st = two();
+  st.join("mac-1", "Mac.lan", "darwin", ["mac", "trusted"], "/Users/x", 9);
+  assertEq(st.projectOf("mac-1"), "");
+  assert(refused(() => { st.send("pc-s1", "mac-1", "hello", 10); }).includes("messages stay in their project"));
+  st.send("mac-1", "velt:coordinator", "may /tmp/x go?", 11);
+  assertEq(hears(st, "pc-s1"), "[from outside your project] may /tmp/x go?");
+  st.send("pc-s1", "mac-1", "yes", 12);
+  assertEq(hears(st, "mac-1"), "[from the Velt project] yes");
+  // Only the one it asked, only its coordinator, and not for ever.
+  assert(refused(() => { st.send("pc-s2", "mac-1", "hi", 13); }).includes("messages stay"));
+  assert(refused(() => { st.send("pc-s3", "mac-1", "hi", 13); }).includes("messages stay"));
+  assert(refused(() => { st.send("pc-s1", "mac-1", "hi", 200000000); }).includes("messages stay"));
+}
+
 export function test_between_none_and_ask() {
   const none = two("none");
   assert(refused(() => { none.send("pc-s1", "elmhood:coordinator", "hi", 10); }).includes("no messages between projects"));

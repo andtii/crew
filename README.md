@@ -414,6 +414,8 @@ sees in the repositories, folders and memories, and `--yes` makes them. The dash
   `crew send elmhood:coordinator "..."`, marked with where it came from. `--between` says whether
   they may: `coordinators` (the default), `ask` (each message waits for your yes, as a question on
   the dashboard) or `none`. The stricter of the two projects holds.
+  A session in no project may write to a coordinator (your own do), and that coordinator can answer
+  it by name for two days.
 - **Memories** are per project: `crew memory crew` is your own project's, `crew memory velt/crew`
   another's to read. Sessions write only their own project's; only you change the shared ones.
   A coordinator that hands over is asked to clean them first: the hub names the pull requests and
