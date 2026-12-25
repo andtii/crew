@@ -14,7 +14,7 @@ import { trackWork, workStopped, workResumed, workMoved, workDropped } from "./w
 import { ImageIn, checkImages, validEffort, effortsText } from "./claude";
 import { validCodexEffort, codexEffortsText, codexModel, effortsOf } from "./codex";
 import { shareRefusal, useGrant, askShare, askBack } from "./shares";
-import { CloudStart, ClosedCloud, Store, Runner, Session, Command, Line, CrewError, OPERATOR, COORDINATOR, UsagePolicy, ProfileInfo, UsageWindow, ModelInfo, Task, Agent, LoginRecord, Memory, CoordinatorSetup } from "./store";
+import { CloudStart, ClosedCloud, Store, bareSession, Runner, Session, Command, Line, CrewError, OPERATOR, COORDINATOR, UsagePolicy, ProfileInfo, UsageWindow, ModelInfo, Task, Agent, LoginRecord, Memory, CoordinatorSetup } from "./store";
 
 // Claude Code's permission modes a session can run in. bypassPermissions (the default) only on
 // a runner that allows it: every runner does unless started with --no-bypass.
@@ -2552,10 +2552,26 @@ function cloudLine(cs: CloudStart, now: i64, kind: string, text: string, sub: st
 }
 
 // The cloud start `who` (a cloud session's crew name) belongs to, newest first; or by its c<n>.
+// The session's page says it best: a session may have taken another name since it started, and two
+// may have had the same one.
 export function cloudOf(st: Store, idOrAgent: string): CloudStart | null {
   const all = st.s.cloudStarts ?? [];
   for (let i = all.length - 1; i >= 0; i--) {
-    if (all[i].id === idOrAgent || (all[i].agent !== "" && all[i].agent === idOrAgent)) {
+    if (all[i].id === idOrAgent) {
+      return all[i];
+    }
+  }
+  const a = st.agent(idOrAgent);
+  const page = a != null ? bareSession(a.link ?? "") : "";
+  if (page !== "") {
+    for (let i = all.length - 1; i >= 0; i--) {
+      if (all[i].session !== "" && bareSession(all[i].session) === page) {
+        return all[i];
+      }
+    }
+  }
+  for (let i = all.length - 1; i >= 0; i--) {
+    if (all[i].agent !== "" && all[i].agent === idOrAgent) {
       return all[i];
     }
   }

@@ -145,7 +145,8 @@ function runningSession(st: Store, name: string, project: string): string {
   }
   const c = cloudOf(st, name);
   if (c != null && c.agent !== "" && (c.project ?? "") === project && c.status === "joined") {
-    return c.agent.clone();
+    // The name it was asked for by: the start may still have an older one.
+    return name === c.id ? c.agent.clone() : name.clone();
   }
   throw new CrewError(404, `no session ${name} runs in ${st.projectName(project)}`);
 }

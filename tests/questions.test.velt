@@ -215,6 +215,31 @@ export function test_the_asker_hears_the_operator_itself() {
   assert(refusal(() => { ask(st, w.agent, "May it?", yes, 0, 0, 12, false, ["cloud-8"]); }).includes("no session cloud-8"));
 }
 
+// A cloud session that took another name, while its old one is a second session's as well: the
+// operator's answer reaches the one that asked, not the other, and not only as an event.
+export function test_the_answer_finds_a_renamed_cloud_session() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const one = cloud("c1", "cloud-9", "joined");
+  one.session = "cse_aaa";
+  const two = cloud("c2", "cloud-9", "joined");
+  two.session = "cse_bbb";
+  st.s.cloudStarts = [one, two];
+  st.join("cloud-9", "vm", "linux", ["cloud"], "/x", 1, "", "https://claude.ai/code/session_aaa");
+  // Known by its page even before the start has the new name.
+  const db = st.join("cloud-db", "vm", "linux", ["cloud"], "/x", 2, "", "https://claude.ai/code/session_bbb");
+  assertEq((st.s.cloudStarts ?? []).map((c) => c.agent).join(), "cloud-9,cloud-db");
+  const starts = st.s.cloudStarts ?? [];
+  starts[1].agent = "cloud-9";
+  const q = ask(st, db.name, "May I push?", [optionOf("Yes"), optionOf("No")], 0, 0, 3, true);
+  answer(st, OPERATOR, q.id, 1, "", 4);
+  const q2 = ask(st, "cloud-9", "May I too?", [optionOf("Yes"), optionOf("No")], 0, 0, 5, true, ["cloud-db"]);
+  answer(st, OPERATOR, q2.id, 2, "", 6);
+  const sent = st.commands.filter((c) => c.kind === "cloud-say");
+  assertEq(sent.map((c) => c.session).join(), "c2,c2,c1");
+  assert(sent[0].text.includes("The operator's answer: Yes"), sent[0].text);
+}
+
 // The asker takes back a question whose reason was wrong: nobody is asked any more, and whoever had
 // it hears so. Another session can't; nor is it answered after.
 export function test_withdrawn_by_the_asker() {

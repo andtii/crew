@@ -590,7 +590,7 @@ export class CrewError extends Error {
 }
 
 // A cloud session's id as its claude.ai page has it, from that link or from the id (cse_...).
-function bareSession(s: string): string {
+export function bareSession(s: string): string {
   const at = s.lastIndexOf("/session_");
   const id = at >= 0 ? s.slice(at + 9) : s.startsWith("cse_") ? s.slice(4) : s;
   return id.split("").join("");
@@ -901,8 +901,11 @@ export class Store {
           cs.error = "";
           cs.updated = now;
         }
-        // Back under another name (its new container's): that is who it is now.
-        if (cs.agent !== name && this.agent(cs.agent) == null) {
+        // Back under another name (its new container's): that is who it is now. So too when the name
+        // it had is another session's (they had the same one, and this one took a new name).
+        const old = this.agent(cs.agent);
+        const oldLink = old != null ? old.link ?? "" : "";
+        if (cs.agent !== name && (old == null || (oldLink !== "" && bareSession(oldLink) !== page))) {
           cs.agent = name.split("").join("");
         }
       }
