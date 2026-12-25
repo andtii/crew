@@ -827,11 +827,15 @@ export async function save(path: string, text: string): Promise<string> {
 // How often the saver looks for changes: a burst of changes costs one write.
 const SAVE_EVERY_MS: i64 = 500;
 
-// The pause after a save that took `ms`: ten times as long, so saving never takes more than about
-// a tenth of one core or of the disk, however large the state or busy the machine. At most 10 s:
-// that much is lost if the hub is killed.
-export function savePause(ms: i64): i64 {
-  const p = ms * 10;
+// The pause after a save that took `ms` and wrote `size` characters: ten times as long, so saving
+// never takes more than about a tenth of one core or of the disk, however large the state or busy
+// the machine; and long enough that a large state is written at about 2.4 MB/s, not all of it
+// every few seconds, day and night (24 MB came to most of a terabyte a day). At most 10 s: that
+// much is lost if the hub is killed.
+export function savePause(ms: i64, size: i64): i64 {
+  const slow = ms * 10;
+  const large = size / 2400;
+  const p = slow > large ? slow : large;
   return p < SAVE_EVERY_MS ? SAVE_EVERY_MS : p > 10000 ? 10000 : p;
 }
 
@@ -856,7 +860,7 @@ async function saver(store: shared<Mutex<Store>>, path: string, logPath: string)
       continue;
     }
     const why = await save(path, text);
-    next = nowMs() + savePause(nowMs() - began);
+    next = nowMs() + savePause(nowMs() - began, text.length as i64);
     const before: string = store.with((s) => {
       const was = s.saveError;
       s.saveError = why;
