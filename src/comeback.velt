@@ -4,9 +4,10 @@
 // first. The hub does all of it, so it works with an older runner too.
 //
 // Not brought back: one that somebody stopped or resumed meanwhile, one that never began, a
-// coordinator whose project has another by then, and any after half an hour.
+// coordinator whose project got another meanwhile, and any after half an hour. One that had handed
+// over and ran on beside the present coordinator comes back as any session does.
 
-import { Store, OPERATOR } from "./store";
+import { Store, Session, OPERATOR } from "./store";
 import { ended, runner, session, say, coordinatorOf } from "./fleet";
 
 const WITHIN_MS: i64 = 1800000;
@@ -16,12 +17,23 @@ const TRIAL_MS: i64 = 300000;
 
 // The runner is about to stop its sessions.
 export function markStopped(st: Store, runnerName: string, now: i64): void {
+  const leads: string[] = [];
+  for (const s of st.sessions) {
+    if (coordinatorOf(st, s.project ?? "")?.id === s.id) {
+      leads.push(s.id.clone());
+    }
+  }
   for (const s of st.sessions) {
     if (s.runner === runnerName && !ended(s) && (s.status !== "stopping" || (s.moving ?? "") !== "")) {
       s.comeBack = now;
       s.wasBusy = s.status === "working";
+      s.beside = (s.role ?? "") === "coordinator" && !leads.includes(s.id);
     }
   }
+}
+
+function isLead(s: Session): bool {
+  return (s.role ?? "") === "coordinator" && !(s.beside ?? false);
 }
 
 // Every 30 s. Returns how many it resumed.
@@ -30,7 +42,7 @@ export function bringBack(st: Store, now: i64): i64 {
   for (const lead of [true, false]) {
     for (const s of st.sessions) {
       const at = s.comeBack ?? 0;
-      if (at === 0 || ((s.role ?? "") === "coordinator") !== lead) {
+      if (at === 0 || isLead(s) !== lead) {
         continue;
       }
       if (now - at > WITHIN_MS) {
@@ -56,7 +68,7 @@ export function bringBack(st: Store, now: i64): i64 {
       const busy = s.wasBusy ?? false;
       s.comeBack = undefined;
       // Two coordinators of one project, both stopped: the second finds the first there.
-      if ((s.role ?? "") === "coordinator" && coordinatorOf(st, s.project ?? "") != null) {
+      if (isLead(s) && coordinatorOf(st, s.project ?? "") != null) {
         continue;
       }
       s.exit = "its runner was updated or restarted";
