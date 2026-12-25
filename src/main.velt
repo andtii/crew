@@ -244,6 +244,8 @@ Decisions (a session asks, a person answers, maybe much later):
                                   --for s12,s14: sessions that need the operator's own yes (their
                                   safety check refuses yours): the hub gives them the answer itself
   crew escalate <id> ["note"]     pass a question you got on to a person (after 30m it goes anyway)
+  crew withdraw <id> "<why>"      take back a question you asked (a wrong reason, already settled): nobody
+                                  decides it any more. Ask again when there is a right one
 
 Loose ends (what you still have to follow up; the hub reminds you with REMIND lines):
   crew todo                       yours: workers waiting for you, questions to you, results of tasks
@@ -1542,6 +1544,16 @@ async function run(argv: string[]): Promise<void> {
       const id = parseInt(a.positionals[1].replace(/^q/, ""), 10);
       const q = JSON.parse<Question>(await call({ op: "escalate", as: whoAmI(asFlag), id: id as i64, text: a.positionals.slice(2).join(" ") }));
       console.log(`q${q.id} passed on to a person: held on the dashboard; the answer goes to ${q.from} and to you`);
+      return;
+    }
+    case "withdraw": {
+      // crew withdraw <id> "<why>": the asker takes its question back.
+      if (a.positionals.length < 3) {
+        throw new UsageError(`crew withdraw <question id> "<why>"`);
+      }
+      const id = parseInt(a.positionals[1].replace(/^q/, ""), 10);
+      const q = JSON.parse<Question>(await call({ op: "withdraw", as: whoAmI(asFlag), id: id as i64, text: a.positionals.slice(2).join(" ") }));
+      console.log(`q${q.id} withdrawn: ${q.answer}`);
       return;
     }
     case "questions": {

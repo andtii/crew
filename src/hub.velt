@@ -33,7 +33,7 @@ import { PrState, TreeInfo, TreeSeen, QuestionOption, Share, ProjectRepo, repoKe
 import { Vault } from "./vault";
 import { secretOp, secretsDue, secretsShown } from "./secrets";
 import { withoutOutsiders, doubtful, writers, Insiders } from "./outsiders";
-import { ask, answer, getQuestion, decideDue, escalate, askRelay } from "./questions";
+import { ask, answer, getQuestion, decideDue, escalate, withdraw, askRelay } from "./questions";
 import { listed } from "./memories";
 import { projectRows, addProject, setProject, patchProject, archiveProject, copyMemory, copyStart, removeProject, moveTo, makeCoordinator, needProject, ProjectPatch } from "./projects";
 import { planSetup, applySetup, SetupPlan } from "./setup";
@@ -468,6 +468,8 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       return ok(ask(st, need(r.as, "name"), r.text ?? "", r.options ?? [], r.recommend ?? 0, r.decideAfter ?? 0, now, r.person ?? false, r.ids ?? []));
     case "escalate":
       return ok(escalate(st, need(r.as, "name"), r.id ?? 0, r.text ?? "", now));
+    case "withdraw":
+      return ok(withdraw(st, need(r.as, "name"), r.id ?? 0, r.text ?? "", now));
     case "answer": {
       const q = answer(st, need(r.as, "name"), r.id ?? 0, r.choice ?? 0, r.text ?? "", now, r.ids ?? null);
       tidyAnswered(st, q, now);

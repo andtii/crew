@@ -326,7 +326,7 @@ export type Question = {
     recommended: number; // 1-based, 0 none
     at: number;
     decideAt: number;
-    status: 'open' | 'answered' | 'decided';
+    status: 'open' | 'answered' | 'decided' | 'withdrawn';
     answer: string;
     choice: number;
     answeredBy: string;

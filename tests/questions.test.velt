@@ -1,6 +1,6 @@
 import { emptyState, Store, OPERATOR, CloudStart } from "../src/store";
 import { runnerJoin, spawnSession, report, wakeIdle } from "../src/fleet";
-import { ask, answer, decideDue, openQuestions, optionOf, durationMs, spoken, escalate, forPerson, getQuestion } from "../src/questions";
+import { ask, answer, decideDue, openQuestions, optionOf, durationMs, spoken, escalate, withdraw, forPerson, getQuestion } from "../src/questions";
 import { conditions } from "../src/alerts";
 import { claudeArgs } from "../src/claude";
 
@@ -213,6 +213,34 @@ export function test_the_asker_hears_the_operator_itself() {
   assertEq(st.commands.filter((c) => c.kind === "cloud-say").length, 2);
   assert(lastTurn(st, w.id).includes("gave this answer to cloud-9 itself"));
   assert(refusal(() => { ask(st, w.agent, "May it?", yes, 0, 0, 12, false, ["cloud-8"]); }).includes("no session cloud-8"));
+}
+
+// The asker takes back a question whose reason was wrong: nobody is asked any more, and whoever had
+// it hears so. Another session can't; nor is it answered after.
+export function test_withdrawn_by_the_asker() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0);
+  const lead = spawnSession(st, OPERATOR, "mac", null, "", "lead", "", "", "", 1, "", false, "coordinator");
+  const w = spawnSession(st, lead.agent, "mac", null, "", "work", "", "", "", 1);
+  const other = spawnSession(st, lead.agent, "mac", null, "", "other", "", "", "", 1);
+  const q = ask(st, w.agent, "Drop 3.8?", [optionOf("Yes"), optionOf("No")], 1, 1 * H, 2);
+  assertEq(q.to ?? "", lead.agent);
+  escalate(st, lead.agent, q.id, "", 3);
+  assert(conditions(st, 4).some((c) => c.key === `question:q${q.id}`));
+  assert(refusal(() => { withdraw(st, other.agent, q.id, "no", 4); }).includes("withdraws it"));
+  assert(refusal(() => { withdraw(st, w.agent, q.id, " ", 4); }).includes("say why"));
+  withdraw(st, w.agent, q.id, "3.8 is gone already", 5);
+  const now = getQuestion(st, q.id);
+  assertEq(`${now.status} ${now.answer} ${now.answeredBy === w.agent}`, "withdrawn 3.8 is gone already true");
+  assert(!conditions(st, 6).some((c) => c.key === `question:q${q.id}`));
+  const e = st.s.events[st.s.events.length - 1];
+  assert((e.to ?? "") === lead.agent && e.text.includes("is withdrawn by"));
+  assertEq(decideDue(st, 2 * H), 0);
+  assert(refusal(() => { answer(st, OPERATOR, q.id, 1, "", 7); }).includes("already withdrawn"));
+  // The coordinator may, for one that is gone; the asker hears it.
+  const q2 = ask(st, w.agent, "And 3.9?", [], 0, 0, 8, true);
+  withdraw(st, lead.agent, q2.id, "settled", 9);
+  assertEq(st.s.events[st.s.events.length - 1].to ?? "", w.agent);
 }
 
 function cloud(id: string, agent: string, status: string): CloudStart {

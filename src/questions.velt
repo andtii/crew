@@ -258,6 +258,41 @@ export function answer(st: Store, who: string, id: i64, choice: i64, text: strin
   return q;
 }
 
+// The asker takes its question back (its reason was wrong, or it is settled): nobody decides it any
+// more. Its project's coordinator may too (the asker may be gone), and the operator.
+export function withdraw(st: Store, who: string, id: i64, why: string, now: i64): Question {
+  const q = getQuestion(st, id);
+  if (q.status !== "open") {
+    throw new CrewError(409, `q${id} is already ${q.status}: ${q.answer}`);
+  }
+  const lead = coordinatorOf(st, q.project ?? "");
+  if (who !== q.from && who !== OPERATOR && (lead == null || lead.agent !== who)) {
+    throw new CrewError(403, `q${id} is ${q.from}'s: it, its project's coordinator or the operator withdraws it`);
+  }
+  if (q.tidy != null) {
+    throw new CrewError(409, `q${id} is crew's own about folders: answer it instead`);
+  }
+  if (why.trim() === "") {
+    throw new CrewError(400, `say why: crew withdraw ${id} "<why>"`);
+  }
+  q.status = "withdrawn";
+  q.choice = 0;
+  q.answer = why.trim();
+  q.answeredBy = who;
+  q.answeredAt = now;
+  // Whoever has it before them, or passed it on, needn't think about it any more; nor the asker
+  // wait, when somebody else took it back.
+  const told: string[] = [];
+  // With a person: an open dashboard looks again when something happened.
+  for (const name of [(q.to ?? "") === "" ? OPERATOR : q.to ?? "", q.escalatedBy ?? "", q.from]) {
+    if (name !== "" && name !== "crew" && name !== who && !told.includes(name)) {
+      told.push(name.clone());
+      st.emit(now, "answer", who, name, 0, `q${id} (${q.question}) is withdrawn by ${who}, nothing to decide: ${q.answer}`);
+    }
+  }
+  return q;
+}
+
 // Passes a question on to a person, with what the passer knows.
 export function escalate(st: Store, who: string, id: i64, note: string, now: i64): Question {
   const q = getQuestion(st, id);
