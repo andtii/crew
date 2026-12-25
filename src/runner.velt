@@ -1979,13 +1979,18 @@ async function routineCall(o: RunnerOptions, c: Command, now: Offer, trigger: st
     env2.set("CLAUDE_CONFIG_DIR", p.dir);
   }
   const child = spawnChild(exe.program, args, { cwd: o.home, env: env2, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
-  await child.write(instructions(trigger, env, c.dir, c.model, c.text, Date.now() as i64));
-  await child.closeStdin();
-  const out = await timeout(readAll(child), 300000);
+  let out = "";
+  let why = "";
   try {
-    await child.wait();
+    await child.write(instructions(trigger, env, c.dir, c.model, c.text, Date.now() as i64));
+    await child.closeStdin();
+    out = await timeout(readAll(child), 300000);
   } catch (e) {
-    // its answer is what counts
+    why = e.message;
+  }
+  await endChild(child);
+  if (why !== "") {
+    throw new Error(why);
   }
   return parseOutcome(out, trigger, env);
 }
@@ -2050,14 +2055,17 @@ async function cloudSay(o: RunnerOptions, c: Command, now: Offer): Promise<void>
     why = "";
     try {
       const child = spawnChild(exe.program, args, { cwd: o.home, env: env2, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-      const out = await timeout(readAll(child), 120000);
-      let code: i64 = -1;
+      let out = "";
+      let late = "";
       try {
-        code = await child.wait();
+        out = await timeout(readAll(child), 120000);
       } catch (e) {
-        // its answer is what counts
+        late = e.message;
       }
-      if (code !== 0 || !sentOk(out)) {
+      const code = await endChild(child);
+      if (late !== "") {
+        why = `could not send to the cloud session: ${late}`;
+      } else if (code !== 0 || !sentOk(out)) {
         why = `could not send to the cloud session: ${clip(out.trim().split("\n")[0], 300)}`;
       }
     } catch (e) {
@@ -2074,6 +2082,24 @@ async function cloudSay(o: RunnerOptions, c: Command, now: Offer): Promise<void>
   } catch (e) {
     // the hub hears of it next time, or not
   }
+}
+
+/// Waits for a child that has said all it will, ends one that hangs, and gives its pipes back: each
+/// one kept is an open file, and a Mac allows a process 256 (one runner ran out after a day of
+/// cloud starts and messages, and could start nothing more). Its exit code, -1 when not known.
+export async function endChild(child: ChildProcess): Promise<i64> {
+  let code: i64 = -1;
+  try {
+    code = await timeout(child.wait(), 10000);
+  } catch (e) {
+    await killTree(child, "SIGKILL");
+  }
+  try {
+    child.close();
+  } catch (e) {
+    // closed
+  }
+  return code;
 }
 
 async function readAll(child: ChildProcess): Promise<string> {
