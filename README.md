@@ -91,6 +91,9 @@ pwsh -File install.ps1 -Tags windows,maintainer,github [-Hub <hub-host>:4747] [-
   answer can go to it from you: `crew ask "May it run the release?" "Yes" "No" --for s12` asks you,
   and the hub gives s12 your answer as a turn of its own. On the dashboard, a question that names
   other sessions (`s12`) has a tick for each: tick those that should hear it from you too.
+- A session whose question turned out wrong takes it back: `crew withdraw <id> "<why>"` (its
+  project's coordinator can too). It leaves your list, and stands struck through, with the reason,
+  under what was decided recently.
 
 Sessions started before the install need nothing either: every `crew` command finds its session
 from `CLAUDE_CODE_SESSION_ID`, which Claude Code sets in its shells, and registers it on first use.

@@ -288,7 +288,7 @@ export type Question = {
   recommended: i64; // 1-based, 0 = none
   at: i64;
   decideAt: i64; // 0 = held until someone answers; else decided with the recommendation then
-  status: string; // open | answered | decided
+  status: string; // open | answered | decided | withdrawn (`answer` says why)
   answer: string;
   choice: i64; // the option taken (1-based), 0 = a free answer
   answeredBy: string;

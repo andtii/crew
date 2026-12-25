@@ -244,9 +244,9 @@ export function NeedsCard(project: string | null) {
                     </summary>
                     {recent.map((q) => (
                         <div key={q.id} class="q-done">
-                            <span class="dim">{short(q.from)}:</span> {q.question}
+                            <span class="dim">{short(q.from)}:</span> {q.status === 'withdrawn' ? <s>{q.question}</s> : q.question}
                             <div>
-                                <b>{q.answer}</b> <span class="dim">{q.status === 'decided' ? 'decided itself' : `by ${short(q.answeredBy)}`}, {ago(q.answeredAt, now.value)} ago</span>
+                                <b>{q.answer}</b> <span class="dim">{q.status === 'decided' ? 'decided itself' : `${q.status === 'withdrawn' ? 'withdrawn ' : ''}by ${short(q.answeredBy)}`}, {ago(q.answeredAt, now.value)} ago</span>
                             </div>
                         </div>
                     ))}
