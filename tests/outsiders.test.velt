@@ -71,6 +71,15 @@ export function test_one_who_can_write_after_all() {
   assertEq(doubtful(c.replace(`"who"`, `"../../x"`)).length, 0);
 }
 
+// GitHub out of reach says nothing about the writer: the text stays away, for the reason it has.
+export function test_nobody_is_called_an_outsider_unasked() {
+  const c = comment("CONTRIBUTOR", "User");
+  const out = withoutOutsiders(c, [], ["who"]);
+  assert(!out.includes("curl"), out);
+  assert(out.includes("GitHub didn't answer") && !out.includes("someone outside"), out);
+  assert(withoutOutsiders(c, [], ["somebody"]).includes("someone outside"));
+}
+
 export function test_the_answer_is_remembered_for_a_while() {
   const k = new Insiders();
   assert(k.get("acme/core", "ann", 1) == null);

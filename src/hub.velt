@@ -32,7 +32,7 @@ import { ledgerEvent, prRows, markPr, parseSyncPage, mergeSync, dueTextOf, SYNC_
 import { PrState, TreeInfo, TreeSeen, QuestionOption, Share, ProjectRepo, repoKey } from "./store";
 import { Vault } from "./vault";
 import { secretOp, secretsDue, secretsShown } from "./secrets";
-import { withoutOutsiders, doubtful, writers, Insiders } from "./outsiders";
+import { withoutOutsiders, doubtful, writers, Insiders, Asked } from "./outsiders";
 import { ask, answer, getQuestion, decideDue, escalate, withdraw, askRelay } from "./questions";
 import { listed } from "./memories";
 import { projectRows, addProject, setProject, patchProject, archiveProject, copyMemory, copyStart, removeProject, moveTo, makeCoordinator, needProject, ProjectPatch } from "./projects";
@@ -1050,7 +1050,8 @@ export async function startHub(port: number, dataPath: string, token: string, gh
         return new Response("no project has this repository\n");
       }
       const unsure = doubtful(sent);
-      const body = withoutOutsiders(sent, unsure.length > 0 ? await writers(insiders.clone(), source, unsure) : []);
+      const asked: Asked = unsure.length > 0 ? await writers(insiders.clone(), source, unsure) : { inside: [], unknown: [] };
+      const body = withoutOutsiders(sent, asked.inside, asked.unknown);
       const event = req.headers.get("x-github-event") ?? "";
       const line = describe(event, body);
       const self = setting("CREW_GITHUB_SELF");
