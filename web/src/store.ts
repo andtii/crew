@@ -277,7 +277,6 @@ export const activeAlerts = computed(() => {
 });
 export const unackedAlerts = computed(() => activeAlerts.value.filter((a) => !a.acked));
 export const liveRunners = computed(() => st.runners.filter((r) => now.value - r.lastSeen < 90000));
-export const activeSessions = computed(() => sessions.value.filter((s) => !ended(s)));
 /** The repository a project's `#n` means: its own, else the hub's. */
 export const repoOf = (project: string): string => (project ? projectOf(project)?.repo ?? '' : st.repo);
 export const repo = computed(() => repoOf(ui.project));
