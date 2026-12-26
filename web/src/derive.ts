@@ -104,7 +104,7 @@ export function peopleOf(project: string): Person[] {
 
 /** "10 working", "2 idle", "quiet": a project in the sidebar. */
 export function pulse(project: string): string {
-    const ps = peopleOf(project).filter((p) => p.kind !== 'cloud');
+    const ps = peopleOf(project);
     const working = ps.filter((p) => p.tone === 'ok').length;
     return working > 0 ? `${working} working` : ps.length > 0 ? `${ps.length} idle` : 'quiet';
 }

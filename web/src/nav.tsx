@@ -1,7 +1,7 @@
 // The sidebar: Home, each project with its pages, and what all of them share. On tablets and phones
 // the same choices are a bar on top (a project picker and its pages) and, on phones, tabs below.
 
-import { reposOf, st, ui, now, agents, openProjects, tasks, activeSessions, repo, placeIn, navOpen, expandProject, type View } from './store';
+import { reposOf, st, ui, now, agents, openProjects, tasks, repo, placeIn, navOpen, expandProject, type View } from './store';
 import { tileOf, pulse, needs, needsOf, loose, peopleOf, cloudsOf, prNote, fleetFull, memoriesOf, NO_PROJECT, type Tile as TileInfo } from './derive';
 import { liveness } from './util';
 import { push, showPush } from './push';
@@ -14,17 +14,19 @@ export const Conn = () => (
     </span>
 );
 
-type Page = { view: View; label: string; short: string; note: string; due?: boolean };
+type Page = { view: View; label: string; short: string; note: string; due?: boolean; hint?: string };
 
 /** A project's pages with what is in each ('' = a hub without projects). */
 export function pages(project: string): Page[] {
     const pr = prNote(project);
-    const live = project ? peopleOf(project).filter((p) => p.kind !== 'cloud').length : activeSessions.value.length;
+    // As many as the page lists: those on machines and those in the cloud.
+    const here = (project || st.projects.length === 0 ? [project] : ['', ...openProjects.value.map((x) => x.row.id)]).flatMap(peopleOf);
+    const clouds = here.filter((p) => p.kind === 'cloud').length;
     const open = (project ? st.tasks.filter((t) => (t.project ?? '') === project) : tasks.value).filter((t) => t.status === 'open').length;
     const mems = memoriesOf(project).flatMap((g) => g.items).filter((m) => m.updated > 0 && (project === '' || m.project === project)).length;
     return [
         { view: project ? 'overview' : 'home', label: 'Overview', short: 'Overview', note: '' },
-        { view: 'sessions', label: 'Sessions', short: 'Sessions', note: String(live) },
+        { view: 'sessions', label: 'Sessions', short: 'Sessions', note: String(here.length), hint: clouds > 0 ? `${here.length - clouds} on machines, ${clouds} in the cloud` : '' },
         { view: 'tasks', label: 'Tasks', short: 'Tasks', note: String(open) },
         { view: 'prs', label: 'Pull requests', short: 'PRs', note: pr.due > 0 ? `${pr.due} due` : pr.open > 0 ? String(pr.open) : '', due: pr.due > 0 },
         { view: 'messages', label: 'Messages', short: 'Messages', note: '' },
@@ -38,7 +40,7 @@ const NeedsBadge = () => needs.value.length > 0 && <span class="chip c-bad" titl
 
 const PageLink = (p: Page, project: string, cls = 'nav-sub') =>
     To(
-        { view: p.view, project, class: `${cls} ${ui.view === p.view && ui.project === project ? 'on' : ''}`, current: ui.view === p.view && ui.project === project },
+        { view: p.view, project, title: p.hint || undefined, class: `${cls} ${ui.view === p.view && ui.project === project ? 'on' : ''}`, current: ui.view === p.view && ui.project === project },
         <>
             <span class="grow">{p.label}</span>
             {p.note && <span class={`xs ${p.due ? 'warn' : 'dim'}`}>{p.note}</span>}
