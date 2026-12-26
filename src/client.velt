@@ -427,6 +427,15 @@ export function hubList(setting: string): string[] {
 // How long a choice among several addresses holds before it is checked again.
 const PICK_MS: i64 = 300000;
 
+/** Whether the hub answers something short right now, on a connection of its own. */
+export async function hubAnswers(): Promise<bool> {
+  try {
+    return await reachable(await hubUrl(false));
+  } catch (e) {
+    return false;
+  }
+}
+
 export async function hubUrl(fresh: bool): Promise<string> {
   const list = hubList(setting("CREW_HUB"));
   if (list.length === 1) {

@@ -36,7 +36,7 @@ import {
   UsageError, ClosedError, onlyOptions, call, hubUrl, profileName, whoAmI, tagsSetting, derivedName, defaultName, rememberName, forgetName, readSeq, writeSeq, home, writeWatch, readWatch, forgetWatch, clock,
 } from "./client";
 import { cwd } from "velt/process";
-import { setting } from "./client";
+import { setting, hubAnswers } from "./client";
 import { existsSync as fileExists, writeFileSync } from "velt/fs";
 
 import { VERSION } from "./version";
@@ -2253,6 +2253,7 @@ async function run(argv: string[]): Promise<void> {
       const until = (Date.now() as i64) + minutes * 60000;
       let since = readSeq(me);
       let failures = 0;
+      let lost = false; // the poll before this one got no answer from a hub that was there
       const held: string[] = [];
       // One watch per session: a newer one (started after a hub restart, or twice by mistake)
       // replaces this one, so no event arrives twice (crew#48).
@@ -2269,6 +2270,7 @@ async function run(argv: string[]): Promise<void> {
         try {
           const p = await poll(me, since, 25);
           failures = 0;
+          lost = false;
           const s = seen(since, p.events, p.last);
           // A quiet broadcast doesn't wake the session by itself: it waits for the next line that
           // does (or the end of this watch, at most 29 minutes).
@@ -2293,6 +2295,13 @@ async function run(argv: string[]): Promise<void> {
             forgetWatch(me);
             console.log(`CLOSED at ${clock(Date.now() as i64)}: ${e.message}`);
             return;
+          }
+          // The network now and then drops the connections that wait, all at once, while new ones
+          // work: the hub isn't down, so ask again (from the same event on: nothing is missed)
+          // and wake nobody. Twice in a row is said.
+          if (failures === 0 && !lost && e.message.includes("timed out") && await hubAnswers()) {
+            lost = true;
+            continue;
           }
           failures++;
           if (failures === 1) console.log(`HUB DOWN at ${clock(Date.now() as i64)}: ${e.message} (retrying)`);
