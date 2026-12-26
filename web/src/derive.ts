@@ -54,9 +54,14 @@ const agentOf = (name: string) => (name ? st.agents.find((a) => a.name === name)
 
 export const sessionTone = (s: Session): Tone => (ended(s) ? (s.status === 'exited' ? 'off' : 'bad') : ['working', 'starting', 'cloud'].includes(s.status) ? 'ok' : 'warn');
 
+/** What a session is called. One without a name ("continues s720") goes by what it says it does. */
+export function nameOf(s: Session): string {
+    return (/^continues [\w-]+$/.test(s.title.trim()) && agentOf(s.agent)?.status) || about(s.title);
+}
+
 /** What a session says it is doing: its crew status, else its title. */
 export function doing(s: Session): string {
-    return agentOf(s.agent)?.status || (s.role === 'coordinator' ? '' : about(s.title));
+    return agentOf(s.agent)?.status || (s.role === 'coordinator' ? '' : nameOf(s));
 }
 
 /** Cloud sessions that are there or on their way (started by crew, or joined on their own). */
@@ -80,7 +85,7 @@ export function peopleOf(project: string): Person[] {
     // Its `crew watch` stopped: the crew no longer reaches it until it starts the watch again.
     const lapsed = (name: string) => { const a = st.agents.find((x) => x.name === name); return a ? liveness(a, now.value) === 'lapsed' : false; };
     const out: Person[] = st.sessions.filter((s) => (s.project ?? '') === project && !ended(s)).map((s) => ({
-        key: s.id, name: s.id, kind: 'session', where: `${OS_SHORT[s.os] ?? s.os}${s.agent && lapsed(s.agent) ? ', watch stopped' : ''}`, machine: s.runner, title: s.role === 'coordinator' ? 'Coordinator' : about(s.title), text: doing(s), tone: sessionTone(s), at: s.updated,
+        key: s.id, name: s.id, kind: 'session', where: `${OS_SHORT[s.os] ?? s.os}${s.agent && lapsed(s.agent) ? ', watch stopped' : ''}`, machine: s.runner, title: s.role === 'coordinator' ? 'Coordinator' : nameOf(s), text: doing(s), tone: sessionTone(s), at: s.updated,
     }));
     for (const c of cloudsOf(project)) {
         const live = c.agent ? liveness(c.agent, now.value) === 'live' : true;

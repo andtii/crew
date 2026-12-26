@@ -187,6 +187,8 @@ Profiles on this machine (one per Claude or ChatGPT subscription; the runner her
                                   Codex model (or none --engine codex) is the default of Codex sessions
   crew log <session> [--since n] [--follow]   its transcript (--follow: until it waits for input or ends)
   crew say <session> <text>       its next turn (resumes a session that ended)
+  crew name <session> <name>      what it is called in lists, instead of its brief's first line; one that
+                                  takes over from it keeps the name (cloud sessions too)
   crew interrupt <session>        stop its current turn
   crew stop <session>             end it (it finishes the step it is in; killed after 15 s)
   crew kill <session>             end it now (its process tree; crew say resumes it later)
@@ -1147,7 +1149,7 @@ async function run(argv: string[]): Promise<void> {
   }
   const asFlag = a.get("as");
   // Only commands that take part register the session; looking (who, tasks, show, wait) doesn't.
-  if (["status", "post", "claim", "note", "done", "fail", "unclaim", "cancel", "assign", "send", "inbox", "watch", "spawn", "say", "interrupt", "stop", "kill", "handoff", "relieve", "project"].includes(cmd)) {
+  if (["status", "post", "claim", "note", "done", "fail", "unclaim", "cancel", "assign", "send", "inbox", "watch", "spawn", "say", "name", "interrupt", "stop", "kill", "handoff", "relieve", "project"].includes(cmd)) {
     await registerSession(asFlag);
   }
   switch (cmd) {
@@ -1859,6 +1861,12 @@ async function run(argv: string[]): Promise<void> {
     }
     case "kill":
     case "interrupt":
+    case "name": {
+      if (a.positionals.length < 3) throw new UsageError("crew name <session> <name>");
+      const r = JSON.parse<{ session: string }>(await call({ op: "rename", as: whoAmI(asFlag), session: a.positionals[1], title: rest(a, 2) }));
+      console.log(`${r.session} is called: ${rest(a, 2)}`);
+      return;
+    }
     case "stop": {
       const s = JSON.parse<Session>(await call({ op: cmd, as: whoAmI(asFlag), session: sessionArg(a) }));
       console.log(sessionLine(s));

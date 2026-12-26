@@ -4,7 +4,7 @@ import { MODES, ended, modelLabel, sessionModel, cloudUrl, cloudAsSession, sessi
 import { reposOf, st, ui, tr, sp, talk, now, liveRunners, act, refresh, spawnSession, backToSessions, sayToSession, CLOUD, go, onPaste, onDrop, dropImage, toBottom, type SessTab, modelChoices, effortChoices, openProjects, projectOf, moveWho, coordinatorOf, said, loadMessages } from '../store';
 import { about, ago, osLabel, money, liveness } from '../util';
 import { Icon, Header, ProjectField, Tile, Chip, Seg, To } from '../ui';
-import { tileOf, ownOf, joinedOf, isCloud, sessionTone, startMemories, memoryName, chars, short, NO_PROJECT, type Tile as TileInfo } from '../derive';
+import { tileOf, ownOf, nameOf, joinedOf, isCloud, sessionTone, startMemories, memoryName, chars, short, NO_PROJECT, type Tile as TileInfo } from '../derive';
 import { Markdown } from '../markdown';
 import { MessageRow } from './messages';
 import { PreviewRow, PreviewForm, previewOver, portsIn } from '../previews';
@@ -132,7 +132,7 @@ export function Sessions() {
                 <span class={`dot tone-${sessionTone(s)}`} />
                 <span class="sid mono" title={s.agent}>{s.role === 'own' ? '' : s.id}</span>
                 <span class="grow">
-                    <span class={`sess-title ${lead ? 'is-lead' : ''}`} title={s.title}>{lead ? 'Coordinator' : s.role === 'own' ? <span class="mono sm">{s.id}</span> : about(s.title) || '(untitled)'}</span>
+                    <span class={`sess-title ${lead ? 'is-lead' : ''}`} title={s.title}>{lead ? 'Coordinator' : s.role === 'own' ? <span class="mono sm">{s.id}</span> : nameOf(s) || '(untitled)'}</span>
                     <span class={`sess-meta ${s.wantModel || hot ? 'warn' : ''}`} title={s.wantModel ? `Asked ${modelLabel(s.wantModel)}; its week is used up` : hot ? 'Its context is close to the limit where crew asks it to hand over' : undefined}>
                         {metaOf(s)}
                     </span>
@@ -146,7 +146,7 @@ export function Sessions() {
         // Under Ended: all of them, newest first, with nothing to fold.
         if (scope === 'ended') return <>{g.over.slice(0, 200).map((s) => Row(s, 0))}</>;
         const open = ui.endedOpen.includes(g.id) || g.over.some((s) => s.id === ui.session);
-        const names = g.over.slice(0, 3).map((s) => about(s.title) || s.id).join(', ');
+        const names = g.over.slice(0, 3).map((s) => nameOf(s) || s.id).join(', ');
         const cost = g.over.reduce((n, s) => n + s.cost, 0);
         return (
             <>
@@ -813,7 +813,7 @@ function Detail(cur: Session, workers: Session[]) {
     const WorkerRow = (w: Session) => (
                         <div key={w.id} class="worker">
                             <button class="linkish" onClick={() => go('sessions', w.id)}>
-                                <span class="mono dim">{w.id}</span> <span title={w.title}>{about(w.title)}</span>
+                                <span class="mono dim">{w.id}</span> <span title={w.title}>{nameOf(w)}</span>
                             </button>
                             <span class={`chip st-${w.status}`}>{STATUS_TEXT[w.status] ?? w.status}</span>
                             <span class="dim">{w.profile || 'default'} · {money(w.cost)}{(w.context ?? 0) > 0 ? ` · ${tok(w.context ?? 0)}` : ''}</span>
@@ -878,6 +878,10 @@ function Detail(cur: Session, workers: Session[]) {
         </button>
     );
     const movable = st.projects.length > 0 && openProjects.value.some((x) => x.row.id !== cur.project);
+    const giveName = () => {
+        const name = prompt(`What should ${cur.id} be called?`, nameOf(cur))?.trim();
+        if (name) act('rename', { session: cur.id, title: name }).then(refresh);
+    };
     const handOver = () => confirm(live ? `Hand ${cur.id} over now, from its transcript?` : `Continue ${cur.id}'s work in a new session?`) && act('relieve', { session: cur.id, force: true }).then(refresh);
     return (
         <div class="detail">
@@ -888,7 +892,7 @@ function Detail(cur: Session, workers: Session[]) {
                     </button>
                     <span class="mono dim">{cur.id}</span>
                     <h2 class="detail-title" title={cur.title}>
-                        {cur.role === 'coordinator' ? `${projectOf(cur.project)?.name ?? ''} coordinator`.trim().replace(/^c/, 'C') : about(cur.title) || '(untitled)'}
+                        {cur.role === 'coordinator' ? `${projectOf(cur.project)?.name ?? ''} coordinator`.trim().replace(/^c/, 'C') : nameOf(cur) || '(untitled)'}
                     </h2>
                     <span class={`chip st-${cur.status}`}>{STATUS_TEXT[cur.status] ?? cur.status}</span>
                     <span class="top-actions">
@@ -908,6 +912,9 @@ function Detail(cur: Session, workers: Session[]) {
                                         Open on claude.ai {Icon('external', 12)}
                                     </a>
                                 )}
+                                <button role="menuitem" title="What it is called in lists" onClick={giveName}>
+                                    Rename
+                                </button>
                                 {live && (
                                     <button role="menuitem" title="It finishes or undoes its step, pushes, reports, and leaves the crew" onClick={() => confirm(`Stop ${cur.id}? It pushes its work, reports and leaves the crew.`) && act('stop', { session: cur.id })}>
                                         Stop (it pushes, reports and leaves)
@@ -934,6 +941,11 @@ function Detail(cur: Session, workers: Session[]) {
                                 <button role="menuitem" onClick={handOver}>
                                     {live ? 'Hand over now, from its transcript' : 'Continue in a new session'}
                                 </button>
+                                {cur.role !== 'coordinator' && (
+                                    <button role="menuitem" title="What it is called in lists; one that takes over from it keeps the name" onClick={giveName}>
+                                        Rename
+                                    </button>
+                                )}
                                 {live && cur.role !== 'coordinator' && !coordinatorOf(cur.project ?? '') && (
                                     <button role="menuitem" title="What is sent to the coordinator reaches it" onClick={() => act('coordinator-set', { session: cur.id }).then(refresh)}>
                                         Make it the coordinator

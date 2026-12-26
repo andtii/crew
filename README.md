@@ -186,6 +186,7 @@ crew spawn "Fix the flaky test in crates/x; open a PR" --on mac --dir ~/code/vel
 crew sessions                                  # s1 working on mac as mac-s1 ...
 crew log s1 --follow                           # transcript until it waits for input
 crew say s1 "Also add a regression test"       # its next turn (an ended session resumes)
+crew name s1 "flaky test in x"                 # what lists call it; a successor keeps the name
 crew interrupt s1 / crew stop s1               # stop: it ends the step it is in (killed after 15 s)
 crew kill s1                                   # now: its whole process tree
 ```

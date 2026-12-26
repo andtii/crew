@@ -10,7 +10,7 @@ import { countCost, countTurn, countStarted, countHandoff } from "./stats";
 import { routineRules, routineText } from "./routine";
 import { modelFor, modelOutUntil, familyOf, scopedFamily, modelLabel, plainModel, windowName, withSeen, newestId, plainId } from "./models";
 import { cloudBrief, sessionUrl } from "./cloudstart";
-import { trackWork, workStopped, workResumed, workMoved, workDropped } from "./work";
+import { trackWork, workStopped, workResumed, workMoved, workDropped, workNamed } from "./work";
 import { ImageIn, checkImages, validEffort, effortsText } from "./claude";
 import { validCodexEffort, codexEffortsText, codexModel, effortsOf } from "./codex";
 import { shareRefusal, useGrant, askShare, askBack } from "./shares";
@@ -1482,6 +1482,43 @@ export function stop(st: Store, who: string, id: string, now: i64): Session {
   return s;
 }
 
+// The most of a name that lists have room for.
+const NAME_MAX: i64 = 80;
+
+// Gives a session (or a cloud session) a name of its own, in place of the first line of its brief;
+// the task crew keeps for it is called the same, and a successor carries it on.
+export function rename(st: Store, who: string, id: string, title: string, now: i64): string {
+  const name = firstLine(title, NAME_MAX);
+  if (name === "") {
+    throw new CrewError(400, "a name can't be empty");
+  }
+  const here = st.sessions.find((x) => x.id === id || x.agent === id) ?? null;
+  const cs = here == null ? cloudOf(st, id) : null;
+  let sid = "";
+  if (cs != null) {
+    const lead = coordinatorOf(st, cs.project ?? "");
+    if (who !== OPERATOR && who !== cs.by && who !== cs.agent && (lead == null || lead.agent !== who)) {
+      throw new CrewError(403, `only ${cs.by} (who started it), the coordinator, itself or the operator names ${cs.id}`);
+    }
+    cs.title = ownCopy(name);
+    sid = ownCopy(cs.id);
+  } else {
+    const s = session(st, id);
+    mayControl(st, s, who);
+    s.title = ownCopy(name);
+    sid = ownCopy(s.id);
+  }
+  workNamed(st, sid, name);
+  st.emit(now, "session.named", who, OPERATOR, 0, `${sid} is called: ${name}`);
+  st.dirty = true;
+  return sid;
+}
+
+// Whether a title says nothing but whose work it continues ("continues s720").
+function bare(title: string): bool {
+  return title.startsWith("continues ") && aboutOf(title) === "";
+}
+
 // Ends a session at once: its process tree is killed, its turn is lost (it can still be resumed).
 export function kill(st: Store, who: string, id: string, now: i64): Session {
   const s = session(st, id);
@@ -1627,7 +1664,9 @@ export function handoff(st: Store, who: string, brief: string, on: string | null
     lines.push(`- session ${x.id} (${x.agent}) you started, on ${x.runner}/${x.profile ?? "default"}, ${x.status}: ${x.title}`);
   }
   const by = me != null && me.by !== who ? me.by : OPERATOR;
-  const role = me != null ? (me.title.startsWith("continues ") ? me.title : `continues ${me.id}: ${me.title}`) : `continues ${who}`;
+  // One without a name leaves its successor what it last said it does, so that is lost only once.
+  const says = me != null && bare(me.title) && (me.role ?? "") !== "coordinator" ? firstLine(st.agent(me.agent)?.status ?? "", NAME_MAX) : "";
+  const role = me == null ? `continues ${who}` : says !== "" ? `continues ${me.id}: ${says}` : me.title.startsWith("continues ") ? me.title : `continues ${me.id}: ${me.title}`;
   const header = `[crew handoff] You continue the work of ${who}${me != null ? ` (${me.id})` : ""}, which handed over${auto !== "" ? ` (${auto})` : " because its subscription is running low"}. ${by} started that work and hears from you now; end each turn with a short report for them. ` +
     `What you inherit (crew tasks, crew sessions, crew log <id>):\n${lines.length > 0 ? lines.join("\n") : "- no tasks or sessions"}\n\n` +
     `${elsewhere}First: ${watchHint(engine)}; then read the notes below and check the branch and working tree before you change anything. When your own profile runs low, a USAGE LOW line on your watch says whether crew moves you by itself or you hand over the same way. The notes:\n\n`;

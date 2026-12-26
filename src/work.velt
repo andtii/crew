@@ -219,6 +219,15 @@ export function workMoved(st: Store, from: string, to: string): void {
   }
 }
 
+// Its session got another name (crew name): the task kept for it is called the same.
+export function workNamed(st: Store, id: string, name: string): void {
+  for (const t of st.s.tasks) {
+    if ((t.auto ?? false) && (t.session ?? "") === id && t.status === "claimed") {
+      t.title = workTitle(name);
+    }
+  }
+}
+
 // Every hour: tasks whose worker ended days ago, or is gone from the hub, and nobody closed.
 export function closeOldWork(st: Store, now: i64): i64 {
   const old: string[] = [];
