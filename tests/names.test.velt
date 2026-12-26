@@ -1,0 +1,50 @@
+import { emptyState, Store, OPERATOR } from "../src/store";
+import { runnerJoin, spawnSession, report, handoff, rename } from "../src/fleet";
+
+function setUp(title: string): Store {
+  const st = new Store(emptyState());
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 0, [], [{ name: "one", note: "", account: "", loggedIn: true, limitedUntil: 0, limit: "" }]);
+  st.join("boss", "h", "win32", [], "/x", 0);
+  const s = spawnSession(st, "boss", "pc", null, "", "Fix the thing\nand more", "", "", title, 0, "one", true);
+  report(st, "pc", s.id, [], "working", "c1", -1.0, "", "", 1);
+  st.join(s.agent, "h", "win32", [], "/x", 1);
+  return st;
+}
+
+function refused(st: Store, who: string, name: string): string {
+  try {
+    rename(st, who, st.sessions[0].id, name, 5);
+  } catch (e) {
+    return e.message;
+  }
+  return "";
+}
+
+export function test_a_name_reaches_the_task_and_the_successors() {
+  const st = setUp("");
+  const s = st.sessions[0];
+  rename(st, "boss", s.id, "  sessions in the list\nsecond line", 5);
+  assertEq(st.sessions[0].title, "sessions in the list");
+  assertEq(st.s.tasks.find((t) => t.session === s.id)?.title ?? "", "sessions in the list");
+  handoff(st, s.agent, "notes", null, null, "", "", "", "", false, 10);
+  assert(st.sessions.some((x) => x.title === "continues s1: sessions in the list"), st.sessions.map((x) => x.title).join());
+  assert(refused(st, "boss", "  \n ").includes("empty"));
+}
+
+export function test_only_those_who_steer_it_name_it() {
+  const st = setUp("");
+  st.join("other", "h", "win32", [], "/x", 1);
+  assert(refused(st, "other", "mine").includes("only boss"));
+  assertEq(refused(st, OPERATOR, "x"), "");
+  assertEq(refused(st, st.sessions[0].agent, "y"), "");
+}
+
+export function test_a_nameless_one_leaves_what_it_said_it_does() {
+  const st = setUp("continues s90");
+  const s = st.sessions[0];
+  const ag = st.agent(s.agent);
+  assert(ag != null);
+  if (ag != null) ag.status = "#12: the parser";
+  handoff(st, s.agent, "notes", null, null, "", "", "", "", false, 10);
+  assert(st.sessions.some((x) => x.title === "continues s1: #12: the parser"), st.sessions.map((x) => x.title).join());
+}

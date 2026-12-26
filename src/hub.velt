@@ -10,7 +10,7 @@ import { dirname } from "velt/path";
 import { delay } from "velt/time";
 import { verify, describe, repoOf } from "./github";
 import { Store, State, CrewError, emptyState, Event, OPERATOR, Command, ProfileInfo, UsageWindow, ModelInfo, MachineStats, Session } from "./store";
-import { LineIn, switchAt, closedText, runner, forgetRunner, profileRows, applyUsage, setSessionEffort, setDefaultEffort, stallCheck, setDefaultModel, cloudOf, cloudAsSession, cloudBrief2, cloudSay, cloudStop, cloudLines, cloudNote, tellLateClouds, removeClouds, wakeIdle, clearLimit, setUsagePolicy, policyText, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerMayJoin, runnerHolds, runnerPolls, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, readMemory, setMemory, moveMemory, setupOf, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask, spawnCloud, cloudReport, cloudStarted } from "./fleet";
+import { LineIn, rename as renameSession, switchAt, closedText, runner, forgetRunner, profileRows, applyUsage, setSessionEffort, setDefaultEffort, stallCheck, setDefaultModel, cloudOf, cloudAsSession, cloudBrief2, cloudSay, cloudStop, cloudLines, cloudNote, tellLateClouds, removeClouds, wakeIdle, clearLimit, setUsagePolicy, policyText, probeUsage, ownProfile, kill, handoff, relieve, runnerJoin, runnerMayJoin, runnerHolds, runnerPolls, runnerSeen, takeCommands, spawnSession, say as sayTo, interrupt, stop, report, summary, linesSince, session, whoList, startLogin, loginCode, getLogin, loginReport, readMemory, setMemory, moveMemory, setupOf, coordinatorOf, removeSessions, setSessionModel, followModels, spawnForTask, spawnCloud, cloudReport, cloudStarted } from "./fleet";
 import { say } from "./log";
 import { goFirst } from "./machine";
 import { runTunnel } from "./tunnel";
@@ -689,6 +689,8 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       return ok({ ok: true });
     case "interrupt":
       return ok(summary(interrupt(st, need(r.as, "name"), need(r.session, "session"), now)));
+    case "rename":
+      return ok({ session: renameSession(st, need(r.as, "name"), need(r.session, "session"), fresh(r.title ?? ""), now) });
     case "stop": {
       const cs = cloudOf(st, need(r.session, "session"));
       if (cs != null && !st.sessions.some((x) => x.id === r.session || x.agent === r.session)) {
