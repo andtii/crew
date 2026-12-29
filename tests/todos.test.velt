@@ -1,7 +1,7 @@
 import { emptyState, Store, OPERATOR } from "../src/store";
 import { runnerJoin, spawnSession, report, say } from "../src/fleet";
 import { ask, optionOf, answer } from "../src/questions";
-import { ledgerEvent, prRows, CREW_MARK } from "../src/prs";
+import { ledgerEvent, prRows, isReport, CREW_MARK } from "../src/prs";
 import { todosFor, todoDone, remind } from "../src/todos";
 
 const MIN: i64 = 60000;
@@ -71,6 +71,17 @@ export function test_pr_comments_from_others() {
   // CREW_GITHUB_SELF: a separate crew account needs no marker.
   ledgerEvent(st, "issue_comment", comment("ok", "2026-11-24T12:00:00Z", "crew-bot"), t0 + 60 * MIN, "crew-bot");
   assertEq(keys(st, c.agent, t0 + 90 * MIN), "");
+  // A bot's report (coverage) needs no answer and doesn't hide the question before it; what a bot
+  // that reviews writes does need one.
+  ledgerEvent(st, "issue_comment", comment("Why two flags?", "2026-11-24T12:01:00Z", "dev"), t0 + 61 * MIN);
+  ledgerEvent(st, "issue_comment", comment("Coverage 91 %", "2026-11-24T12:02:00Z", "codecov[bot]"), t0 + 62 * MIN);
+  assert(todosFor(st, c.agent, t0 + 80 * MIN)[0].text.includes("Why two flags?"));
+  ledgerEvent(st, "issue_comment", comment(`One each.\n${CREW_MARK}`, "2026-11-24T12:03:00Z", "andtii"), t0 + 63 * MIN);
+  ledgerEvent(st, "issue_comment", comment("Benchmarks: +0 %", "2026-11-24T12:04:00Z", "github-actions[bot]"), t0 + 64 * MIN);
+  assertEq(keys(st, c.agent, t0 + 90 * MIN), "");
+  ledgerEvent(st, "issue_comment", comment("Null is not handled here.", "2026-11-24T12:05:00Z", "claude[bot]"), t0 + 65 * MIN);
+  assert(todosFor(st, c.agent, t0 + 90 * MIN)[0].text.includes("Null is not handled"));
+  assert(isReport("comment", "dependabot[bot]") && !isReport("review comment", "github-actions[bot]") && !isReport("comment", "dev"));
   // Not the coordinator: not reminded of PR comments.
   ledgerEvent(st, "issue_comment", comment("ping?", "2026-11-24T12:10:00Z", "dev"), t0 + 70 * MIN);
   assertEq(todosFor(st, "someone-else", t0 + 90 * MIN).length, 0);

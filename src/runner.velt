@@ -7,7 +7,7 @@ import { platform, hostname } from "velt/os";
 import { realpathSync, statSync, existsSync, mkdirSync, writeFileSync, readFileSync } from "velt/fs";
 import { instructions, parseOutcome, CloudOutcome } from "./cloudstart";
 import { delay } from "velt/time";
-import { call, hubUrl, slug, setting } from "./client";
+import { call, hubUrl, hubForSessions, slug, setting } from "./client";
 import { Command, ProfileInfo, UsageWindow, ModelInfo } from "./store";
 import { sample, CpuTicks, goFirst } from "./machine";
 import { timeout } from "velt/task";
@@ -631,7 +631,7 @@ async function start(o: RunnerOptions, c: Command, procs: Procs, hub: string, no
   }
   env.set("CREW_SESSION", c.session);
   env.set("CREW_SPAWNED_BY", c.by);
-  env.set("CREW_HUB", hub);
+  env.set("CREW_HUB", hubForSessions(setting("CREW_HUB"), hub));
   // Git Bash (Claude Code's shell on Windows) would rewrite "/Users/..." in crew's arguments into
   // "C:/Program Files/Git/Users/...": a Mac folder given from Windows must arrive as typed.
   if (platform() === "win32") {
@@ -1300,7 +1300,7 @@ function sessionEnv(o: RunnerOptions, c: Command, hub: string): Map<string, stri
   }
   env.set("CREW_SESSION", c.session);
   env.set("CREW_SPAWNED_BY", c.by);
-  env.set("CREW_HUB", hub);
+  env.set("CREW_HUB", hubForSessions(setting("CREW_HUB"), hub));
   if (o.self !== "") {
     env.set("PATH", sessionPath(o.self, process.env.PATH ?? process.env.Path ?? "", platform()));
     env.set("CREW_EXE", o.self);

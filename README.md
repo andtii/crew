@@ -921,6 +921,9 @@ random one.
 - A laptop that is sometimes home and sometimes away lists both, home first:
   `CREW_HUB=192.168.1.20:4747,https://crew.example.com`. crew uses the first that answers,
   remembers it for 5 minutes, and picks again when a call can't reach it.
+  Sessions a machine's runner starts get the whole list, so they too find the hub again when the
+  network changes. Where a network's IPv6 leads nowhere, crew reaches the public address through
+  `curl`.
 - GitHub webhooks can point at `https://<address>/hook/github` instead of `gh webhook forward`.
 - For a fixed hostname, consider a Cloudflare Access policy in front of it as well (allow
   `/rpc` and `/hook/github` to the machines with a service token, or bypass those paths).
