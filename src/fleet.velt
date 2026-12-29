@@ -803,23 +803,38 @@ function alertUsage(st: Store, runnerName: string, host: string, profile: string
     st.emit(now, "usage.low", runnerName, COORDINATOR, 0, `profile ${profile} on ${runnerName}: ${w.window} ${pct}% used${left}. The owner manages usage: nobody hands over for it unless the owner says so.`);
     return;
   }
+  const row = profileRows(st, now).find((p) => p.runner === runnerName && p.name === profile) ?? null;
+  // Nowhere to go: a handover would only start a successor on this same subscription, which is told
+  // the same again.
+  const stay = `profile ${profile} on ${runnerName}: ${w.window} ${pct}% used${left}. No other ${row != null && row.engine === "codex" ? "Codex" : "Claude"} subscription has room: don't hand over for it. Carry on, commit and push as you go and keep notes, so that nothing is lost when the limit stops you.`;
   const text = `profile ${profile} on ${runnerName}: ${w.window} ${pct}% used${left}. Wind down and hand over before it runs out: commit and push, write notes, crew handoff --brief-file <notes> --profile any`;
   // Crew moves its own sessions (switch.velt); who it can't move hands over.
   const at = switchAt(st);
   const easy = `profile ${profile} on ${runnerName}: ${w.window} ${pct}% used${left}. At ${at}% crew moves you to another subscription by itself, between two turns, with your whole conversation: carry on. Background jobs and monitors end then, so from now on don't end a turn while one runs that can't be started again.`;
   for (const t of targets) {
     const own = st.sessions.find((x) => x.agent === t && !ended(x));
-    st.emit(now, "usage.low", runnerName, t, 0, own != null && movable(st, own) ? easy : text);
+    const project = own != null ? (own.project ?? "") : st.projectOf(t);
+    st.emit(now, "usage.low", runnerName, t, 0, own != null && movable(st, own) ? easy : row == null || roomElsewhere(st, row, project, now) ? text : stay);
   }
   tellLeads(st, runnerName, profile, `${w.window} ${pct}% used${left}`, targets, now);
   // At 95% the sessions crew started on it and can't move are asked to wind down, once each.
   if (w.utilization >= 0.95 && !st.noAutoHandoff) {
-    const due = st.sessions.filter((s) => s.runner === runnerName && (s.profile ?? "") === profile && !ended(s) && (s.relievedAt ?? 0) === 0 && s.status !== "queued" && !movable(st, s));
+    const due = st.sessions.filter((s) => s.runner === runnerName && (s.profile ?? "") === profile && !ended(s) && (s.relievedAt ?? 0) === 0 && s.status !== "queued" && !movable(st, s) && (row == null || roomElsewhere(st, row, s.project ?? "", now)));
     for (const s of due) {
       say(st, OPERATOR, s.id, windDownText(`profile ${profile} is at ${pct}% of its ${w.window} window`, "", cleanFor(st, s)), now);
       s.relievedAt = now;
     }
   }
+}
+
+// Whether another subscription than `own` (the same one on another machine is no other) runs the
+// same engine, may be used by `project` and has room.
+function roomElsewhere(st: Store, own: ProfileRow, project: string, now: i64): bool {
+  return profileRows(st, now).some((p) => p.engine === own.engine && p.state === "ready" && p.used < NEARLY_FULL && !(p.runner === own.runner && p.name === own.name) && !sameAccount(p, own) && allowedProfile(st, p.name, project));
+}
+
+function sameAccount(a: ProfileRow, b: ProfileRow): bool {
+  return a.account !== "" && a.account === b.account && a.engine === b.engine;
 }
 
 // From how many percent crew moves its sessions (crew usage policy --at).
@@ -1044,10 +1059,12 @@ export function load(p: ProfileRow, rows: ProfileRow[]): f64 {
 // with room comes first; a profile that is limited or logged out is never picked.
 // `roomy`: only a profile below NEARLY_FULL (throws when there is none). `project`: only the
 // subscriptions it may use, and with `shares` a machine where its share leaves room comes first.
-// `engine`: only its profiles ("" = Claude Code's and Codex's alike).
+// `engine`: only its profiles ("" = Claude Code's and Codex's alike). `avoid`: not this
+// runner/profile, nor the same subscription elsewhere, unless another machine was named (`on`, `os`).
 export function pickAny(st: Store, on: string | null, os: string | null, now: i64, avoid: string = "", force: bool = false, roomy: bool = false, project: string = "", shares: bool = false, engine: string = "", cloud: bool = false): ProfileRow {
   const all = profileRows(st, now);
-  const rows = all.filter((p) => (on == null || p.runner === on) && (os == null || p.os === os) && `${p.runner}/${p.name}` !== avoid && allowedProfile(st, p.name, project) && (engine === "" || p.engine === engine));
+  const left = avoid !== "" && os == null && (on == null || avoid.startsWith(`${on}/`)) ? (all.find((p) => `${p.runner}/${p.name}` === avoid) ?? null) : null;
+  const rows = all.filter((p) => (on == null || p.runner === on) && (os == null || p.os === os) && `${p.runner}/${p.name}` !== avoid && (left == null || !sameAccount(p, left)) && allowedProfile(st, p.name, project) && (engine === "" || p.engine === engine));
   // Ready, on a machine with room (or not known to be full); with force, full ones too.
   let ready = rows.filter((p) => p.state === "ready" && p.room !== 0);
   if (ready.length === 0 && force) {
