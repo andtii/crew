@@ -164,3 +164,43 @@ export function test_usage_policy() {
   runnerSeen(st, "pc", 5 * MIN);
   assertEq(pickAny(st, null, null, 5 * MIN, "", true).name, "other");
 }
+
+// One Codex subscription on two machines, filling up: nobody is told to hand over, and a handover
+// all the same doesn't land on the other machine's copy of it (29 December: s835, s836, s837).
+export function test_no_handover_to_the_same_subscription() {
+  const st = new Store(emptyState());
+  const codex = (account: string): ProfileInfo => ({ name: "codex", note: "", account, loggedIn: true, limitedUntil: 0, limit: "", engine: "codex" });
+  const seen = (now: i64): void => {
+    runnerSeen(st, "pc", now);
+    runnerSeen(st, "mac", now);
+  };
+  const used = (r: string, name: string, part: f64, now: i64): void => {
+    applyUsage(st, r, name, [{ window: "seven_day", utilization: part, resetsAt: 5 * DAY, status: "allowed" }], now, "max", "", true);
+  };
+  runnerJoin(st, "pc", "h", "win32", ["C:/Dev"], true, [], 0, [], [codex("me@x.net"), info("claude2")]);
+  runnerJoin(st, "mac", "m", "darwin", ["/x"], true, [], 0, [], [codex("me@x.net")]);
+  const w = spawnSession(st, OPERATOR, "pc", null, "", "work", "", "", "", 0, "codex", true, "", [], "", false);
+  report(st, "pc", w.id, [], "working", "cw", -1.0, "", "", 1 * MIN);
+  used("mac", "codex", 0.5, 2 * MIN);
+  used("pc", "codex", 0.96, 3 * MIN);
+  const low = st.s.events.filter((e) => e.kind === "usage.low" && e.to === w.agent);
+  assert(low.length === 1 && low[0].text.includes("No other Codex subscription has room") && !low[0].text.includes("crew handoff"), low.map((e) => e.text).join("|"));
+  assertEq(st.sessions.find((s) => s.id === w.id)?.relievedAt ?? 0, 0);
+  seen(4 * MIN);
+  const h = handoff(st, w.agent, "notes", null, null, "", "", "", "", false, 4 * MIN, "");
+  assertEq(`${h.successor.runner}/${h.successor.profile ?? ""}`, "pc/codex");
+  // Another machine asked for by name is meant.
+  const h2 = handoff(st, h.successor.agent, "notes", "mac", null, "", "", "", "", false, 5 * MIN, "");
+  assertEq(h2.successor.runner, "mac");
+  // Another account with room: told to hand over, and it goes there.
+  runnerJoin(st, "mac", "m", "darwin", ["/x"], true, [h2.successor.id], 6 * MIN, [], [codex("other@x.net")]);
+  const v = spawnSession(st, OPERATOR, "pc", null, "", "more", "", "", "", 6 * MIN, "codex", true, "", [], "", false);
+  report(st, "pc", v.id, [], "working", "cv", -1.0, "", "", 6 * MIN);
+  seen(7 * MIN);
+  used("mac", "codex", 0.1, 7 * MIN);
+  used("pc", "codex", 0.5, 7 * MIN);
+  used("pc", "codex", 0.92, 8 * MIN);
+  assert(st.s.events.some((e) => e.kind === "usage.low" && e.to === v.agent && e.text.includes("crew handoff")));
+  seen(8 * MIN);
+  assertEq(handoff(st, v.agent, "notes", null, null, "", "", "", "", false, 8 * MIN, "").successor.runner, "mac");
+}
