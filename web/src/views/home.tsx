@@ -149,6 +149,15 @@ function NeedRow(n: Need, showProject: boolean) {
     }
     const a = n.alert;
     const t = alertTarget(a.key);
+    if (a.key.startsWith('note:')) {
+        return (
+            <div key={n.key} class="need">
+                {showProject && mark}
+                {head(`${short(a.title.replace(/ writes$/, ''))} writes`, Markdown(a.text))}
+                {side(<button class="btn ghost" onClick={() => ackAlert(a.id)} title="Read: takes it off the list">Got it</button>)}
+            </div>
+        );
+    }
     return (
         <div key={n.key} class="need">
             {showProject && mark}

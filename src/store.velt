@@ -1320,6 +1320,14 @@ export class Store {
   // first (Project.between), null when it went out.
   send(from: string, to: string, text: string, now: i64, quiet: bool = false, project: string = ""): Relay | null {
     const own = this.projectOf(from);
+    // To the person: on Home under "Needs you" until they have read it (alerts.velt).
+    if (to === OPERATOR) {
+      if (from === OPERATOR) {
+        throw new CrewError(400, "that is you: crew send <name> \"...\" writes to a session");
+      }
+      this.emit(now, "msg", from, OPERATOR, 0, text, own);
+      return null;
+    }
     let scope = own;
     const on = this.hasProjects();
     if (on) {
