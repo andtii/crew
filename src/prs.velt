@@ -356,6 +356,15 @@ export function fromCrew(body: string, login: string, self: string): bool {
   return body.includes(CREW_MARK) || (self !== "" && login === self);
 }
 
+// A bot's plain comment is a report (coverage, benchmarks, a preview's address) that nobody
+// answers. A bot's review or comment on a line is a finding, and so is any comment of a bot that
+// reviews.
+export function isReport(kind: string, login: string): bool {
+  const by = login.toLowerCase();
+  const reviewers = ["claude", "codex", "copilot", "coderabbit", "gemini", "greptile", "review"];
+  return kind === "comment" && by.endsWith("[bot]") && !reviewers.some((b) => by.includes(b));
+}
+
 // Records a comment or review on a PR: the crew's last word, or the last from someone else.
 function heard(e: PrState, body: string, login: string, at: i64, kind: string, self: string, since: i64 = 0): void {
   // Before crew marked its comments, one can't be told from a person's: count it as answered.
@@ -364,6 +373,9 @@ function heard(e: PrState, body: string, login: string, at: i64, kind: string, s
       e.crewAt = at;
     }
     return;
+  }
+  if (isReport(kind, login)) {
+    return; // nor does it hide a person's comment before it
   }
   if (at >= (e.otherAt ?? 0)) {
     e.otherAt = at;
@@ -380,7 +392,7 @@ function heard(e: PrState, body: string, login: string, at: i64, kind: string, s
 // comment, or its verdict) and is waiting for an answer.
 export function unanswered(e: PrState): bool {
   const crewLast = (e.crewAt ?? 0) > e.verdictAt ? (e.crewAt ?? 0) : e.verdictAt;
-  return (e.otherAt ?? 0) > 0 && (e.otherAt ?? 0) > crewLast;
+  return (e.otherAt ?? 0) > 0 && (e.otherAt ?? 0) > crewLast && !isReport(e.otherKind ?? "", e.otherBy ?? "");
 }
 
 export function ledgerEvent(st: Store, event: string, body: string, now: i64, self: string = "", repo: string = ""): string | null {

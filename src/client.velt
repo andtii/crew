@@ -16,6 +16,9 @@ import { extraCa, cloudSessionId } from "./cloud";
 type HttpReply = { status: number; text: string };
 
 let viaCurl = false;
+// A hub address only curl gets through to. On a network whose IPv6 leads nowhere fetch stays with a
+// name's IPv6 addresses, while curl goes on to its IPv4 ones (T-1182).
+let curlFor = "";
 
 // Extra certificates to trust (a cloud container's egress proxy), read once.
 let caText: string | null = null;
@@ -73,7 +76,7 @@ export async function http(url: string, body: string | null, token: string, secs
   if (!viaCurl && proxyIn((name) => process.env[name] ?? "")) {
     viaCurl = true;
   }
-  if (!viaCurl) {
+  if (!viaCurl && (curlFor === "" || !url.startsWith(`${curlFor}/`))) {
     try {
       // A hub that stops answering fails the call after `secs`, as curl's -m does, instead of
       // holding the caller (a `crew watch`) forever.
@@ -414,8 +417,26 @@ async function reachable(url: string): Promise<bool> {
     const r = await timeout(http(`${url}/health`, null, "", 2), 2500);
     return r.status === 200;
   } catch (e) {
+    if (!url.startsWith("https:") || curlFor === url) {
+      return false;
+    }
+  }
+  try {
+    const r = await curl(`${url}/health`, null, "", 4);
+    if (r.status !== 200) {
+      return false;
+    }
+    curlFor = url.clone();
+    return true;
+  } catch (e) {
     return false;
   }
+}
+
+// CREW_HUB for a session this machine starts: every address of the machine's own setting, so that
+// the session finds the hub again when the network changes, else the one in use (T-1182).
+export function hubForSessions(own: string, now: string): string {
+  return hubList(own).length > 1 ? own.trim() : now;
 }
 
 // CREW_HUB's addresses, in order: one ("host:4747", "https://crew.example.com"), or several, comma
@@ -446,18 +467,20 @@ export async function hubUrl(fresh: bool): Promise<string> {
     const picked = `${home()}/hub-picked`;
     if (!fresh && existsSync(picked)) {
       try {
-        const [at, url] = readFileSync(picked).split("\n");
+        const [at, url, by] = `${readFileSync(picked)}\n\n`.split("\n");
         if ((Date.now() as i64) - (parseInt(at, 10) as i64) < PICK_MS && list.includes(url)) {
+          curlFor = by === "curl" ? url.clone() : "";
           return url;
         }
       } catch (e) {
         // pick again
       }
     }
+    curlFor = ""; // fetch gets another chance
     for (const url of list) {
       if (await reachable(url)) {
         try {
-          writeFileSync(`${ensureHome()}/hub-picked`, `${Date.now()}\n${url}`);
+          writeFileSync(`${ensureHome()}/hub-picked`, `${Date.now()}\n${url}\n${curlFor === url ? "curl" : ""}`);
         } catch (e) {
           // not remembered: checked again next time
         }

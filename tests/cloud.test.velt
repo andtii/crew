@@ -1,5 +1,5 @@
 import { withHooks, cloudScript, cloudLink, githubRepo } from "../src/cloud";
-import { tokenToSend, proxyIn, hubList } from "../src/client";
+import { tokenToSend, proxyIn, hubList, hubForSessions } from "../src/client";
 
 // The hooks go in beside whatever else settings.json holds; an older crew hook is replaced, not
 // doubled.
@@ -68,6 +68,10 @@ export function test_hub_list() {
   assertEq(hubList("192.168.1.5:4747").join(" "), "http://192.168.1.5:4747");
   assertEq(hubList("192.168.1.5:4747, https://crew.example.com").join(" "), "http://192.168.1.5:4747 https://crew.example.com");
   assertEq(hubList("").length, 0);
+  // A session gets every address its machine has, not only the one in use when it started.
+  assertEq(hubForSessions("192.168.1.5:4747, https://crew.example.com", "https://crew.example.com"), "192.168.1.5:4747, https://crew.example.com");
+  assertEq(hubForSessions("192.168.1.5:4747", "http://192.168.1.5:4747"), "http://192.168.1.5:4747");
+  assertEq(hubForSessions("", "http://192.168.1.9:4747"), "http://192.168.1.9:4747");
 }
 
 // A Codex home gets the same hooks in hooks.json, with --engine codex and no Stop hook (its
