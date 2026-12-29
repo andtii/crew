@@ -252,6 +252,7 @@ export function alertProject(a: Alert): string | null {
     if (kind === 'coordinator') return rest[1] ?? '';
     if (['stuck', 'ended', 'waiting'].includes(kind)) return st.sessions.find((s) => s.id === rest[0])?.project ?? null;
     if (kind === 'orphans') return st.sessions.find((s) => s.agent === rest.join(':'))?.project ?? null;
+    if (kind === 'note') return rest[1] ?? '';
     if (kind === 'question') return st.questions.find((q) => `q${q.id}` === rest[0])?.project ?? null;
     return null;
 }
@@ -300,6 +301,8 @@ export function activity(max: number, all = false): CrewEvent[] {
     for (let i = st.events.length - 1; i >= 0 && out.length < max; i--) {
         const e = st.events[i];
         if (quiet.includes(e.kind) || (!all && e.kind === 'msg' && e.from === 'crew')) continue;
+        // A message to you comes as an alert too: once is enough.
+        if (!all && e.kind === 'alert' && / writes: /.test(e.text.split('\n')[0]) && e.text.startsWith('[info] ')) continue;
         out.push(e);
     }
     return out;

@@ -529,6 +529,10 @@ session on that machine. `crew send all` reaches everyone, and since each messag
 turn, a broadcast only wakes them when it comes from the operator or the coordinator (or with `--wake`);
 anyone else's rides along with the session's next event, at most half an hour later.
 
+`crew send operator ...` tells you something that needs no decision (a link to look at, say). It
+stands under "Needs you" on Home until you press "Got it", at most as loud as an info alert: your
+devices only ring for it if you asked to hear about those. A decision is still a `crew ask`.
+
 ### Models
 
 A session runs the subscription's default model (Opus 5.6 on Max) unless one is picked: **Model** in the

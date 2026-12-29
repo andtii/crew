@@ -165,3 +165,37 @@ export function test_full_machines_and_no_subscription() {
   st.runners[0].profileInfo = [out];
   assertEq(seen(3 * MIN), "capacity:critical:false");
 }
+
+// crew send operator: on the person's list until read, once, also when its event is long gone.
+export function test_a_message_to_the_person() {
+  const st = new Store(emptyState());
+  st.touch("s1", 0);
+  st.send("s1", "operator", "The preview is up: http://x", 1000);
+  const n = evaluate(st, 2000).filter((x) => x.alert.key.startsWith("note:"));
+  assertEq(n.length, 1);
+  assertEq(`${n[0].alert.title}: ${n[0].alert.text}`, "s1 writes: The preview is up: http://x");
+  assert(!worthPushing(n[0], "warning") && worthPushing(n[0], "info"));
+  // The alert's event is what makes an open dashboard look.
+  assertEq(st.s.events.filter((e) => e.text.includes("The preview is up")).map((e) => e.kind).join(" "), "msg alert");
+  const open = (): i64 => (st.s.alerts ?? []).filter((a) => a.key.startsWith("note:") && a.resolvedAt === 0).length;
+  st.s.events = [];
+  evaluate(st, 90000000);
+  assertEq(open(), 1);
+  // Read: off the list, and not back with its event still there.
+  st.send("s1", "operator", "second", 90000000);
+  evaluate(st, 90001000);
+  assertEq(open(), 2);
+  for (const a of st.s.alerts ?? []) {
+    ack(st, a.id);
+  }
+  evaluate(st, 90002000);
+  evaluate(st, 90003000);
+  assertEq(open(), 0);
+  let refused = "";
+  try {
+    st.send("operator", "operator", "x", 90003000);
+  } catch (e) {
+    refused = e.message;
+  }
+  assert(refused.includes("that is you"));
+}

@@ -347,6 +347,7 @@ subscriptions are shared; a hub with none works as one):
 Messages and events:
   crew send <to> <text> [--wake]  to a name, tag:<tag>, machine:<runner> or all (all: quiet unless --wake),
                                   in your project; <project>:coordinator reaches another's coordinator
+  crew send operator <text>       something the person should know, nothing to decide: on the dashboard until read
   crew inbox                      events since you last looked
   crew message <n>                one of them in full, by the number crew watch gives a long one
   crew watch [--minutes 29]       one line per event as it happens (for a Monitor; ends with WATCH ENDED)
@@ -2229,7 +2230,7 @@ async function run(argv: string[]): Promise<void> {
       }
     }
     case "send": {
-      if (a.positionals.length < 3) throw new UsageError("crew send <name|tag:<tag>|machine:<runner>|all|<project>:coordinator> <text> [--wake]");
+      if (a.positionals.length < 3) throw new UsageError("crew send <name|tag:<tag>|machine:<runner>|all|operator|<project>:coordinator> <text> [--wake]");
       const r = JSON.parse<{ asked?: i64 }>(await call({ op: "send", as: whoAmI(asFlag), to: a.positionals[1], text: rest(a, 2), wake: a.flag("wake"), project: a.get("in") ?? "" }));
       console.log((r.asked ?? 0) > 0 ? `not sent yet: messages between these projects wait for the operator's yes (q${r.asked ?? 0}); the answer arrives on your watch` : "sent");
       return;
