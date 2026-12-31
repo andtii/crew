@@ -9,7 +9,7 @@ import { instructions, parseOutcome, CloudOutcome } from "./cloudstart";
 import { delay } from "velt/time";
 import { call, hubUrl, hubForSessions, slug, setting } from "./client";
 import { Command, ProfileInfo, UsageWindow, ModelInfo } from "./store";
-import { sample, CpuTicks, goFirst } from "./machine";
+import { sample, CpuTicks, Trees, goFirst } from "./machine";
 import { timeout } from "velt/task";
 import { Profile, ProfileFile, readProfileFile, findProfiles, pickDefault, profileFor, describe, AuthStatus, parseAuthStatus, withAuth } from "./profiles";
 import { say } from "./log";
@@ -1434,6 +1434,7 @@ async function probe(o: RunnerOptions, name: string, now: Offer, auth: Auth): Pr
 // Every 30 s: the machine's CPU, memory and disk, and what its sessions use, to the hub.
 async function machineLoop(o: RunnerOptions, procs: Procs): Promise<void> {
   let ticks: CpuTicks = { total: 0, idle: 0 };
+  let trees: Trees = { at: 0, of: "", rss: -1 };
   const dir = o.roots.length > 0 ? o.roots[0].replace(/^~/, o.home) : o.home;
   while (true) {
     const pids: i64[] = procs.with((m) => {
@@ -1444,8 +1445,9 @@ async function machineLoop(o: RunnerOptions, procs: Procs): Promise<void> {
       return out;
     });
     try {
-      const s = await sample(pids, dir, o.maxSessions, ticks);
+      const s = await sample(pids, dir, o.maxSessions, ticks, trees);
       ticks = s.ticks;
+      trees = s.trees;
       await call({ op: "runner-stats", as: o.name, machine: s.stats });
     } catch (e) {
       // the hub is away; the next sample goes

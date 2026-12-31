@@ -1,7 +1,7 @@
 import { emptyState, Store, ProfileInfo, MachineStats } from "../src/store";
 import { runnerJoin, runnerSeen, spawnSession, report, takeCommands, stop } from "../src/fleet";
 import { evaluate, worthPushing, ack, render, conditions } from "../src/alerts";
-import { meminfo, cpuTicks, dfBytes, treeRss, roomFor, topBusy } from "../src/machine";
+import { meminfo, cpuTicks, dfBytes, treeRss, roomFor, topBusy, treesDue } from "../src/machine";
 
 const GB: i64 = 1073741824;
 
@@ -23,6 +23,17 @@ export function test_machine_readings() {
   // pid ppid rss(kB): session 10 has children 11 and 12 (12's child 13); 20 is elsewhere.
   const rss = treeRss("10 1 1000\n11 10 500\n12 10 200\n13 12 100\n20 1 9999\n", [10]);
   assertEq(rss[0], 1800 * 1024);
+}
+
+// Windows lists every process only when other sessions run, nothing is known, or after 5 minutes.
+export function test_trees_are_asked_seldom() {
+  const last = { at: 1000 as i64, of: "10 20", rss: 5 * GB };
+  assertEq(treesDue(last, [10, 20], 31000), false);
+  assertEq(treesDue(last, [10, 20], 301000), true);
+  assertEq(treesDue(last, [10, 21], 31000), true);
+  assertEq(treesDue(last, [10], 31000), true);
+  assertEq(treesDue({ at: 1000, of: "10 20", rss: -1 }, [10, 20], 31000), true);
+  assertEq(treesDue(last, [], 301000), false);
 }
 
 // Room: memory over what a session takes here, CPU at half a core each, the cap.
