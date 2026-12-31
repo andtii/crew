@@ -339,3 +339,26 @@ export function test_keeper_per_project() {
   assertEq((st.project("velt")?.keeperTries ?? []).length, 0);
   assertEq((st.project("elmhood")?.keeperTries ?? []).length, 1);
 }
+
+// GitHub's events and the ledger's reminders are the coordinator's while there is one: a session
+// it started has its machine's tags, but only one given them on purpose hears those too.
+export function test_github_events_go_to_the_coordinator() {
+  const st = two();
+  for (let i = 0; i < st.sessions.length; i++) {
+    st.join(st.sessions[i].agent, "pc", "win32", ["maintainer", "github", "windows"], st.sessions[i].dir, 3);
+  }
+  st.join("mine", "mac", "darwin", ["maintainer", "github"], "C:\\Dev\\velt", 3);
+  const hearsGh = (): string => {
+    const since = st.lastSeq();
+    st.emit(4, "gh", "github", null, 0, "NEW PR #1", "velt");
+    st.emit(4, "pr.due", "github", null, 0, "#1 waits", "velt");
+    return [st.sessions[0].agent, st.sessions[1].agent, st.sessions[2].agent, "mine"].map((n) => `${st.eventsFor(n, since).length}`).join(" ");
+  };
+  assertEq(hearsGh(), "2 0 0 2");
+  st.sessions[1].tags = ["github"];
+  assertEq(hearsGh(), "2 1 0 2");
+  // Nobody coordinates: those with the tags hear it again.
+  st.sessions[1].tags = undefined;
+  st.sessions[0].status = "exited";
+  assertEq(hearsGh().split(" ")[1], "2");
+}

@@ -1464,6 +1464,13 @@ export class Store {
     const leads = name === this.lead(mine);
     // Results and notes for a coordinator that has gone reach the one coordinating now (crew#48).
     const past = leads ? this.pastCoordinators(mine) : [];
+    // A session crew started has its machine's tags, `github` and `maintainer` among them. While a
+    // coordinator runs, what those two bring is the coordinator's; it wakes nobody else dozens of
+    // times a night. Of the pull requests of its own task a session hears as notes (links.velt).
+    const led = !leads && this.lead(mine) !== "";
+    const started = led ? this.sessions.find((x) => x.agent === name) ?? null : null;
+    const github = a != null && a.tags.includes("github") && (started == null || (started.tags ?? []).includes("github"));
+    const maintains = a != null && a.tags.includes("maintainer") && (started == null || (started.tags ?? []).includes("maintainer"));
     return this.s.events.filter((e) => {
       if (e.seq <= since || e.from === name) {
         return false;
@@ -1478,11 +1485,11 @@ export class Store {
         return false;
       }
       if (e.kind === "gh") {
-        return a != null && a.tags.includes("github");
+        return github;
       }
       // The PR ledger's reminders: for the maintainers.
       if (e.kind === "pr.due") {
-        return a != null && a.tags.includes("maintainer");
+        return maintains;
       }
       if (e.kind === "task.new") {
         if (a == null) {
