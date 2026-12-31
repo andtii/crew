@@ -56,6 +56,8 @@ export type OwnerRepo = { repo: string; description: string; fork: boolean; arch
 export type Layout = { folder: string; main: string; tree: string; branch: string };
 export type ProjectRepo = { repo: string; follow: Follow };
 export type Share = { runner: string; max: number };
+/** Sessions of several projects that may write to each other (crew joint). */
+export type Joint = { name: string; by: string; at: number; members: { name: string; project: string }[] };
 export type Projects = { row: ProjectRow; todos: Todo[] }[];
 
 // What the settings page saves; what is missing stays as it is.
@@ -396,6 +398,7 @@ export type Snapshot = {
     projects?: { row: ProjectRow; todos: Todo[] }[];
     questions?: Question[];
     secretAsks?: SecretAsk[];
+    joints?: Joint[];
     prsSyncedAt?: number;
     prsSyncNote?: string;
     prSyncs?: PrSync[];

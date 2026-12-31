@@ -2,7 +2,7 @@
 // reaches.
 
 import type { CrewEvent } from '../api';
-import { st, ui, now, said, pmsg, sendToProject, projectOf, coordinatorOf, openProjects } from '../store';
+import { st, ui, now, said, pmsg, sendToProject, projectOf, coordinatorOf, openProjects, endGroup } from '../store';
 import { tileOf, short, audience, reachOf } from '../derive';
 import { ago } from '../util';
 import { Icon, Card, Header, Seg, Tile, To, Chip } from '../ui';
@@ -59,6 +59,7 @@ export function Messages() {
     const to = targets.find((t) => t.to === pmsg.to) ?? targets[0];
     const others = openProjects.value.filter((x) => x.row.id !== project);
     const rule = p?.between ?? 'coordinators';
+    const groups = st.joints.filter((j) => !project || j.members.some((m) => m.project === project));
     const RULES: Record<string, [string, string]> = {
         coordinators: ['Only coordinators reach across.', 'A message from another project goes to this one’s coordinator, marked with where it came from. It never wakes the workers.'],
         ask: ['You let each message through.', 'A message to or from another project waits on Home until you allow it. Then it goes to the coordinator.'],
@@ -128,6 +129,26 @@ export function Messages() {
                                     </span>
                                 </div>
                                 {rule !== 'none' && <div class="code mono xs">crew send {others[0].row.id}:coordinator "…"</div>}
+                            </div>,
+                        )}
+                    {groups.length > 0 &&
+                        Card(
+                            { title: 'Groups across projects', id: 'msg-joint' },
+                            <div>
+                                {groups.map((j) => (
+                                    <div key={j.name} class="rule">
+                                        <div class="row-gap wrap">
+                                            <b class="grow">{j.name}</b>
+                                            <button class="btn sm" type="button" onClick={() => endGroup(j.name)} aria-label={`End the group ${j.name}`}>
+                                                End
+                                            </button>
+                                        </div>
+                                        <span class="sm muted">
+                                            {[...new Set(j.members.map((m) => m.project))].map((x) => `${projectOf(x)?.name ?? x}: ${j.members.filter((m) => m.project === x).map((m) => m.name).join(', ')}`).join('. ')}
+                                        </span>
+                                    </div>
+                                ))}
+                                <span class="sm muted">These sessions may write to each other. Nothing else is shared.</span>
                             </div>,
                         )}
                 </div>

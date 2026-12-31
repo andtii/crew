@@ -417,6 +417,11 @@ sees in the repositories, folders and memories, and `--yes` makes them. The dash
   the dashboard) or `none`. The stricter of the two projects holds.
   A session in no project may write to a coordinator (your own do), and that coordinator can answer
   it by name for two days.
+- **Two projects on one piece of work**: `crew joint add framework cloud-1a2b cloud-3c4d` puts
+  sessions in a group whose members write to each other by name, across their projects. Each
+  coordinator adds only sessions of its own project, and takes them out with `crew joint drop`.
+  Only messages are shared. The dashboard's Messages lists the groups, and you can end one there.
+  A project with `--between none` is in no group; with `ask`, only you add its sessions.
 - **Memories** are per project: `crew memory crew` is your own project's, `crew memory velt/crew`
   another's to read. Sessions write only their own project's; only you change the shared ones.
   A coordinator that hands over is asked to clean them first: the hub names the pull requests and

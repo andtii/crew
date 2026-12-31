@@ -1,0 +1,131 @@
+// Joint groups: sessions of several projects that work on one thing (one branch, say) and may write
+// to each other. Messages otherwise stay in their project, but for the coordinators'. Each
+// coordinator adds sessions of its own project only, so nobody is reached without their own
+// coordinator's yes. Nothing but the messages is shared. The check is in store.velt (`joined`).
+
+import { Store, Joint, JointMember, CrewError, OPERATOR } from "./store";
+import { cloudOf } from "./fleet";
+
+const MAX_JOINTS: i64 = 20;
+const MAX_MEMBERS: i64 = 60;
+
+function validName(name: string): bool {
+  return name !== "" && name.length <= 30 && !name.startsWith("-") && name.split("").every((c) => "abcdefghijklmnopqrstuvwxyz0123456789-".includes(c));
+}
+
+// The crew name behind s12, c34 or the name itself.
+function nameOf(st: Store, id: string): string {
+  const s = st.sessions.find((x) => x.id === id || x.agent === id) ?? null;
+  if (s != null) {
+    return s.agent.clone();
+  }
+  const c = cloudOf(st, id);
+  if (c != null && c.agent !== "") {
+    return c.agent.clone();
+  }
+  if (st.agent(id) == null) {
+    throw new CrewError(404, `no session ${id} on the crew (crew who lists them; a cloud session is there once it has joined)`);
+  }
+  return id.clone();
+}
+
+function mayJoin(st: Store, who: string): void {
+  if (who !== OPERATOR && !st.isLead(who)) {
+    throw new CrewError(403, "a project's coordinator adds and takes out its own sessions (or the operator, on the dashboard)");
+  }
+}
+
+// Those still on the crew and still in the project they were added from.
+function present(st: Store, j: Joint): JointMember[] {
+  return j.members.filter((m) => st.agent(m.name) != null && st.projectOf(m.name) === m.project);
+}
+
+export function joints(st: Store): Joint[] {
+  return (st.s.joints ?? []).map((j) => ({ name: j.name, by: j.by, at: j.at, members: present(st, j) }));
+}
+
+// Adds sessions to a group; the first one makes it.
+export function jointAdd(st: Store, who: string, name: string, ids: string[], now: i64): Joint {
+  mayJoin(st, who);
+  if (!validName(name)) {
+    throw new CrewError(400, "a group's name: up to 30 lowercase letters, digits and -");
+  }
+  if (ids.length === 0) {
+    throw new CrewError(400, `name the sessions to add: crew joint add ${name} <session>...`);
+  }
+  const mine = st.projectOf(who);
+  const add: JointMember[] = [];
+  for (const id of ids) {
+    const n = nameOf(st, id);
+    const p = st.projectOf(n);
+    if (p === "") {
+      throw new CrewError(409, `${n} is in no project: it needs no group`);
+    }
+    if (who !== OPERATOR && p !== mine) {
+      throw new CrewError(403, `${n} works in ${st.projectName(p)}: its own coordinator adds it (crew joint add ${name} ${n})`);
+    }
+    const rule = st.project(p)?.between ?? "coordinators";
+    if (rule === "none") {
+      throw new CrewError(403, `${st.projectName(p)} takes part in no messages between projects`);
+    }
+    if (rule === "ask" && who !== OPERATOR) {
+      throw new CrewError(403, `${st.projectName(p)} lets a person allow each message between projects, so only the operator adds its sessions to a group`);
+    }
+    if (!add.some((m) => m.name === n)) {
+      add.push({ name: n, project: p });
+    }
+  }
+  const all = st.s.joints ?? [];
+  let j = all.find((x) => x.name === name) ?? null;
+  const had = j != null ? present(st, j) : [];
+  const fresh = add.filter((m) => !had.some((h) => h.name === m.name));
+  if (had.length + fresh.length > MAX_MEMBERS) {
+    throw new CrewError(400, `a group has up to ${MAX_MEMBERS} sessions`);
+  }
+  if (j == null) {
+    if (all.length >= MAX_JOINTS) {
+      throw new CrewError(400, `there are ${MAX_JOINTS} groups already (crew joint)`);
+    }
+    j = { name: name.split("").join(""), by: who.clone(), at: now, members: [] };
+    all.push(j);
+  }
+  j.members = [...had, ...fresh];
+  st.s.joints = all;
+  st.dirty = true;
+  for (const m of fresh) {
+    const others = j.members.filter((x) => x.name !== m.name && x.project !== m.project).map((x) => `${x.name} (${st.projectName(x.project)})`);
+    st.emit(now, "msg", "crew", m.name, 0, `you are in the group ${name}: you may write to its sessions of other projects by name, and they to you (crew send <name> "..."). ${others.length > 0 ? `There now: ${others.join(", ")}` : "Nobody of another project is there yet"}; crew joint lists them. Only messages are shared: tasks, memories and who directs you stay your project's`, m.project);
+  }
+  return { name: j.name, by: j.by, at: j.at, members: j.members };
+}
+
+// Takes sessions out of a group. Without any: a coordinator takes out its project's, the operator
+// ends the group. An empty group is gone.
+export function jointDrop(st: Store, who: string, name: string, ids: string[], now: i64): i64 {
+  mayJoin(st, who);
+  const all = st.s.joints ?? [];
+  const j = all.find((x) => x.name === name) ?? null;
+  if (j == null) {
+    throw new CrewError(404, `no group ${name} (crew joint lists them)`);
+  }
+  const mine = st.projectOf(who);
+  const out: string[] = [];
+  for (const id of ids) {
+    const m = j.members.find((x) => x.name === id) ?? j.members.find((x) => x.name === nameOf(st, id)) ?? null;
+    if (m == null) {
+      throw new CrewError(404, `${id} is not in ${name}`);
+    }
+    if (who !== OPERATOR && m.project !== mine) {
+      throw new CrewError(403, `${m.name} is ${st.projectName(m.project)}'s: its own coordinator takes it out`);
+    }
+    out.push(m.name.clone());
+  }
+  const before = j.members.length;
+  j.members = j.members.filter((m) => ids.length > 0 ? !out.includes(m.name) : who !== OPERATOR && m.project !== mine);
+  const gone = before - j.members.length;
+  if (j.members.length === 0) {
+    st.s.joints = all.filter((x) => x.name !== name);
+  }
+  st.dirty = true;
+  return gone as i64;
+}

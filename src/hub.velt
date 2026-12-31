@@ -40,6 +40,7 @@ import { planSetup, applySetup, SetupPlan } from "./setup";
 import { todosFor, todoDone, remind } from "./todos";
 import { tidy, tidiedText } from "./housekeeping";
 import { taskRow, adoptWork } from "./work";
+import { joints, jointAdd, jointDrop } from "./joint";
 import { linkEvent, linkWritten, linkTask, unlinkTask, crewLabel, parseLink, addLink } from "./links";
 import { keepCoordinator } from "./keeper";
 import { hubInfo, queueRunnerUpdates, runnerUpdateReport, hubSelfOf, ownWeb, ownCommandFile, pickRelease, updateHub, rollbackHub, restartHub, queueRunnerRestarts, probation, releaseLoop, releaseRepoNow, distVersion, newestBackup, updateBusy, endInterrupted, endTrialHub, HubCtx } from "./hubupdate";
@@ -376,6 +377,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
         usagePolicy: { owner: st.s.usagePolicy?.owner ?? false, at: switchAt(st) },
         questions: (st.s.questions ?? []).filter((q) => q.status === "open" || now - q.answeredAt < 86400000),
         secretAsks: secretsShown(st, now),
+        joints: joints(st),
         repoAt: st.s.repoAt ?? [],
         trees: treeRows(st, "", now),
         prs: prRows(st, false),
@@ -705,6 +707,12 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
       }
       return ok(summary(heard));
     }
+    case "joints":
+      return ok(joints(st));
+    case "joint-add":
+      return ok(jointAdd(st, need(r.as, "name"), need(r.name, "the group's name"), r.names ?? [], now));
+    case "joint-drop":
+      return ok({ out: jointDrop(st, need(r.as, "name"), need(r.name, "the group's name"), r.names ?? [], now) });
     case "send": {
       const from = need(r.as, "name");
       const loud = (r.wake ?? false) || from === OPERATOR || st.isLead(from);
@@ -721,7 +729,7 @@ function handle(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string = "
   try {
     const before = st.s.nextSeq - 1;
     const out = apply(st, r, now, repo, cloudRepo);
-    if (r.op === "answer" || r.op === "send") {
+    if (r.op === "answer" || r.op === "send" || r.op === "joint-add") {
       wakeIdle(st, before, now);
     }
     return out;
