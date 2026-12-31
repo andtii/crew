@@ -2576,6 +2576,22 @@ export function cloudReport(st: Store, runnerName: string, id: string, status: s
   if (cs.status === "joined") {
     return cs;
   }
+  // Stopped while it waited its turn on the runner, which starts them one at a time. The refusal
+  // of "starting" ends it there, before claude.ai hears of it. Was it past that, it is closed: a
+  // join is refused.
+  const stopper = cs.stopped ?? "";
+  if (stopper !== "") {
+    if (status === "starting") {
+      throw new CrewError(409, `${id} was stopped by ${stopper}: don't start it`);
+    }
+    if (status === "started" && session !== "") {
+      cs.session = ownCopy(session);
+      cs.stopped = undefined;
+      stoppedInQueue(st, cs, stopper, now);
+      st.emit(now, "cloud", "crew", cs.by, cs.task, `${id}: ${cs.error}`);
+    }
+    return cs;
+  }
   cs.status = status;
   cs.updated = now;
   if (session !== "") {
@@ -2684,6 +2700,13 @@ export function cloudSay(st: Store, who: string, id: string, text: string, now: 
   return cs;
 }
 
+function stoppedInQueue(st: Store, cs: CloudStart, who: string, now: i64): void {
+  cs.status = "left";
+  cs.updated = now;
+  cs.error = `stopped by ${who} before it joined. Claude still has it in its queue, so it may take a machine later, for nothing: archive it at ${sessionUrl(cs.session)}`;
+  st.closeCloud(cs, "", "it was stopped before it joined", now);
+}
+
 // `crew stop c<n>`: the cloud session is told to finish, push and leave the crew. A claude.ai
 // session can't be archived from outside (only on claude.ai), so its page link is the last step.
 export function cloudStop(st: Store, who: string, id: string, now: i64): CloudStart {
@@ -2700,6 +2723,7 @@ export function cloudStop(st: Store, who: string, id: string, now: i64): CloudSt
   if (cs.session === "") {
     cs.status = "failed";
     cs.error = `stopped by ${who} before it started`;
+    cs.stopped = ownCopy(who);
     st.setCommands(st.commands.filter((x) => x.session !== cs.id));
     return cs;
   }
@@ -2708,10 +2732,7 @@ export function cloudStop(st: Store, who: string, id: string, now: i64): CloudSt
     // It never joined, so nobody is there to finish anything: over at once. Claude keeps it queued
     // (crew can't archive it): should it get a machine later, it reads the message above, and the
     // crew refuses it. Whoever stops it hears that.
-    cs.status = "left";
-    cs.updated = now;
-    cs.error = `stopped by ${who} before it joined. Claude still has it in its queue, so it may take a machine later, for nothing: archive it at ${sessionUrl(cs.session)}`;
-    st.closeCloud(cs, "", "it was stopped before it joined", now);
+    stoppedInQueue(st, cs, who, now);
     return cs;
   }
   cs.status = "stopping";

@@ -356,3 +356,31 @@ export function test_cloud_sessions_that_wait_for_a_machine() {
   // It gets a machine after all: refused, so it ends.
   assertEq(st.closedCloud("cloud-z", `https://claude.ai/code/session_${stuck}`)?.id ?? "", stuck);
 }
+
+// The runner takes the starts at once and works through them one at a time: one stopped while it
+// waits its turn there never starts, and one that was on its way is closed.
+export function test_a_start_stopped_on_its_runner_stays_stopped() {
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "m", "darwin", ["/x"], true, [], 0, [], [{ name: "a", note: "", account: "one@x", loggedIn: true, limitedUntil: 0, limit: "" }]);
+  st.join("mac-1", "Mac.lan", "darwin", ["mac", "trusted"], "/x", 0);
+  const waits = spawnCloud(st, "mac-1", "one", 0, "opus", "a", REPO, 1 * MIN, "mac").id.clone();
+  const goes = spawnCloud(st, "mac-1", "two", 0, "opus", "a", REPO, 1 * MIN, "mac").id.clone();
+  takeCommands(st, "mac");
+  cloudReport(st, "mac", goes, "starting", "", "", 2 * MIN);
+  cloudStop(st, "mac-1", waits, 3 * MIN);
+  cloudStop(st, "mac-1", goes, 3 * MIN);
+  let said = "";
+  try {
+    cloudReport(st, "mac", waits, "starting", "", "", 4 * MIN);
+  } catch (e) {
+    said = e.message;
+  }
+  assertEq(said, `${waits} was stopped by mac-1: don't start it`);
+  // What the runner says next, of the refusal, changes nothing.
+  const over = cloudReport(st, "mac", waits, "failed", "", said, 4 * MIN);
+  assertEq(`${over.status} ${over.error}`, "failed stopped by mac-1 before it started");
+  const late = cloudReport(st, "mac", goes, "started", `cse_${goes}`, "", 4 * MIN);
+  assert(late.status === "left" && late.error.includes(`archive it at https://claude.ai/code/session_${goes}`));
+  assertEq(st.closedCloud("cloud-z", `https://claude.ai/code/session_${goes}`)?.id ?? "", goes);
+  assert(st.s.events.some((e) => e.text.startsWith(`${goes}: stopped by mac-1 before it joined`)));
+}
