@@ -510,6 +510,7 @@ export type State = {
   cloudStarts?: CloudStart[]; // cloud sessions crew asked a runner to start (newest last)
   closedClouds?: ClosedCloud[]; // those that are done: refused when they come back (newest last)
   nextCloud?: i64;
+  joints?: Joint[]; // sessions of several projects that may write to each other (joint.velt)
   keeperTries?: i64[]; // when the hub last brought the coordinator back (keeper.velt)
   statSamples?: StatSample[]; // the fleet every 5 minutes, the last day (stats.velt)
   statDays?: DayStat[]; // per day, the last 30 (stats.velt)
@@ -813,6 +814,19 @@ export class Store {
     }
     const a = this.agent(name);
     return a != null && (a.tags.includes("trusted") || a.tags.includes("maintainer")) && !a.tags.includes("cloud") && !this.sessions.some((x) => x.agent === name);
+  }
+
+  // The group both are in, "" when there is none. Their projects still have a say: one that takes
+  // part in nothing between projects ends it, and so does moving to another project.
+  joined(a: string, b: string): string {
+    for (const j of this.s.joints ?? []) {
+      const x = j.members.find((m) => m.name === a);
+      const y = j.members.find((m) => m.name === b);
+      if (x != null && y != null && [x, y].every((m) => m.project !== "" && this.projectOf(m.name) === m.project && (this.project(m.project)?.between ?? "coordinators") !== "none")) {
+        return j.name.clone();
+      }
+    }
+    return "";
   }
 
   // A session and whoever started it.
@@ -1379,6 +1393,12 @@ export class Store {
         if (theirs !== "" && (was || this.lead(theirs) === to)) {
           return this.cross(from, own, theirs, text, now);
         }
+        const group = this.joined(from, to);
+        if (group !== "") {
+          this.emit(now, "msg", from, to, 0, `[from the ${this.projectName(own)} project, in the group ${group}] ${text}`, theirs);
+          this.s.events[this.s.events.length - 1].origin = own;
+          return null;
+        }
         // One in no project that wrote to this project's coordinator gets its answer.
         if (theirs === "" && (this.project(own)?.between ?? "coordinators") === "coordinators" && (this.isLead(from) || this.manages(from)) && this.wroteTo(to, own, now)) {
           this.emit(now, "msg", from, to, 0, `[from the ${this.projectName(own)} project] ${text}`, "");
@@ -1556,6 +1576,9 @@ export const COORDINATOR = "coordinator";
 // hub (its record may be gone). claude.ai can't be told, so the session may wake and try to go on:
 // the hub refuses it and says that it is done (closedCloud below). `crew say` opens it again.
 export type ClosedCloud = { id: string; agent: string; session: string; why: string; at: i64 };
+
+export type JointMember = { name: string; project: string };
+export type Joint = { name: string; by: string; at: i64; members: JointMember[] };
 
 export type CloudStart = {
   id: string; // c<n>

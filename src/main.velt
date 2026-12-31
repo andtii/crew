@@ -16,7 +16,7 @@ import { ProfileRow, Handoff, kTokens } from "./fleet";
 import { PrRow } from "./prs";
 import { mkdirSync, realpathSync, readDirSync, statSync } from "velt/fs";
 import { exec } from "velt/process/child";
-import { CloudStart, Session, Runner, Alert, HandoffRecord, LoginRecord, Memory, Question, Share, ProjectRepo, RepoPlace, Preview } from "./store";
+import { CloudStart, Session, Runner, Alert, HandoffRecord, LoginRecord, Memory, Question, Share, ProjectRepo, RepoPlace, Preview, Joint } from "./store";
 import { withRules } from "./routine";
 import { ProjectRow, Moved, ProjectPatch, LayoutPatch } from "./projects";
 import { SetupPlan, SetupDone } from "./setup";
@@ -311,6 +311,12 @@ subscriptions are shared; a hub with none works as one):
                                   [--cloud-repo url|none] [--archive on|off]
                                   [--routine on|off] its sessions push their own branches, open pull
                                   requests and claim tasks without asking (only you change it)
+  crew joint                      the groups of sessions that may write across projects
+  crew joint add <group> <session>...
+                                  a coordinator puts sessions of its own project in one; those in it write
+                                  to each other by name (crew send), and share nothing else
+  crew joint drop <group> [<session>...]
+                                  takes them out; without a session, all of your project's
   crew project setup [--yes]      how crew would sort what is here into projects (--yes does it; the
                                   dashboard's Setup lets you change it first)
                                   [--repos b,c=quiet] [--drop-repos b] its other repositories (owner/name, or
@@ -977,6 +983,34 @@ function sharesOf(text: string): Share[] {
 }
 
 // crew project [add|set|setup|move|use|remove] ...
+// Sessions of several projects that may write to each other (joint.velt).
+async function jointCommand(a: ParsedArgs): Promise<void> {
+  const sub = a.positionals.length > 1 ? a.positionals[1] : "list";
+  const name = a.positionals.length > 2 ? a.positionals[2] : "";
+  const names = a.positionals.slice(3);
+  if (sub === "list") {
+    const all = JSON.parse<Joint[]>(await call({ op: "joints" }));
+    if (all.length === 0) {
+      console.log("no groups (a coordinator makes one: crew joint add <group> <session>...)");
+    }
+    for (const j of all) {
+      console.log(`${j.name}  by ${j.by}, ${ago(j.at)}: ${j.members.map((m) => `${m.name} (${m.project})`).join(", ")}`);
+    }
+    return;
+  }
+  if (sub === "add" && name !== "" && names.length > 0) {
+    const j = JSON.parse<Joint>(await call({ op: "joint-add", as: whoAmI(a.get("as")), name, names }));
+    console.log(`${j.name}: ${j.members.map((m) => `${m.name} (${m.project})`).join(", ")}`);
+    return;
+  }
+  if (sub === "drop" && name !== "") {
+    const r = JSON.parse<{ out: i64 }>(await call({ op: "joint-drop", as: whoAmI(a.get("as")), name, names }));
+    console.log(`${r.out} session(s) taken out of ${name}`);
+    return;
+  }
+  throw new UsageError("crew joint [list] | crew joint add <group> <session>... | crew joint drop <group> [<session>...]");
+}
+
 async function projectCommand(a: ParsedArgs): Promise<void> {
   const sub = a.positionals.length > 1 ? a.positionals[1] : "list";
   const arg = a.positionals.length > 2 ? a.positionals[2] : "";
@@ -1150,7 +1184,7 @@ async function run(argv: string[]): Promise<void> {
   }
   const asFlag = a.get("as");
   // Only commands that take part register the session; looking (who, tasks, show, wait) doesn't.
-  if (["status", "post", "claim", "note", "done", "fail", "unclaim", "cancel", "assign", "send", "inbox", "watch", "spawn", "say", "name", "interrupt", "stop", "kill", "handoff", "relieve", "project"].includes(cmd)) {
+  if (["status", "post", "claim", "note", "done", "fail", "unclaim", "cancel", "assign", "send", "inbox", "watch", "spawn", "say", "name", "interrupt", "stop", "kill", "handoff", "relieve", "project", "joint"].includes(cmd)) {
     await registerSession(asFlag);
   }
   switch (cmd) {
@@ -1273,6 +1307,9 @@ async function run(argv: string[]): Promise<void> {
       }
       return;
     }
+    case "joint":
+      await jointCommand(a);
+      return;
     case "project":
     case "projects":
       await projectCommand(a);

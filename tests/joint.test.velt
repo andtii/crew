@@ -1,0 +1,76 @@
+import { emptyState, Store, OPERATOR } from "../src/store";
+import { runnerJoin, spawnSession, report } from "../src/fleet";
+import { addProject, setProject } from "../src/projects";
+import { joints, jointAdd, jointDrop } from "../src/joint";
+
+const MIN: i64 = 60000;
+
+function refused(f: () => void throws Error): string {
+  try {
+    f();
+  } catch (e) {
+    return e.message;
+  }
+  return "";
+}
+
+type Two = { st: Store; velt: string; velvet: string; a: string; b: string };
+
+// Two projects, each with a coordinator and a worker in the cloud (a: velt's, b: velvet's).
+function setUp(): Two {
+  const st = new Store(emptyState());
+  addProject(st, OPERATOR, "velt", "Velt", "velt-lang/velt", ["/velt"], "", 0);
+  addProject(st, OPERATOR, "velvet", "Velvet", "velt-lang/velvet", ["/velvet"], "", 0);
+  runnerJoin(st, "mac", "h", "darwin", ["/"], true, [], 0);
+  const lead = (project: string, dir: string): string => {
+    const c = spawnSession(st, OPERATOR, "mac", null, dir, "/maintain", "", "", "coordinator", 0, "", true, "coordinator", [], "", true, "", project);
+    report(st, "mac", c.id, [], "working", `c-${project}`, -1.0, "", dir, 1 * MIN);
+    st.join(c.agent, "h", "darwin", ["mac"], dir, 1 * MIN);
+    return c.agent.clone();
+  };
+  const velt = lead("velt", "/velt");
+  const velvet = lead("velvet", "/velvet");
+  st.join("cloud-a", "vm1", "linux", ["cloud"], "/velt", 2 * MIN);
+  st.join("cloud-b", "vm2", "linux", ["cloud"], "/velvet", 2 * MIN);
+  return { st, velt, velvet, a: "cloud-a", b: "cloud-b" };
+}
+
+export function test_a_group_lets_two_projects_write() {
+  const { st, velt, velvet, a, b } = setUp();
+  assertEq(`${st.projectOf(a)} ${st.projectOf(b)}`, "velt velvet");
+  assert(refused(() => { st.send(a, b, "hi", 3 * MIN); }).includes("messages stay in their project"));
+  // Each coordinator its own only, and nobody else.
+  assert(refused(() => { jointAdd(st, velt, "framework", [b], 3 * MIN); }).includes("its own coordinator adds it"));
+  assert(refused(() => { jointAdd(st, a, "framework", [a], 3 * MIN); }).includes("coordinator adds"));
+  jointAdd(st, velt, "framework", [a], 3 * MIN);
+  assert(refused(() => { st.send(a, b, "hi", 3 * MIN); }) !== "");
+  jointAdd(st, velvet, "framework", [b, b], 4 * MIN);
+  const since = st.lastSeq();
+  st.send(a, b, "the branch is green", 5 * MIN);
+  const got = st.eventsFor(b, since);
+  assertEq(got.map((e) => `${e.from} ${e.text}`).join("|"), "cloud-a [from the Velt project, in the group framework] the branch is green");
+  // Both projects' pages show it, marked as from outside.
+  assertEq(`${st.messagesOf("velt", 9).some((e) => e.text.includes("green"))} ${st.messagesOf("velvet", 9).some((e) => e.text.includes("green"))}`, "true true");
+  st.send(b, a, "merged", 5 * MIN);
+  // Those not in it are still out of reach, and so is everybody at once.
+  assert(refused(() => { st.send(a, velvet, "hi", 5 * MIN); }) !== "");
+  assertEq(joints(st).map((j) => `${j.name}: ${j.members.map((m) => `${m.name}/${m.project}`).join(" ")}`).join(), "framework: cloud-a/velt cloud-b/velvet");
+}
+
+export function test_a_group_ends() {
+  const { st, velt, velvet, a, b } = setUp();
+  jointAdd(st, velt, "framework", [a], 3 * MIN);
+  jointAdd(st, velvet, "framework", [b], 3 * MIN);
+  assert(refused(() => { jointDrop(st, velt, "framework", [b], 4 * MIN); }).includes("its own coordinator takes it out"));
+  // A project that wants nothing from others ends it at once.
+  setProject(st, OPERATOR, "velvet", "", null, [], [], "none");
+  assert(refused(() => { st.send(a, b, "hi", 4 * MIN); }) !== "");
+  assert(refused(() => { jointAdd(st, velvet, "framework", [b], 4 * MIN); }).includes("takes part in no messages"));
+  setProject(st, OPERATOR, "velvet", "", null, [], [], "coordinators");
+  st.send(a, b, "hi", 4 * MIN);
+  assertEq(jointDrop(st, velt, "framework", [], 5 * MIN), 1);
+  assert(refused(() => { st.send(a, b, "hi", 5 * MIN); }) !== "");
+  // The operator ends all of it.
+  assertEq(jointDrop(st, OPERATOR, "framework", [], 6 * MIN), 1);
+  assertEq(joints(st).length, 0);
+}

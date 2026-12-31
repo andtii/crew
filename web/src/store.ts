@@ -21,7 +21,7 @@ import { MODEL_CHOICES, EFFORT_CHOICES, CODEX_EFFORT_CHOICES, codexModel, sessio
     type Preview,
     RpcError,
     type PrRow, type CoordinatorSetup, type Memory, type Question, type Todo, type CloudStart, type HubInfo , type Stats, type Projects, type ProjectRow, type PrSync,
-    vaultToken, keepVaultToken, deviceKey, keepDeviceKey, type SecretAsk, type SecretInfo, type SecretState,
+    vaultToken, keepVaultToken, deviceKey, keepDeviceKey, type SecretAsk, type Joint, type SecretInfo, type SecretState,
     type SetupPlan, type SetupDone, type ProjectPatch, type ProjectRepo, type Layout, type RepoPlace, type RepoAt, TreeRow, type Follow } from './api';
 import { refsIn } from './util';
 import { startPush } from './push';
@@ -56,6 +56,7 @@ export const st = signal({
     memories: [] as Memory[],
     questions: [] as Question[],
     secretAsks: [] as SecretAsk[],
+    joints: [] as Joint[],
     contextLimit: 500000,
     coordinatorTodos: [] as Todo[],
     projects: [] as Projects, // none: the hub works as one
@@ -474,6 +475,7 @@ export async function refresh() {
     st.memories = s.memories ?? [];
     st.questions = s.questions ?? [];
     st.secretAsks = s.secretAsks ?? [];
+    st.joints = s.joints ?? [];
     if (ui.view === 'secrets' || st.secretAsks.some((a) => a.status === 'open')) void loadSecrets();
     st.contextLimit = s.contextLimit ?? 500000;
     st.coordinatorTodos = s.coordinatorTodos ?? [];
@@ -539,6 +541,11 @@ function load(key: string): string {
     } catch {
         return '';
     }
+}
+
+/** The sessions in it can write to their own project only again. */
+export async function endGroup(name: string) {
+    if (confirm(`End the group ${name}? Its sessions can then write only within their own project.`) && (await act('joint-drop', { name, names: [] }))) await refresh();
 }
 
 export async function act(op: string, args: Record<string, unknown>) {
