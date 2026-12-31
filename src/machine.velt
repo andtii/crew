@@ -11,7 +11,10 @@ import { MachineStats } from "./store";
 // CPU time counters from /proc/stat, kept between samples for a CPU percentage on Linux.
 export type CpuTicks = { total: i64; idle: i64 };
 
-export type Sample = { stats: MachineStats; ticks: CpuTicks };
+// What the sessions `of` (their process ids) used at `at`, kept between samples on Windows.
+export type Trees = { at: i64; of: string; rss: i64 };
+
+export type Sample = { stats: MachineStats; ticks: CpuTicks; trees: Trees };
 
 const MB: i64 = 1048576;
 
@@ -272,11 +275,29 @@ export function topBusy(out: string): f64 {
   return 1.0 - idle / 100.0;
 }
 
-const WIN_QUERY = "$o=Get-CimInstance Win32_OperatingSystem; $c=(Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average; $d=Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='$($env:SystemDrive)'\"; \"$($o.TotalVisibleMemorySize) $($o.FreePhysicalMemory) $c $($d.Size) $($d.FreeSpace)\"; Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $([math]::Round($_.WorkingSetSize/1024))\" }";
+const WIN_QUERY = "$o=Get-CimInstance Win32_OperatingSystem; $c=(Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average; $d=Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='$($env:SystemDrive)'\"; \"$($o.TotalVisibleMemorySize) $($o.FreePhysicalMemory) $c $($d.Size) $($d.FreeSpace)\"";
 
-async function windows(m: MachineStats, pids: i64[]): Promise<void> {
+// Every process with its parent and memory: most of what a sample costs. Windows works about a
+// second of processor time on it, whichever properties are asked for (measured 2026-12-31).
+const WIN_TREES = "; Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $([math]::Round($_.WorkingSetSize/1024))\" }";
+
+const TREES_MS: i64 = 300000;
+
+// Whether to ask Windows for every process again: other sessions run than last time, there is
+// no answer yet, or the last one is five minutes old.
+export function treesDue(last: Trees, pids: i64[], now: i64): bool {
+  return pids.length > 0 && (last.rss < 0 || last.of !== pids.join(" ") || now - last.at >= TREES_MS);
+}
+
+async function windows(m: MachineStats, pids: i64[], last: Trees): Promise<Trees> {
+  const now = Date.now() as i64;
+  const due = treesDue(last, pids, now);
+  let trees: Trees = due ? { at: now, of: pids.join(" "), rss: -1 } : last;
+  if (pids.length > 0 && !due) {
+    m.sessionsRss = last.rss;
+  }
   try {
-    const out = (await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", WIN_QUERY])).stdout.split("\n");
+    const out = (await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", due ? WIN_QUERY + WIN_TREES : WIN_QUERY])).stdout.split("\n");
     const f = out[0].trim().split(/\s+/);
     if (f.length >= 5) {
       m.memTotal = num(f[0]) * 1024;
@@ -285,24 +306,28 @@ async function windows(m: MachineStats, pids: i64[]): Promise<void> {
       m.diskTotal = num(f[3]);
       m.diskAvail = num(f[4]);
     }
-    if (pids.length > 0) {
+    if (due) {
       let sum: i64 = 0;
       for (const x of treeRss(out.slice(1).join("\n"), pids)) {
         sum += x;
       }
       m.sessionsRss = sum;
+      trees = { at: now, of: pids.join(" "), rss: sum > 0 ? sum : -1 };
     }
   } catch (e) {
     // no PowerShell
   }
+  return trees;
 }
 
-// One sample. `pids` are the runner's sessions; `prev` the last CPU counters (Linux).
-export async function sample(pids: i64[], dir: string, maxSessions: i64, prev: CpuTicks): Promise<Sample> {
+// One sample. `pids` are the runner's sessions; `prev` the last CPU counters (Linux),
+// `last` what the sessions used when that was last asked (Windows).
+export async function sample(pids: i64[], dir: string, maxSessions: i64, prev: CpuTicks, last: Trees): Promise<Sample> {
   const m = blank();
   m.sessions = pids.length as i64;
   m.maxSessions = maxSessions;
   let ticks = prev;
+  let trees = last;
   const os = platform();
   if (os === "linux") {
     ticks = await linux(m, prev);
@@ -310,7 +335,7 @@ export async function sample(pids: i64[], dir: string, maxSessions: i64, prev: C
     await macos(m);
   }
   if (os === "win32") {
-    await windows(m, pids);
+    trees = await windows(m, pids, last);
   } else {
     m.sessionsRss = await unixTrees(pids);
     if (existsSync(dir)) {
@@ -318,5 +343,5 @@ export async function sample(pids: i64[], dir: string, maxSessions: i64, prev: C
     }
   }
   m.room = roomFor(m, m.sessions, maxSessions);
-  return { stats: m, ticks };
+  return { stats: m, ticks, trees };
 }
