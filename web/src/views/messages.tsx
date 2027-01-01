@@ -24,8 +24,8 @@ export function MessageRow(e: CrewEvent) {
                 {other && Tile(other, 18)}
                 <span class="mono sm strong" title={e.from}>{short(e.from)}</span>
                 <span class="sm dim">to</span>
-                <span class="mono sm">{sent ? `${other?.name}’s coordinator` : audience(e.to, e.project)}</span>
-                {out && !sent && Chip('info', e.origin ? `from the ${tileOf(e.origin).name} coordinator` : 'from outside the projects')}
+                <span class="mono sm">{sent && e.to === 'coordinator' ? `${other?.name}’s coordinator` : audience(e.to, e.project)}</span>
+                {out && !sent && Chip('info', e.origin ? `from ${e.to === 'coordinator' ? `the ${tileOf(e.origin).name} coordinator` : tileOf(e.origin).name}` : 'from outside the projects')}
                 {sent && Chip('info', `sent to ${other?.name}`)}
                 {e.kind === 'handoff' && Chip('off', 'handover')}
                 {!ui.project && st.projects.length > 0 && !out && e.project && Chip('off', tileOf(e.project).name)}
@@ -148,7 +148,7 @@ export function Messages() {
                                         </span>
                                     </div>
                                 ))}
-                                <span class="sm muted">These sessions may write to each other. Nothing else is shared.</span>
+                                <div class="card-note">These sessions may write to each other. Nothing else is shared.</div>
                             </div>,
                         )}
                 </div>
