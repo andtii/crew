@@ -407,8 +407,9 @@ export function test_finished_cloud_sessions_are_told() {
   // The hub doesn't know yet when it last said something: counted from its first look.
   assertEq(ends(9000 * MIN), "");
   remind(st, 3 * MIN);
-  // At work: nothing. Two hours without a word about it: asked. A note of its own is a word.
+  // At work: nothing. An hour without a word about it: asked. A note of its own is a word.
   assertEq(ends(60 * MIN), "");
+  assertEq(ends(62 * MIN), "");
   assert(ends(130 * MIN).includes(`${cs.id} (T-${t.id} fix #1) has said nothing new about its work for 2h 7m`));
   st.note("cloud-new", t.id, "halfway", 131 * MIN);
   assertEq(ends(140 * MIN), "");

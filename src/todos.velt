@@ -17,7 +17,9 @@ const QUESTION_MS: i64 = 10 * MIN; // a question to it, unanswered
 const UNCLAIMED_MS: i64 = 30 * MIN; // a task it posted, nobody took
 const COMMENT_MS: i64 = 10 * MIN; // a PR comment or review from outside the crew, unanswered
 const DONE_MS: i64 = 30 * MIN; // a cloud session whose task is finished, with no other
-const QUIET_MS: i64 = 120 * MIN; // a cloud session that says nothing new about its work
+// A cloud session that says nothing new about its work. An hour is also how long Claude keeps its
+// conversation cached: every wake for its watch keeps it warm, and uses a little each time.
+const QUIET_MS: i64 = 60 * MIN;
 const AWAKE_MS: i64 = 60 * MIN; // not heard from for longer: it uses nothing (endSilentClouds)
 const PUT_OFF_MS: i64 = 240 * MIN; // "it waits on purpose" holds this long: then it is asked again
 const ENDED_MS: i64 = 24 * 60 * MIN; // a worker that failed or was lost, this recently
@@ -105,7 +107,7 @@ export function todosFor(st: Store, who: string, now: i64): Todo[] {
   for (const x of spareClouds(st, now)) {
     const cs = (st.s.cloudStarts ?? []).find((c) => c.id === x.id);
     if (cs != null && starter(st, cs) === who) {
-      out.push({ key: `cloud:${x.id}`, since: x.since, text: `${x.text}, but still listens, which uses its subscription: see that its work is pushed, then crew stop ${x.id}, or give it work with crew say ${x.id} "..."` });
+      out.push({ key: `cloud:${x.id}`, since: x.since, text: `${x.text}, but still listens, which uses its subscription. Waits for something due soon (a review, a build)? Leave it: crew todo done cloud:${x.id}. Else have it push and write its handover, then crew stop ${x.id}; or give it work: crew say ${x.id} "..."` });
     }
   }
   for (const q of st.s.questions ?? []) {

@@ -94,7 +94,8 @@ pwsh -File install.ps1 -Tags windows,maintainer,github [-Hub <hub-host>:4747] [-
 - A session that is done should be stopped (`crew stop`), one in the cloud too: it wakes every half
   hour for its watch, and that uses its subscription. Whoever started it is reminded: of one on a
   machine that waits for 15 minutes, of a cloud session whose task has been finished for half an hour
-  with no other, or that has said nothing new about its work for two hours. After four hours the
+  with no other, or that has said nothing new about its work for an hour. One that waits for a review
+  can stay (`crew todo done` puts it off for four hours). After four hours the
   dashboard tells you as well. Crew doesn't stop it by itself: its work may not be pushed yet.
 - A session's safety check rightly refuses "the operator said yes" from another agent. So your
   answer can go to it from you: `crew ask "May it run the release?" "Yes" "No" --for s12` asks you,
