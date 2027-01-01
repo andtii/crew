@@ -91,6 +91,11 @@ pwsh -File install.ps1 -Tags windows,maintainer,github [-Hub <hub-host>:4747] [-
   tells the session that a message sent so is no approval of yours. It works on with your answer, but
   a step its safety check refused needs your word on its own page on claude.ai. After you answer,
   the dashboard says so, with a button that copies your answer and opens that page.
+- A session that is done should be stopped (`crew stop`), one in the cloud too: it wakes every half
+  hour for its watch, and that uses its subscription. Whoever started it is reminded: of one on a
+  machine that waits for 15 minutes, of a cloud session whose task has been finished for half an hour
+  with no other, or that has said nothing new about its work for two hours. After four hours the
+  dashboard tells you as well. Crew doesn't stop it by itself: its work may not be pushed yet.
 - A session's safety check rightly refuses "the operator said yes" from another agent. So your
   answer can go to it from you: `crew ask "May it run the release?" "Yes" "No" --for s12` asks you,
   and the hub gives s12 your answer as a turn of its own. On the dashboard, a question that names

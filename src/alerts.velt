@@ -9,6 +9,7 @@ import { coordinatorDownFor } from "./keeper";
 import { Store, Alert, Session, Runner, OPERATOR } from "./store";
 import { ended, usedOf, roomOf, engineOfInfo } from "./fleet";
 import { extraCa } from "./cloud";
+import { spareClouds } from "./todos";
 import { Note } from "./push";
 
 type Cond = { key: string; severity: string; title: string; text: string; sustain: bool };
@@ -16,6 +17,7 @@ type Cond = { key: string; severity: string; title: string; text: string; sustai
 export type Notice = { alert: Alert; kind: string }; // kind: new | worse | resolved
 
 const MIN: i64 = 60000;
+const SPARE_MS: i64 = 240 * MIN; // a finished cloud session nobody stopped
 
 export function rank(severity: string): i64 {
   return severity === "critical" ? 3 : severity === "warning" ? 2 : 1;
@@ -227,6 +229,23 @@ export function conditions(st: Store, now: i64): Cond[] {
         text: `${s.agent} finished its turn ${hours(now - s.updated)} ago: ${s.title}. crew log ${s.id}; crew say ${s.id} ...`,
       });
     }
+  }
+  // Its coordinator has been told (todos.velt) and it is still there: the person hears it, once per project.
+  const spare = spareClouds(st, now).filter((x) => now - x.since >= SPARE_MS);
+  const homes: string[] = [];
+  for (const x of spare) {
+    const home = (st.s.cloudStarts ?? []).find((c) => c.id === x.id)?.project ?? "";
+    if (!homes.includes(home)) {
+      homes.push(home.clone());
+    }
+  }
+  for (const home of homes) {
+    const its = spare.filter((x) => ((st.s.cloudStarts ?? []).find((c) => c.id === x.id)?.project ?? "") === home);
+    out.push({
+      key: `spare:${home}`, severity: "info", sustain: false,
+      title: `${its.length} cloud session${its.length === 1 ? "" : "s"}${home !== "" ? ` of ${st.projectName(home)}` : ""} may be finished and still listen${its.length === 1 ? "s" : ""}`,
+      text: `${its.map((x) => x.text).join("; ")}. The coordinator was reminded. Each uses its subscription until it is stopped: crew stop <id>, once its work is pushed.`,
+    });
   }
   // A coordinator that ended without handing over leaves its sessions with nobody to hear them.
   const owners: string[] = [];

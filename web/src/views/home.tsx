@@ -20,6 +20,7 @@ function alertTarget(key: string): { view: View; label: string; arg: string } | 
     if (['update', 'update-lost'].includes(kind)) return { view: 'fleet', label: 'See updates', arg: 'updates' };
     if (['stuck', 'ended', 'waiting'].includes(kind)) return { view: 'sessions', label: 'Open', arg: rest };
     if (kind === 'coordinator') return { view: 'overview', label: 'Open', arg: '' };
+    if (kind === 'spare') return { view: 'sessions', label: 'See sessions', arg: '' };
     if (kind === 'orphans') return { view: 'sessions', label: 'See sessions', arg: '' };
     return null;
 }
