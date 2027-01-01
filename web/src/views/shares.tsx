@@ -139,7 +139,7 @@ export function Shares() {
                                                 ) : (
                                                     <>
                                                         <span class="block"><span class="strong">{all}</span>{clouds > 0 && `, ${clouds} of them in the cloud`}</span>
-                                                        {some && <span class="sm muted block">{run.map(([p, n]) => `${n} ${tileOf(p).name}`).join(', ')}</span>}
+                                                        {some && <span class="sm muted block">{run.map(([p, n]) => `${n} ${tileOf(p).name}${s.cloud.get(p) ? ` (${s.cloud.get(p)} cloud)` : ''}`).join(', ')}</span>}
                                                     </>
                                                 )}
                                             </td>
