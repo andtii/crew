@@ -187,11 +187,12 @@ export function machineOf(dir: string): string {
     return of.length > 0 ? of[0].name : '';
 }
 
-/** The subscriptions by name, over every machine: [name, share of its week used, running]. */
-export function accounts(): { name: string; used: number; resetsAt: number; running: Map<string, number>; limitedUntil: number; states: string[] }[] {
-    const out = new Map<string, { name: string; used: number; resetsAt: number; running: Map<string, number>; limitedUntil: number; states: string[] }>();
+/** The subscriptions by name, over every machine: its week's use, and the sessions of each project on it,
+ *  `cloud` of them in the cloud. A cloud session that joined on its own doesn't say whose it is: not counted. */
+export function accounts(): { name: string; used: number; resetsAt: number; running: Map<string, number>; cloud: Map<string, number>; limitedUntil: number; states: string[] }[] {
+    const out = new Map<string, { name: string; used: number; resetsAt: number; running: Map<string, number>; cloud: Map<string, number>; limitedUntil: number; states: string[] }>();
     for (const p of st.profiles) {
-        const x = out.get(p.name) ?? { name: p.name, used: -1, resetsAt: 0, running: new Map<string, number>(), limitedUntil: 0, states: [] };
+        const x = out.get(p.name) ?? { name: p.name, used: -1, resetsAt: 0, running: new Map<string, number>(), cloud: new Map<string, number>(), limitedUntil: 0, states: [] };
         const week = p.usage.find((w) => w.window === 'seven_day');
         if (week && usagePct(week, now.value) / 100 >= x.used) {
             x.used = usagePct(week, now.value) / 100;
@@ -205,6 +206,14 @@ export function accounts(): { name: string; used: number; resetsAt: number; runn
         if (ended(s)) continue;
         const x = out.get(s.profile || 'default');
         if (x) x.running.set(s.project ?? '', (x.running.get(s.project ?? '') ?? 0) + 1);
+    }
+    for (const c of st.cloudStarts) {
+        if (!c.agent || ['left', 'failed', 'queued'].includes(c.status)) continue; // as the hub counts them (cloudLoad)
+        const x = out.get(c.profile || 'default');
+        const of = c.project ?? '';
+        if (!x) continue;
+        x.running.set(of, (x.running.get(of) ?? 0) + 1);
+        x.cloud.set(of, (x.cloud.get(of) ?? 0) + 1);
     }
     return [...out.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
