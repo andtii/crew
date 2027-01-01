@@ -893,13 +893,24 @@ export function tellable(q: Question): Session[] {
     return [...st.sessions, ...clouds].filter((s) => !ended(s) && (s.project ?? '') === (q.project ?? '') && s.agent !== q.from && (q.forWhom?.includes(s.agent) || named.has(s.id) || named.has(s.agent)));
 }
 
+/** The cloud start a name belongs to, as the hub finds it (cloudOf in src/fleet.velt): by its c<n>, by
+ *  its session's page, else the newest with that name. Two may have had one name, and one may have
+ *  taken another since it started. */
+function cloudOf(name: string): CloudStart | undefined {
+    const bare = (x: string) => x.match(/(?:session_|cse_)(\w+)/)?.[1] ?? '';
+    const page = bare(st.agents.find((a) => a.name === name)?.link ?? '');
+    const all = [...st.cloudStarts].reverse();
+    return all.find((c) => c.id === name) ?? (page ? all.find((c) => bare(c.session) === page) : undefined) ?? all.find((c) => c.agent !== '' && c.agent === name);
+}
+
 /** The pages of the cloud sessions that got your answer. Crew reaches them only with `claude -p --cloud`,
  *  and Claude Code tells the session that such a message is no approval of yours: where it needs one
  *  (its safety check refused a step), you say it on its own page. */
 export function cloudPages(q: Question): { id: string; url: string }[] {
     if (q.answeredBy !== 'operator' || q.status !== 'answered' || q.relay || q.share || q.tidy) return [];
-    return st.cloudStarts
-        .filter((c) => c.status === 'joined' && c.session && (c.project ?? '') === (q.project ?? '') && [q.from, ...(q.forWhom ?? [])].some((n) => n === c.agent || n === c.id))
+    const starts = [q.from, ...(q.forWhom ?? [])].map(cloudOf);
+    return starts
+        .filter((c, i): c is CloudStart => !!c && c.status === 'joined' && !!c.session && (c.project ?? '') === (q.project ?? '') && starts.indexOf(c) === i)
         .map((c) => ({ id: c.id, url: cloudUrl(c.session) }));
 }
 
