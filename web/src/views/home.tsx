@@ -2,7 +2,7 @@
 
 import { signal } from 'sigx';
 import type { CrewEvent, Question } from '../api';
-import { st, ui, now, go, openProjects, ackAlert, ackAll, other, answerQuestion, tellable, tellOn, setTell, newProject, moveWho, activeAlerts, projectName, type View } from '../store';
+import { st, ui, now, go, openProjects, ackAlert, ackAll, other, answerQuestion, tellable, tellOn, setTell, cloudPages, copyOwnWord, gave, newProject, moveWho, activeAlerts, projectName, type View } from '../store';
 import { needs, needsOf, tileOf, SHARED, activity, short, audience, peopleOf, cloudsOf, prNote, leadOf, runningOn, isUp, fits, type Need } from '../derive';
 import { ago, dueSummary, gb } from '../util';
 import { Icon, Card, Chip, Header, Tile, To } from '../ui';
@@ -224,6 +224,31 @@ function Answers(q: Question) {
     );
 }
 
+/** The way to a cloud session's own page, with your answer on the clipboard. */
+function PageLinks(q: Question) {
+    return cloudPages(q).map((c) => (
+        <a key={c.id} class="btn sm" href={c.url} target="_blank" rel="noreferrer" onClick={() => copyOwnWord(q)}>
+            Copy my answer and open {c.id} {Icon('external', 11)}
+        </a>
+    ));
+}
+
+/** After an answer to a cloud session: it has it, but may not take it as your approval. */
+function SaidNote(mine: (q: Question) => boolean) {
+    const q = st.questions.find((x) => x.id === gave.id && mine(x));
+    if (!q || cloudPages(q).length === 0) return null;
+    return (
+        <div class="card-note own-word" role="status">
+            <span>
+                Your answer to {short(q.from)} is sent. If it asked for your permission, say it on its own page too: Claude Code doesn’t let a cloud session take a message from crew as your approval.
+            </span>
+            {PageLinks(q)}
+            <button class="btn sm ghost" onClick={() => (gave.id = 0)}>Done</button>
+            {gave.note && <span class="sm muted">{gave.note}</span>}
+        </div>
+    );
+}
+
 /** The list; `project` narrows it to one (its overview), null is every one (Home). */
 export function NeedsCard(project: string | null) {
     const list = project === null ? needs.value : needsOf(project);
@@ -232,13 +257,14 @@ export function NeedsCard(project: string | null) {
     const recent = st.questions.filter((q) => q.status !== 'open' && mine(q)).sort((a, b) => b.answeredAt - a.answeredAt).slice(0, 5);
     const known = project === null ? activeAlerts.value.filter((a) => a.acked) : [];
     const alerts = list.filter((n) => n.kind === 'alert').length;
-    if (project !== null && list.length === 0) return null;
+    if (project !== null && list.length === 0 && !st.questions.some((q) => q.id === gave.id && mine(q) && cloudPages(q).length > 0)) return null;
     return Card(
         {
             title: 'Needs you', count: list.length || '', id: 'needs',
             right: project === null && alerts > 1 && <button class="btn sm ghost" onClick={ackAll} title="Every alert in the list, quiet until it resolves or gets worse">Got all {alerts} alerts</button>,
         },
         <div>
+            {SaidNote(mine)}
             {list.map((n) => NeedRow(n, project === null && st.projects.length > 0))}
             {list.length === 0 && <div class="empty-row">{Icon('check')} {st.projects.length > 0 ? 'Nothing needs you in any project.' : 'Nothing needs you.'}</div>}
             {lead.length > 0 && (
@@ -256,6 +282,7 @@ export function NeedsCard(project: string | null) {
                             <span class="dim">{short(q.from)}:</span> {q.status === 'withdrawn' ? <s>{q.question}</s> : q.question}
                             <div>
                                 <b>{q.answer}</b> <span class="dim">{q.status === 'decided' ? 'decided itself' : `${q.status === 'withdrawn' ? 'withdrawn ' : ''}by ${short(q.answeredBy)}`}, {ago(q.answeredAt, now.value)} ago</span>
+                                {PageLinks(q)}
                             </div>
                         </div>
                     ))}

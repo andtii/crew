@@ -4,7 +4,7 @@
 import { signal, computed } from 'sigx';
 import { MODEL_CHOICES, EFFORT_CHOICES, CODEX_EFFORT_CHOICES, codexModel, sessionEngine, profileEngine, type Engine, type ModelInfo, modelLabel,
     rpc,
-    cloudAsSession,
+    cloudAsSession, cloudUrl,
     OPERATOR,
     ended,
     type Agent,
@@ -893,6 +893,30 @@ export function tellable(q: Question): Session[] {
     return [...st.sessions, ...clouds].filter((s) => !ended(s) && (s.project ?? '') === (q.project ?? '') && s.agent !== q.from && (q.forWhom?.includes(s.agent) || named.has(s.id) || named.has(s.agent)));
 }
 
+/** The pages of the cloud sessions that got your answer. Crew reaches them only with `claude -p --cloud`,
+ *  and Claude Code tells the session that such a message is no approval of yours: where it needs one
+ *  (its safety check refused a step), you say it on its own page. */
+export function cloudPages(q: Question): { id: string; url: string }[] {
+    if (q.answeredBy !== 'operator' || q.status !== 'answered' || q.relay || q.share || q.tidy) return [];
+    return st.cloudStarts
+        .filter((c) => c.status === 'joined' && c.session && (c.project ?? '') === (q.project ?? '') && [q.from, ...(q.forWhom ?? [])].some((n) => n === c.agent || n === c.id))
+        .map((c) => ({ id: c.id, url: cloudUrl(c.session) }));
+}
+
+/** What you paste there: the question goes with it, so that "Yes" says to what. */
+export const ownWord = (q: Question) => `My answer to q${q.id}: ${q.answer}\n\nThe question was: ${q.question}`;
+export const gave = signal({ id: 0, note: '' }); // the answer just given, for the note about its page
+
+export async function copyOwnWord(q: Question) {
+    gave.id = q.id;
+    try {
+        await navigator.clipboard.writeText(ownWord(q));
+        gave.note = 'Copied: paste it there and send it.';
+    } catch {
+        gave.note = "The browser didn't allow copying: write your answer there yourself.";
+    }
+}
+
 const tells = signal({ on: {} as Record<string, boolean> });
 /** Ticked from the start only where it was asked for: a session that is merely named is yours to tick. */
 export const tellOn = (q: Question, agent: string) => tells.on[`${q.id} ${agent}`] ?? q.forWhom?.includes(agent) ?? false;
@@ -909,6 +933,8 @@ export async function answerQuestion(id: number, choice: number, text = '') {
             other.id = 0;
             other.text = '';
         }
+        gave.id = id;
+        gave.note = '';
         await refresh();
     }
     other.busy = 0;

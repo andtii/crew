@@ -87,6 +87,10 @@ pwsh -File install.ps1 -Tags windows,maintainer,github [-Hub <hub-host>:4747] [-
   gives it one, as `crew say` does. Broadcasts don't. Your own answer always comes as a turn, also
   to a busy session and to a cloud session crew started: what a session hears on its watch is an
   event, which its safety check doesn't take for your word.
+- A cloud session is the exception: crew reaches it only with `claude -p --cloud`, and Claude Code
+  tells the session that a message sent so is no approval of yours. It works on with your answer, but
+  a step its safety check refused needs your word on its own page on claude.ai. After you answer,
+  the dashboard says so, with a button that copies your answer and opens that page.
 - A session's safety check rightly refuses "the operator said yes" from another agent. So your
   answer can go to it from you: `crew ask "May it run the release?" "Yes" "No" --for s12` asks you,
   and the hub gives s12 your answer as a turn of its own. On the dashboard, a question that names
