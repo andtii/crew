@@ -902,6 +902,10 @@ a.line:hover { background: var(--hover); text-decoration: none; }
 .notify .bad { color: var(--bad); overflow-wrap: anywhere; }
 .notify-dev { padding: 8px 0; }
 
+/* an answer to a cloud session: the way to its own page */
+.own-word { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.own-word > span:first-child { flex: 1 1 320px; min-width: 0; }
+
 /* a question: which sessions hear the answer from you */
 .tell { border: 0; margin: 10px 0 4px; padding: 0; min-width: 0; }
 .tell legend { padding: 0; }
