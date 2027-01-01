@@ -109,13 +109,15 @@ export function Shares() {
                     <div class="table-scroll">
                         <table class="grid-table subs">
                             <thead>
-                                <tr><th scope="col">Account</th><th scope="col">Used this week</th><th scope="col">Resets</th><th scope="col">Running</th>{some && <th scope="col">May be used by</th>}</tr>
+                                <tr><th scope="col">Account</th><th scope="col">Used this week</th><th scope="col">Resets</th><th scope="col">Sessions</th>{some && <th scope="col">May be used by</th>}</tr>
                             </thead>
                             <tbody>
                                 {subs.map((s) => {
                                     const pct = Math.round(s.used * 100);
                                     const hot = pct >= 90;
                                     const run = [...s.running.entries()].filter(([, n]) => n > 0);
+                                    const all = run.reduce((n, [, k]) => n + k, 0);
+                                    const clouds = [...s.cloud.values()].reduce((n, k) => n + k, 0);
                                     const may = projects.filter((p) => p.row.profiles.length === 0 || p.row.profiles.includes(s.name));
                                     return (
                                         <tr key={s.name}>
@@ -131,7 +133,16 @@ export function Shares() {
                                                 )}
                                             </td>
                                             <td>{s.resetsAt > now.value ? `${day(s.resetsAt)}, in ${Math.round((s.resetsAt - now.value) / 3600000)}h` : <span class="dim">–</span>}</td>
-                                            <td>{run.length === 0 ? <span class="dim">nobody</span> : some ? run.map(([p, n]) => `${n} ${tileOf(p).name}`).join(', ') : run.reduce((n, [, k]) => n + k, 0)}</td>
+                                            <td>
+                                                {run.length === 0 ? (
+                                                    <span class="dim">nobody</span>
+                                                ) : (
+                                                    <>
+                                                        <span class="block"><span class="strong">{all}</span>{clouds > 0 && `, ${clouds} of them in the cloud`}</span>
+                                                        {some && <span class="sm muted block">{run.map(([p, n]) => `${n} ${tileOf(p).name}${s.cloud.get(p) ? ` (${s.cloud.get(p)} cloud)` : ''}`).join(', ')}</span>}
+                                                    </>
+                                                )}
+                                            </td>
                                             {some && <td>{may.length === projects.length ? 'every project' : may.length === 0 ? 'nobody' : may.map((p) => p.row.name).join(', ')}</td>}
                                         </tr>
                                     );
