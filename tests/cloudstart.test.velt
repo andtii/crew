@@ -1,5 +1,7 @@
 import { emptyState, Store, OPERATOR, ProfileInfo, COORDINATOR, Command } from "../src/store";
-import { runnerJoin, runnerSeen, takeCommands, spawnCloud, cloudReport, cloudStarted, cloudLines, cloudSay, cloudStop, removeClouds, cloudAsSession, cloudOf, endSilentClouds, tellLateClouds, cloudLoad, profileRows, closedText } from "../src/fleet";
+import { spawnSession, runnerJoin, runnerSeen, takeCommands, spawnCloud, cloudReport, cloudStarted, cloudLines, cloudSay, cloudStop, removeClouds, cloudAsSession, cloudOf, endSilentClouds, tellLateClouds, cloudLoad, profileRows, closedText } from "../src/fleet";
+import { todosFor, todoDone, remind } from "../src/todos";
+import { conditions } from "../src/alerts";
 import { tidy, tidiedText } from "../src/housekeeping";
 import { transcriptLines } from "../src/claude";
 import { sentOk, neverLeft, cloudSayArgs } from "../src/runner";
@@ -383,4 +385,52 @@ export function test_a_start_stopped_on_its_runner_stays_stopped() {
   assert(late.status === "left" && late.error.includes(`archive it at https://claude.ai/code/session_${goes}`));
   assertEq(st.closedCloud("cloud-z", `https://claude.ai/code/session_${goes}`)?.id ?? "", goes);
   assert(st.s.events.some((e) => e.text.startsWith(`${goes}: stopped by mac-1 before it joined`)));
+}
+
+// One that looks finished still listens, and uses its subscription: whoever started it is told
+// (a loose end), and after four hours the operator.
+export function test_finished_cloud_sessions_are_told() {
+  const st = setUp();
+  const boss = spawnSession(st, OPERATOR, "pc", null, "", "/maintain", "", "", "", 0, "", false, "coordinator");
+  const t = st.post(boss.agent, "fix #1", "the brief", COORDINATOR, null, [], 0);
+  const cs = spawnCloud(st, boss.agent, "", t.id, "", "claude2", REPO, 1 * MIN);
+  cloudReport(st, "pc", cs.id, "started", "cse_1", "", 2 * MIN);
+  st.join("cloud-new", "vm", "linux", ["cloud"], "/x", 3 * MIN);
+  cloudStarted(st, "cloud-new", cs.id, 3 * MIN);
+  st.claim("cloud-new", t.id, 4 * MIN);
+  const ends = (at: i64): string => {
+    runnerSeen(st, "pc", at);
+    st.touch("cloud-new", at); // its watch
+    return todosFor(st, boss.agent, at).filter((x) => x.key.startsWith("cloud:")).map((x) => x.text).join("|");
+  };
+  const told = (at: i64): bool => conditions(st, at).some((c) => c.key.startsWith("spare:"));
+  // The hub doesn't know yet when it last said something: counted from its first look.
+  assertEq(ends(9000 * MIN), "");
+  remind(st, 3 * MIN);
+  // At work: nothing. An hour without a word about it: asked. A note of its own is a word.
+  assertEq(ends(60 * MIN), "");
+  assertEq(ends(62 * MIN), "");
+  assert(ends(130 * MIN).includes(`${cs.id} (T-${t.id} fix #1) has said nothing new about its work for 2h 7m`));
+  st.note("cloud-new", t.id, "halfway", 131 * MIN);
+  assertEq(ends(140 * MIN), "");
+  // Finished: after half an hour, with what to do.
+  st.finish("cloud-new", t.id, "done", "merged", 150 * MIN);
+  assertEq(ends(170 * MIN), "");
+  const text = ends(181 * MIN);
+  assert(text.includes(`finished T-${t.id} 31m ago and has no other task`) && text.includes(`crew stop ${cs.id}`));
+  // "It waits on purpose" holds for four hours, not for good.
+  assert(todoDone(st, boss.agent, `cloud:${cs.id}`, "waits for a build", 182 * MIN));
+  assertEq(ends(300 * MIN), "");
+  assert(!told(300 * MIN));
+  assert(ends(423 * MIN) !== "");
+  assert(told(423 * MIN));
+  // Given something to do: not finished any more.
+  cloudSay(st, boss.agent, cs.id, "next: the docs", 424 * MIN);
+  st.touch("cloud-new", 425 * MIN).statusAt = 425 * MIN;
+  assertEq(ends(470 * MIN), "");
+  // Asleep for an hour, it uses nothing; stopped, it is gone.
+  assertEq(todosFor(st, boss.agent, 700 * MIN).filter((x) => x.key.startsWith("cloud:")).length, 0);
+  assert(ends(700 * MIN) !== "");
+  cloudStop(st, boss.agent, cs.id, 701 * MIN);
+  assertEq(ends(702 * MIN), "");
 }

@@ -4,7 +4,7 @@
 // worker gets a message, the task is looked at, the question is answered, the comment is answered)
 // or the agent says it handled it (crew todo done <key>). The hub reminds the agent of them.
 
-import { Store, Session, OPERATOR } from "./store";
+import { Store, Session, CloudStart, OPERATOR, bareSession } from "./store";
 import { ended, coordinatorOf } from "./fleet";
 import { unanswered, ledgerProject, ledgerLabel, followOf, isExtra } from "./prs";
 import { spoken } from "./questions";
@@ -16,10 +16,73 @@ const IDLE_MS: i64 = 15 * MIN; // a worker waiting for its next message
 const QUESTION_MS: i64 = 10 * MIN; // a question to it, unanswered
 const UNCLAIMED_MS: i64 = 30 * MIN; // a task it posted, nobody took
 const COMMENT_MS: i64 = 10 * MIN; // a PR comment or review from outside the crew, unanswered
+const DONE_MS: i64 = 30 * MIN; // a cloud session whose task is finished, with no other
+// A cloud session that says nothing new about its work. An hour is also how long Claude keeps its
+// conversation cached: every wake for its watch keeps it warm, and uses a little each time.
+const QUIET_MS: i64 = 60 * MIN;
+const AWAKE_MS: i64 = 60 * MIN; // not heard from for longer: it uses nothing (endSilentClouds)
+const PUT_OFF_MS: i64 = 240 * MIN; // "it waits on purpose" holds this long: then it is asked again
 const ENDED_MS: i64 = 24 * 60 * MIN; // a worker that failed or was lost, this recently
 
-function dismissed(st: Store, who: string, key: string): bool {
-  return (st.s.todoDone ?? []).some((d) => d.who === who && d.key === key);
+function dismissed(st: Store, who: string, key: string, now: i64): bool {
+  // A session that still stands there hours later is asked about again: it goes on costing.
+  const again = key.startsWith("idle:") || key.startsWith("cloud:");
+  return (st.s.todoDone ?? []).some((d) => d.who === who && d.key === key && (!again || now - d.at < PUT_OFF_MS));
+}
+
+// Whose cloud session it is: whoever started it, or the coordinator when that one is gone.
+function starter(st: Store, cs: CloudStart): string {
+  if (cs.by === OPERATOR || st.sessions.some((s) => s.agent === cs.by && !ended(s))) {
+    return cs.by.clone();
+  }
+  const c = coordinatorOf(st, cs.project ?? "");
+  return c != null ? c.agent.clone() : cs.by.clone();
+}
+
+export type Spare = { id: string; text: string; since: i64 };
+
+// The cloud sessions that look finished but are still on the crew. Each wakes every half hour for
+// its watch and so uses its subscription, and claude.ai tells nobody: either its task is finished
+// and it has no other, or it has said nothing new about its work for hours.
+export function spareClouds(st: Store, now: i64): Spare[] {
+  const out: Spare[] = [];
+  for (const cs of st.s.cloudStarts ?? []) {
+    if (cs.status !== "joined" || cs.agent === "") {
+      continue;
+    }
+    const page = bareSession(cs.session);
+    const a = st.s.agents.find((x) => page !== "" && bareSession(x.link ?? "") === page) ?? st.s.agents.find((x) => x.name === cs.agent);
+    if (a == null || now - a.lastSeen > AWAKE_MS) {
+      continue;
+    }
+    let busy = false;
+    let last: i64 = 0;
+    let done: i64 = 0;
+    let spoke = a.statusAt ?? now; // not known yet: remind() starts the clock
+    for (const t of st.s.tasks) {
+      if (t.claimedBy !== a.name) {
+        continue;
+      }
+      if (t.status === "claimed") {
+        busy = true;
+      } else if ((t.status === "done" || t.status === "failed") && t.updated > done) {
+        done = t.updated;
+        last = t.id;
+      }
+      for (const n of t.notes) {
+        spoke = n.by === a.name && n.at > spoke ? n.at : spoke;
+      }
+    }
+    const name = cs.title.length > 60 ? `${cs.title.slice(0, 59)}…` : cs.title;
+    // Spoken to since (crew say puts a line in its chat): it has something to do again.
+    const told = (cs.lines ?? []).some((l) => l.kind === "user" && l.at > done);
+    if (!busy && last > 0 && !told && now - done >= DONE_MS) {
+      out.push({ id: cs.id.clone(), since: done, text: `${cs.id} (${name}) finished T-${last} ${spoken(now - done)} ago and has no other task` });
+    } else if (now - spoke >= QUIET_MS) {
+      out.push({ id: cs.id.clone(), since: spoke, text: `${cs.id} (${name}) has said nothing new about its work for ${spoken(now - spoke)}` });
+    }
+  }
+  return out;
 }
 
 function title(s: Session): string {
@@ -39,6 +102,12 @@ export function todosFor(st: Store, who: string, now: i64): Todo[] {
       out.push({ key: `idle:${s.id}`, since: s.updated, text: `${s.id} (${title(s)}) has waited ${spoken(now - s.updated)} for its next message: crew say ${s.id} "...", or crew stop ${s.id}` });
     } else if ((s.status === "failed" || s.status === "lost") && now - s.updated < ENDED_MS) {
       out.push({ key: `ended:${s.id}:${s.status}`, since: s.updated, text: `${s.id} (${title(s)}) ${s.status}${s.exit !== "" ? `: ${s.exit}` : ""}. crew say ${s.id} "..." resumes it; crew todo done ended:${s.id}:${s.status} if it is handled` });
+    }
+  }
+  for (const x of spareClouds(st, now)) {
+    const cs = (st.s.cloudStarts ?? []).find((c) => c.id === x.id);
+    if (cs != null && starter(st, cs) === who) {
+      out.push({ key: `cloud:${x.id}`, since: x.since, text: `${x.text}, but still listens, which uses its subscription. Waits for something due soon (a review, a build)? Leave it: crew todo done cloud:${x.id}. Else have it push and write its handover, then crew stop ${x.id}; or give it work: crew say ${x.id} "..."` });
     }
   }
   for (const q of st.s.questions ?? []) {
@@ -79,7 +148,7 @@ export function todosFor(st: Store, who: string, now: i64): Todo[] {
       }
     }
   }
-  return out.filter((t) => !dismissed(st, who, t.key)).sort((a, b) => (a.since - b.since) as f64);
+  return out.filter((t) => !dismissed(st, who, t.key, now)).sort((a, b) => (a.since - b.since) as f64);
 }
 
 // The agent says it handled one outside crew; a key that changes (a new comment, another failure)
@@ -104,6 +173,12 @@ const LIVE_MS: i64 = 10 * MIN;
 // list changed and 20 minutes passed since the last reminder, or every 2 hours regardless.
 // Returns how many were reminded.
 export function remind(st: Store, now: i64): i64 {
+  // Members from before the hub knew when a status was said: counted from now.
+  for (const a of st.s.agents) {
+    if (a.statusAt == null) {
+      a.statusAt = now;
+    }
+  }
   const sent = st.s.reminded ?? [];
   const out: string[][] = []; // [agent, keys, text]
   for (const a of st.s.agents) {

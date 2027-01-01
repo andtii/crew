@@ -246,7 +246,11 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
     case "leave":
       return ok({ released: st.leave(need(r.as, "name"), now, r.done ?? false) });
     case "status": {
-      st.touch(need(r.as, "name"), now).status = r.status ?? "";
+      const a = st.touch(need(r.as, "name"), now);
+      if (a.status !== (r.status ?? "")) {
+        a.statusAt = now;
+      }
+      a.status = r.status ?? "";
       return ok({ ok: true });
     }
     case "who": {

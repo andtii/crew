@@ -15,6 +15,7 @@ export type Agent = {
   repo?: string; // owner/name of the checkout it works in, when it said
   lastWatch?: i64; // when its `crew watch` last long-polled; 0 or missing: it never ran one
   project?: string; // the project it works in ("" = none yet)
+  statusAt?: i64; // when its status last said something new
 };
 
 // A project: its own sessions, tasks, messages, memories and coordinator. Machines and

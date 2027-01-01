@@ -250,10 +250,11 @@ Decisions (a session asks, a person answers, maybe much later):
                                   decides it any more. Ask again when there is a right one
 
 Loose ends (what you still have to follow up; the hub reminds you with REMIND lines):
-  crew todo                       yours: workers waiting for you, questions to you, results of tasks
-                                  you posted not looked at, tasks nobody took, workers that failed,
-                                  PR comments and reviews from outside the crew not answered
-  crew todo done <key> ["why"]    one you handled some other way: no more reminders for it
+  crew todo                       yours: workers waiting for you, cloud sessions that look finished but
+                                  still listen, questions to you, results of tasks you posted not
+                                  looked at, tasks nobody took, workers that failed, PR comments and reviews from outside the crew not answered
+  crew todo done <key> ["why"]    one you handled some other way: no more reminders for it (a session
+                                  that waits on purpose: for four hours)
   crew questions [--all]          the open ones, with their options
   crew answer <id> <n | text>     answer one: an option's number, or your own words
 
