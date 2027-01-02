@@ -208,6 +208,8 @@ export type ProfileInfo = {
   loginExpires?: i64; // ms, when its login runs out (claude auth status); 0 = unknown
   usage?: UsageWindow[]; // its usage windows, as last reported
   usageAt?: i64; // when (ms); 0 = never
+  resetSeen?: i64; // when (ms) a window was last seen to start over
+  doubt?: UsageWindow[]; // readings from right after that, far above it: a second one has to say the same
   plan?: string; // the subscription type Claude Code reports (pro, max, team, ...)
   usageNote?: string; // why there are no numbers (an API key, not signed in), when so
   engine?: string; // "codex": a Codex login (CODEX_HOME); missing = Claude Code
@@ -991,6 +993,8 @@ export class Store {
           this.closeCloud(cs, name, "it left the crew", now);
         }
         cs.status = "left";
+        cs.leftAt = now;
+        cs.woke = undefined;
         cs.updated = now;
         this.emit(now, "cloud", name, cs.by, cs.task, `${cs.id} (${name}) left the crew: its work is over; archive it on claude.ai when you are done with it`);
       }
@@ -1604,6 +1608,9 @@ export type CloudStart = {
   agent: string; // the crew name it joined as
   late?: bool; // its starter was told that it hasn't joined
   stopped?: string; // who stopped it before claude.ai had it
+  leftAt?: i64; // when it left the crew
+  woke?: bool; // it took a turn long after that, and its starter was told
+  asked?: bool; // it got a last message (crew say --final): its next turn is the answer
   note?: string; // what to know about it from the start (it will probably wait for a machine)
   error: string;
   project?: string;

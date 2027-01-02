@@ -434,3 +434,34 @@ export function test_finished_cloud_sessions_are_told() {
   cloudStop(st, boss.agent, cs.id, 701 * MIN);
   assertEq(ends(702 * MIN), "");
 }
+
+// Off the crew, yet claude.ai wakes it for every event of a pull request it follows: its starter
+// hears it once, the person by an alert; a last message leaves it off the crew, its answer counts
+// as no waking.
+export function test_an_ended_one_that_still_wakes() {
+  const st = setUp();
+  const a = joined(st, "cloud-a", 1 * MIN);
+  const told = () => st.s.events.filter((e) => e.text.includes("still wakes")).length;
+  const alert = (now: i64) => conditions(st, now).find((x) => x.key.startsWith("awake:")) ?? null;
+  cloudStop(st, OPERATOR, a, 2 * MIN);
+  assert(takeCommands(st, "pc")[0].text.includes("unsubscribe from every pull request"));
+  st.leave("cloud-a", 3 * MIN, true);
+  cloudLines(st, a, [{ kind: "assistant", text: "all done" }], 4 * MIN);
+  assertEq(told(), 0);
+  assert(alert(5 * MIN) == null);
+  cloudLines(st, a, [{ kind: "assistant", text: "#12 was merged" }], 60 * MIN);
+  cloudLines(st, a, [{ kind: "assistant", text: "#13 was merged" }], 70 * MIN);
+  assertEq(told(), 1);
+  assert(alert(71 * MIN)!.text.includes(a));
+  assert(alert(71 * MIN + 7 * 60 * MIN) == null);
+  cloudSay(st, OPERATOR, a, "Unsubscribe.", 80 * MIN, true);
+  assert(takeCommands(st, "pc")[0].text.includes("don't run crew join"));
+  assertEq(cloudOf(st, a)!.status, "left");
+  assert(st.closedCloud("cloud-a", "") != null);
+  cloudLines(st, a, [{ kind: "assistant", text: "done" }], 200 * MIN);
+  assertEq(told(), 1);
+  assert(alert(201 * MIN) == null);
+  // It wakes all the same: said again.
+  cloudLines(st, a, [{ kind: "assistant", text: "#14 was merged" }], 300 * MIN);
+  assertEq(told(), 2);
+}

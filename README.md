@@ -352,6 +352,8 @@ it moves, which the `USAGE LOW` lines at 80, 90 and 95% say in time.
 - `crew switch s12 --profile spare` moves one now, or when its turn ends.
 - Cloud sessions stay on their account: their coordinator is told which they are, to start the
   work again on another subscription. Codex sessions and ones you started yourself stay too.
+- For 15 minutes after a window started over, a reading far above it counts only when the next one
+  says the same: an old one can come in late, and would move sessions for nothing.
 - The runner must be from this version on. Under an older one sessions hand over, as below.
 
 Any session crew started (a worker or a coordinator) can outlive its subscription another way too: it winds down
@@ -888,6 +890,11 @@ any session:
   tells it that its work is done, its watch stops (`CLOSED`) and it doesn't try again. Writing to it
   (`crew say c<n> <text>`, or its page) opens it again. A session whose container restarted in the
   middle of its work is not closed: it joins again and goes on.
+- **Ended, but still awake.** claude.ai wakes a session for every event of a pull request it follows,
+  also one that left the crew, and each time it reads its whole conversation again. So crew has every
+  cloud session unsubscribe before it ends. One that wakes all the same is reported to whoever started
+  it and shown as an alert with its page, where a person can archive it (crew can't);
+  `crew say c<n> --final <text>` writes to it without bringing it back.
 - **Archive.** Only claude.ai can archive a cloud session (its page, ⋯, Archive): the dashboard
   links there, and says so once the session has ended.
 
