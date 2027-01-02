@@ -1340,3 +1340,33 @@ export function test_relay_batches() {
 export async function test_the_hub_and_runner_go_first_on_windows() {
   assertEq(await goFirst(), platform() === "win32" ? "priority: above normal" : "");
 }
+
+// Minutes after a reset an old reading came in (99%): one that jumps far up then waits for a second.
+export function test_an_old_reading_after_a_reset_waits_for_a_second() {
+  const MINUTE: i64 = 60000;
+  const st = new Store(emptyState());
+  runnerJoin(st, "mac", "h", "darwin", ["/x"], true, [], 0, ["work"], [{ name: "work", note: "", account: "", loggedIn: true, limitedUntil: 0, limit: "" }]);
+  const use = (u: f64, at: i64, status: string = "allowed") => applyUsage(st, "mac", "work", [{ window: "seven_day", utilization: u, resetsAt: 999999999, status }], at);
+  const seen = () => profileRows(st, 1)[0].usage[0].utilization;
+  use(0.97, 1 * MINUTE);
+  use(0.0, 2 * MINUTE);
+  assertEq(seen(), 0.0);
+  takeCommands(st, "mac");
+  use(0.99, 3 * MINUTE);
+  assertEq(seen(), 0.0);
+  // Another reading is asked for at once; it says what is true.
+  assertEq(takeCommands(st, "mac").filter((c) => c.kind === "probe").length, 1);
+  use(0.03, 4 * MINUTE);
+  use(0.99, 5 * MINUTE);
+  assertEq(seen(), 0.03);
+  // Twice the same: then it is so.
+  use(0.98, 6 * MINUTE);
+  assertEq(seen(), 0.98);
+  // A refused turn is believed at once, and so is a jump long after the reset.
+  use(0.05, 7 * MINUTE);
+  use(1.0, 8 * MINUTE, "rejected");
+  assertEq(seen(), 1.0);
+  use(0.05, 9 * MINUTE);
+  use(0.6, 60 * MINUTE);
+  assertEq(seen(), 0.6);
+}

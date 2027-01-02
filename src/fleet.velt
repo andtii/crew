@@ -9,7 +9,7 @@ import { TreeInfo } from "./store";
 import { countCost, countTurn, countStarted, countHandoff } from "./stats";
 import { routineRules, routineText } from "./routine";
 import { modelFor, modelOutUntil, familyOf, scopedFamily, modelLabel, plainModel, windowName, withSeen, newestId, plainId } from "./models";
-import { cloudBrief, sessionUrl } from "./cloudstart";
+import { cloudBrief, sessionUrl, UNFOLLOW } from "./cloudstart";
 import { trackWork, workStopped, workResumed, workMoved, workDropped, workNamed } from "./work";
 import { ImageIn, checkImages, validEffort, effortsText } from "./claude";
 import { validCodexEffort, codexEffortsText, codexModel, effortsOf } from "./codex";
@@ -546,6 +546,14 @@ export function applyUsage(st: Store, runnerName: string, profile: string, usage
   if (usage.length > 0) {
     for (const w of usage) {
       w.window = windowName(w.window);
+    }
+    const sure = believed(pi, usage, now);
+    if (sure.length < usage.length) {
+      askUsage(st, r.name, pi.name);
+      full = false;
+      usage = sure;
+    }
+    for (const w of usage) {
       // A model's own week filling up isn't a reason to hand over: its sessions move to the next model.
       if (scopedFamily(w.window) !== "") {
         continue;
@@ -592,6 +600,44 @@ export function applyUsage(st: Store, runnerName: string, profile: string, usage
     pi.limit = "";
     st.emit(now, "profile", r.name, COORDINATOR, 0, `profile ${pi.name} on ${r.name} takes sessions again: its usage is below the limit (${usageLine(usage)}); it was marked: ${was}`);
   }
+}
+
+// A reading can be older than it looks: minutes after a reset one still said 99%, and acting on it
+// would move sessions for nothing. So for a while after a window started over, one that jumps far
+// up waits until the next reading says the same. One that says the limit was hit is believed: Claude refused a turn.
+const JUMP = 0.25;
+const JUMP_MS: i64 = 900000;
+
+function believed(pi: ProfileInfo, usage: UsageWindow[], now: i64): UsageWindow[] {
+  const reset = pi.resetSeen ?? 0;
+  const fresh = reset > 0 && now - reset < JUMP_MS;
+  const before = pi.doubt ?? [];
+  const doubt = before.filter((d) => usage.find((w) => w.window === d.window) == null);
+  const sure: UsageWindow[] = [];
+  for (const w of usage) {
+    const was = (pi.usage ?? []).find((x) => x.window === w.window);
+    const jumps = was != null && fresh && was.utilization >= 0.0 && (was.resetsAt === 0 || was.resetsAt > now) && w.status !== "rejected" && w.utilization - was.utilization >= JUMP;
+    const said = before.find((d) => d.window === w.window);
+    if (jumps && (said == null || Math.abs(said.utilization - w.utilization) >= JUMP)) {
+      doubt.push({ window: ownCopy(w.window), utilization: w.utilization, resetsAt: w.resetsAt, status: ownCopy(w.status) });
+    } else {
+      if (was != null && w.utilization >= 0.0 && w.utilization < 0.1 && was.utilization - w.utilization >= JUMP) {
+        pi.resetSeen = now;
+      }
+      sure.push(w);
+    }
+  }
+  pi.doubt = doubt.length > 0 ? doubt : undefined;
+  return sure;
+}
+
+function askUsage(st: Store, runnerName: string, profile: string): void {
+  const c = st.s.nextCommand ?? 1;
+  st.s.nextCommand = c + 1;
+  st.commands.push({
+    n: c, runner: runnerName.clone(), session: "", kind: "probe", text: "", dir: "", mode: "", model: "",
+    resume: "", profile: profile.clone(), agent: "", by: "",
+  });
 }
 
 function usageLine(usage: UsageWindow[]): string {
@@ -938,7 +984,7 @@ export function ownProfile(st: Store, who: string, now: i64): ProfileRow {
 
 // Asks every live runner (or just `on`) to probe its logged-in profiles' usage. Returns how many.
 export function probeUsage(st: Store, on: string | null, now: i64): i64 {
-  let n: i64 = 0;
+  const due: string[][] = [];
   for (const r of st.runners) {
     if ((on != null && r.name !== on) || now - r.lastSeen >= RUNNER_LIVE_MS) {
       continue;
@@ -946,16 +992,13 @@ export function probeUsage(st: Store, on: string | null, now: i64): i64 {
     // Every profile: the runner asks Claude Code whether it is signed in before it asks for
     // usage, so one signed in (or out) since shows up.
     for (const p of r.profileInfo ?? []) {
-      const c = st.s.nextCommand ?? 1;
-      st.s.nextCommand = c + 1;
-      st.commands.push({
-        n: c, runner: r.name, session: "", kind: "probe", text: "", dir: "", mode: "", model: "",
-        resume: "", profile: p.name, agent: "", by: "",
-      });
-      n++;
+      due.push([r.name.clone(), p.name.clone()]);
     }
   }
-  return n;
+  for (const d of due) {
+    askUsage(st, d[0], d[1]);
+  }
+  return due.length;
 }
 
 export function infoOf(r: Runner, name: string): ProfileInfo | null {
@@ -2658,14 +2701,45 @@ export function cloudLines(st: Store, who: string, lines: LineIn[], now: i64): C
   }
   for (const l of lines) {
     cloudLine(cs, now, l.kind, l.text, l.sub ?? "", l.ref ?? "");
+    if ((cs.asked ?? false) && l.kind === "assistant") {
+      // The answer to a last message, however long it waited for a machine: no waking by itself.
+      cs.asked = undefined;
+      cs.woke = undefined;
+      cs.leftAt = now;
+    }
   }
   cs.updated = now;
+  // It ended, and something on claude.ai (a pull request it follows) woke it: each such turn reads
+  // its whole conversation again. Whoever started it hears it once; the person by an alert.
+  if (!(cs.woke ?? false) && wokeAt(cs) > 0) {
+    cs.woke = true;
+    st.emit(now, "cloud", "crew", cs.by, cs.task, `${cs.id} left the crew but still wakes on claude.ai, most likely for a pull request it follows, and uses ${cs.profile}: archive it at ${sessionUrl(cs.session)}, or crew say ${cs.id} --final "Unsubscribe from every pull request you follow." (that is one more turn)`);
+  }
   return cs;
 }
 
+// A cloud session's last turn may still come in just after it left.
+const WOKE_MS: i64 = 600000;
+
+// When a cloud session that left the crew last took a turn since; 0 = it didn't.
+export function wokeAt(cs: CloudStart): i64 {
+  const left = cs.leftAt ?? 0;
+  if (cs.status !== "left" || left === 0) {
+    return 0;
+  }
+  let at: i64 = 0;
+  for (const l of cs.lines ?? []) {
+    if (l.kind === "assistant" && l.at > left + WOKE_MS) {
+      at = l.at;
+    }
+  }
+  return at;
+}
+
 // A message into the cloud session itself (a turn, not only a line on its watch): the runner that
-// started it sends it with `claude -p <text> --cloud <session>` under the same profile.
-export function cloudSay(st: Store, who: string, id: string, text: string, now: i64): CloudStart {
+// started it sends it with `claude -p <text> --cloud <session>` under the same profile. `last`: one
+// that left stays off the crew (crew say --final).
+export function cloudSay(st: Store, who: string, id: string, text: string, now: i64, last: bool = false): CloudStart {
   const cs = cloudOf(st, id);
   if (!mayStartCloud(st, who, cs?.project ?? "", cs?.by ?? "")) {
     throw new CrewError(403, "only the operator, the coordinator or a trusted member of its project talks to cloud sessions");
@@ -2683,16 +2757,21 @@ export function cloudSay(st: Store, who: string, id: string, text: string, now: 
   let sent = ownCopy(text);
   // One that hasn't joined is as late as before: its notice and the waiting count go by `updated`.
   const waits = cs.agent === "" && cs.status !== "left";
-  if (cs.status === "left") {
+  if (cs.status === "left" && last) {
+    sent = `${text}\n\n[crew] This is the last message: you stay off the crew. Do only this, in one short turn: don't run crew join or crew watch.`;
+    cs.asked = true;
+  } else if (cs.status === "left") {
     st.openCloud(cs.id);
     cs.status = cs.agent !== "" ? "joined" : "started";
     cs.error = "";
-    sent = `${text}\n\n[crew] You were done and off the crew; this message brings you back as ${cs.id}. Run \`crew join\`, start \`crew watch\` again, and when this is done report and run \`crew leave\`.`;
+    sent = `${text}\n\n[crew] You were done and off the crew; this message brings you back as ${cs.id}. Run \`crew join\`, start \`crew watch\` again, and when this is done report, ${UNFOLLOW} and run \`crew leave\`.`;
   }
   const c = st.s.nextCommand ?? 1;
   st.s.nextCommand = c + 1;
   st.commands.push({ n: c, runner: cs.runner, session: cs.id, kind: "cloud-say", text: sent, dir: "", mode: "", model: "", resume: ownCopy(cs.session), profile: ownCopy(cs.profile), agent: "", by: ownCopy(who) });
-  workResumed(st, cs.id, who, now);
+  if (cs.status !== "left") {
+    workResumed(st, cs.id, who, now);
+  }
   cloudLine(cs, now, "user", `${who === cs.by || who === OPERATOR ? "" : `(${who}) `}${text}`);
   if (!waits) {
     cs.updated = now;
@@ -2727,7 +2806,7 @@ export function cloudStop(st: Store, who: string, id: string, now: i64): CloudSt
     st.setCommands(st.commands.filter((x) => x.session !== cs.id));
     return cs;
   }
-  cloudSay(st, who, cs.id, `[crew] Stop now (asked by ${who}): finish or undo the step you are in, commit and push your work, post your result (crew done / crew note), then run \`crew leave\` and end your turn.`, now);
+  cloudSay(st, who, cs.id, `[crew] Stop now (asked by ${who}): finish or undo the step you are in, commit and push your work, post your result (crew done / crew note), ${UNFOLLOW}, then run \`crew leave\` and end your turn.`, now);
   if (cs.agent === "") {
     // It never joined, so nobody is there to finish anything: over at once. Claude keeps it queued
     // (crew can't archive it): should it get a machine later, it reads the message above, and the
@@ -2815,6 +2894,7 @@ export function endSilentClouds(st: Store, now: i64): i64 {
     }
     const joined = name !== "";
     cs.status = "left";
+    cs.leftAt = now;
     cs.updated = heard;
     cs.error = joined ? "Not heard from for a day" : "It never joined the crew";
     n++;

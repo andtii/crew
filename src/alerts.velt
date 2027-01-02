@@ -7,9 +7,10 @@
 
 import { coordinatorDownFor } from "./keeper";
 import { Store, Alert, Session, Runner, OPERATOR } from "./store";
-import { ended, usedOf, roomOf, engineOfInfo } from "./fleet";
+import { ended, usedOf, roomOf, engineOfInfo, wokeAt } from "./fleet";
 import { extraCa } from "./cloud";
 import { spareClouds } from "./todos";
+import { sessionUrl } from "./cloudstart";
 import { Note } from "./push";
 
 type Cond = { key: string; severity: string; title: string; text: string; sustain: bool };
@@ -245,6 +246,23 @@ export function conditions(st: Store, now: i64): Cond[] {
       key: `spare:${home}`, severity: "info", sustain: false,
       title: `${its.length} cloud session${its.length === 1 ? "" : "s"}${home !== "" ? ` of ${st.projectName(home)}` : ""} may be finished and still listen${its.length === 1 ? "s" : ""}`,
       text: `${its.map((x) => x.text).join("; ")}. The coordinator was reminded. Each uses its subscription until it is stopped: crew stop <id>, once its work is pushed.`,
+    });
+  }
+  // Ended, off the crew, and still woken on claude.ai: only a person can archive it there.
+  const awake = (st.s.cloudStarts ?? []).filter((c) => wokeAt(c) > 0 && now - wokeAt(c) < 6 * 60 * MIN);
+  const theirs: string[] = [];
+  for (const c of awake) {
+    if (!theirs.includes(c.project ?? "")) {
+      theirs.push((c.project ?? "").clone());
+    }
+  }
+  for (const home of theirs) {
+    const its = awake.filter((c) => (c.project ?? "") === home);
+    const many = its.length !== 1;
+    out.push({
+      key: `awake:${home}`, severity: "warning", sustain: false,
+      title: `${its.length} ended cloud session${many ? "s" : ""}${home !== "" ? ` of ${st.projectName(home)}` : ""} still wake${many ? "" : "s"} on claude.ai`,
+      text: `Most likely for pull requests they follow; each time uses their subscription. Archive ${many ? "them" : "it"} there: ${its.map((c) => `${c.id} ${sessionUrl(c.session)}`).join(", ")}`,
     });
   }
   // A coordinator that ended without handing over leaves its sessions with nobody to hear them.

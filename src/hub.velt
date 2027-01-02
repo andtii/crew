@@ -70,7 +70,7 @@ export type Rpc = {
   since?: i64;
   wait?: i64;
   all?: bool;
-  done?: bool; // leave: its work is over (crew leave), not only its container (the SessionEnd hook)
+  done?: bool; // leave: its work is over (crew leave), not only its container (the SessionEnd hook); say: the last message
   // sessions and runners
   session?: string;
   on?: string;
@@ -684,7 +684,7 @@ function apply(st: Store, r: Rpc, now: i64, repo: string, cloudRepo: string): Re
     case "say": {
       const cs = cloudOf(st, need(r.session, "session"));
       if (cs != null && (r.session ?? "").startsWith("c")) {
-        return ok(cloudAsSession(cloudSay(st, need(r.as, "name"), cs.id, r.text ?? "", now), 1 << 30));
+        return ok(cloudAsSession(cloudSay(st, need(r.as, "name"), cs.id, r.text ?? "", now, r.done ?? false), 1 << 30));
       }
       return ok(summary(sayTo(st, need(r.as, "name"), need(r.session, "session"), r.text ?? "", now, r.images ?? [])));
     }

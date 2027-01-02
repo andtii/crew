@@ -1,5 +1,5 @@
 // crew: task delegation between Claude sessions on a local network.
-import { sessionUrl } from "./cloudstart";
+import { sessionUrl, UNFOLLOW } from "./cloudstart";
 import { ArgParser, ParsedArgs } from "velt/cli";
 import { parseTexts, helpFor } from "./args";
 import { args, exit } from "velt/process";
@@ -187,6 +187,8 @@ Profiles on this machine (one per Claude or ChatGPT subscription; the runner her
                                   Codex model (or none --engine codex) is the default of Codex sessions
   crew log <session> [--since n] [--follow]   its transcript (--follow: until it waits for input or ends)
   crew say <session> <text>       its next turn (resumes a session that ended)
+                                  --final: to a cloud session that left the crew, without bringing it
+                                  back (say so that it unsubscribes from its pull requests)
   crew name <session> <name>      what it is called in lists, instead of its brief's first line; one that
                                   takes over from it keeps the name (cloud sessions too)
   crew interrupt <session>        stop its current turn
@@ -404,6 +406,7 @@ function parser(): ArgParser {
     .flag("default", {})
     .flag("refresh", {})
     .flag("keep", {})
+    .flag("final", {})
     .flag("project", {})
     .option("exe", {})
     .option("dist", {})
@@ -1480,7 +1483,7 @@ async function run(argv: string[]): Promise<void> {
     }
     case "say": {
       const id = sessionArg(a);
-      const s = JSON.parse<Session>(await call({ op: "say", as: whoAmI(asFlag), session: id, text: rest(a, 2) }));
+      const s = JSON.parse<Session>(await call({ op: "say", as: whoAmI(asFlag), session: id, text: rest(a, 2), done: a.flag("final") }));
       console.log(`${s.id}: ${s.status === "queued" ? "resuming with it" : "sent"}`);
       return;
     }
@@ -2158,6 +2161,9 @@ async function run(argv: string[]): Promise<void> {
       forgetName(me);
       forgetWatch(me);
       console.log(`${me} left${r.released > 0 ? `; ${r.released} claimed task(s) back to open` : ""}`);
+      if (cloudSessionId() !== "") {
+        console.log(`Before you end your turn, if you haven't yet: ${UNFOLLOW}.`);
+      }
       return;
     }
     case "who": {
